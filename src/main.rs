@@ -959,34 +959,43 @@ impl Window {
         self.words * WORD
     }
 
-    /// The physical frame number behind each of `count` pages starting at page `first`.
-    /// While the kernel moves a page to another frame (as compaction may, even for locked pages),
-    /// pagemap shows the page without a frame; this looks again a few times before failing.
-    fn frames(&self, first: usize, count: usize) -> io::Result<Vec<u64>> {
+    /// The physical frame number behind each of `count` pages starting at page `first`, from one
+    /// read of pagemap. A page has None while the kernel moves it to another frame (as compaction
+    /// may, even for locked pages), because pagemap shows it without a frame meanwhile.
+    fn frames_now(&self, first: usize, count: usize) -> io::Result<Vec<Option<u64>>> {
         assert!((first + count) * PAGE <= self.bytes(), "pages {first}+{count} outside window");
         let mut raw = vec![0u8; count * 8];
         let mut pagemap = fs::File::open("/proc/self/pagemap")?;
-        let present = |entry: &[u8]| u64::from_ne_bytes(entry.try_into().unwrap()) >> 63 == 1;
-        for attempt in 1.. {
-            pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
-            pagemap.read_exact(&mut raw)?;
-            if raw.chunks_exact(8).all(present) {
-                break;
-            }
-            if attempt == 3 {
-                return Err(io::Error::other("pagemap kept showing a page of the window without a frame"));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
+        pagemap.read_exact(&mut raw)?;
         let mut frames = Vec::with_capacity(count);
         for entry in raw.chunks_exact(8) {
-            let frame = u64::from_ne_bytes(entry.try_into().unwrap()) & ((1 << 55) - 1);
+            let entry = u64::from_ne_bytes(entry.try_into().unwrap());
+            if entry >> 63 == 0 {
+                frames.push(None);
+                continue;
+            }
+            let frame = entry & ((1 << 55) - 1);
             if frame == 0 {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pagemap hides frame numbers without CAP_SYS_ADMIN"));
             }
-            frames.push(frame);
+            frames.push(Some(frame));
         }
         Ok(frames)
+    }
+
+    /// Like `frames_now`, but while a page is without a frame, this looks again a few times, and
+    /// then fails.
+    fn frames(&self, first: usize, count: usize) -> io::Result<Vec<u64>> {
+        for attempt in 1..=3 {
+            if let Some(frames) = self.frames_now(first, count)?.into_iter().collect::<Option<Vec<u64>>>() {
+                return Ok(frames);
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Err(io::Error::other("pagemap kept showing a page of the window without a frame"))
     }
 
     /// Run `work` on each CHUNK bytes' worth of the window's word indices in turn, at PACE.
@@ -1095,18 +1104,22 @@ fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
 }
 
 /// The frames to retire after a scan, given the window's `bad_pages` and its frame numbers
-/// `before` and `after` the scan. Logs why the frames of the other bad pages are left in use.
-fn frames_to_retire(bad_pages: &BadPages, before: &[u64], after: &[u64]) -> Vec<u64> {
+/// `before` and `after` the scan (as `Window::frames_now` gives them: None for a page that was
+/// moving). Logs why the frames of the other bad pages are left in use.
+fn frames_to_retire(bad_pages: &BadPages, before: &[u64], after: &[Option<u64>]) -> Vec<u64> {
     if bad_pages.too_many() {
         log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so none are retired"));
         return Vec::new();
     }
     let mut frames = Vec::new();
     for &page in &bad_pages.pages {
-        if before[page] == after[page] {
-            frames.push(before[page]);
-        } else {
-            log(CRITICAL, &format!("physical 0x{:x} isn't retired: its page moved to physical 0x{:x} during the scan, and either frame may be at fault", before[page] as usize * PAGE, after[page] as usize * PAGE));
+        let address = before[page] as usize * PAGE;
+        match after[page] {
+            Some(frame) if frame == before[page] => frames.push(frame),
+            Some(frame) => {
+                log(CRITICAL, &format!("physical 0x{address:x} isn't retired: its page moved to physical 0x{:x} during the scan, and either frame may be at fault", frame as usize * PAGE))
+            }
+            None => log(CRITICAL, &format!("physical 0x{address:x} isn't retired: the kernel was moving its page to another frame when the scan ended")),
         }
     }
     frames
@@ -1341,9 +1354,9 @@ impl Scanner<'_> {
             log(CRITICAL, &format!("{} further flips in this window not listed", scanned.flips - MAX_FLIPS_LOGGED));
         }
         self.idle = scanned.waits == Waits::Idle;
-        // The kernel may have moved some pages to other frames meanwhile, as far as a second
-        // lookup can tell.
-        let after = window.frames(0, frames.len())?;
+        // The kernel may have moved some pages to other frames meanwhile, or be moving them now, as
+        // far as a second lookup can tell.
+        let after = window.frames_now(0, frames.len())?;
         let doomed = frames_to_retire(&scanned.bad_pages, &frames, &after);
         let completed = scanned.waits != Waits::CutShort;
         if completed {
@@ -1352,7 +1365,7 @@ impl Scanner<'_> {
             // Credit only the frames that kept their page through the scan.
             let mut moved = 0;
             for (&frame, &now) in frames.iter().zip(&after) {
-                if frame == now {
+                if now == Some(frame) {
                     self.coverage.mark(frame);
                 } else {
                     moved += 1;
@@ -1753,26 +1766,27 @@ mod tests {
 
     #[test]
     fn only_frames_that_kept_their_page_are_retired() {
-        let bad_pages = BadPages { pages: BTreeSet::from([1, 3]) };
-        assert_eq!(frames_to_retire(&bad_pages, &[10, 11, 12, 13], &[10, 11, 12, 99]), [11]);
+        let bad_pages = BadPages { pages: BTreeSet::from([1, 2, 3]) };
+        assert_eq!(frames_to_retire(&bad_pages, &[10, 11, 12, 13], &[Some(10), Some(11), None, Some(99)]), [11]);
     }
 
     #[test]
     fn bad_pages_beyond_the_limit_are_not_noted_and_then_no_frame_is_retired() {
         let frames: Vec<u64> = (100..140).collect();
+        let after: Vec<Option<u64>> = frames.iter().copied().map(Some).collect();
         let mut bad_pages = BadPages::default();
         for page in 0..MAX_RETIRED {
             bad_pages.note(page);
             bad_pages.note(page);
         }
         assert!(!bad_pages.too_many());
-        assert_eq!(frames_to_retire(&bad_pages, &frames, &frames), frames[..MAX_RETIRED]);
+        assert_eq!(frames_to_retire(&bad_pages, &frames, &after), frames[..MAX_RETIRED]);
         for page in MAX_RETIRED..frames.len() {
             bad_pages.note(page);
         }
         assert!(bad_pages.too_many());
         assert_eq!(bad_pages.pages.len(), MAX_RETIRED + 1);
-        assert!(frames_to_retire(&bad_pages, &frames, &frames).is_empty());
+        assert!(frames_to_retire(&bad_pages, &frames, &after).is_empty());
     }
 
     #[test]
