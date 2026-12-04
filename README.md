@@ -35,12 +35,14 @@ hours (72) after the pass started. So a machine that is idle at night gets a pas
 machine that is never idle still gets one every three days. Whatever its deadline, a block also
 waits while memory is short (see below).
 
-The machine counts as idle while DRAM traffic stays under `--idle-traffic` MB/s. flipscan reads
-that traffic from the CPU's memory bandwidth counters (resctrl), and mounts `/sys/fs/resctrl` for
-them if nothing has. Where those counters are missing or unavailable (one of a Ryzen 9955HX's
-two L3 caches reads "Unavailable"), the machine counts as idle while its CPU use stays under
-`--idle-cpu` percent. flipscan watches the machine only while it sleeps itself:
-during each window's holds, and for a minute at a time while a block waits.
+The machine counts as idle while its DRAM traffic averages under `--idle-traffic` MB/s.
+flipscan reads that traffic from the CPU's memory bandwidth counters (resctrl), and mounts
+`/sys/fs/resctrl` for them if nothing has. Where those counters are missing or unavailable (as
+one of the two L3 caches of a Ryzen 9955HX was in our testing), it goes by CPU time instead: the
+machine counts as idle while less than `--idle-cpu` percent of it is busy (neither idle nor
+waiting for IO). flipscan measures only while it sleeps itself, so that its own work doesn't
+count: over each window's holds, and over each minute (or less, until the block is due) that a
+block waits.
 
 Under systemd, `StateDirectory=flipscan` (as in `docs/flipscan.service`) gives flipscan
 `/var/lib/flipscan`, where it keeps the current pass's progress. A restart then continues the
@@ -68,8 +70,8 @@ pass, or the rest after it, instead of starting over.
 On NixOS, import `docs/flipscan.nix` instead.
 
     journalctl -u flipscan -p crit          # flips
-    journalctl -u flipscan -p info          # one coverage line per pass
-    journalctl -u flipscan                  # plus one debug line per block
+    journalctl -u flipscan -p info          # plus a coverage line per pass, and waits for memory
+    journalctl -u flipscan                  # plus a few lines per block
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -77,15 +79,17 @@ On NixOS, import `docs/flipscan.nix` instead.
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
 | `--every HOURS` | 24 | start a pass at most this often |
 | `--within HOURS` | 72 | finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
-| `--idle-traffic MB/S` | 2000 | the machine is idle while DRAM traffic stays under this |
-| `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while CPU use stays under this |
+| `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
+| `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
 | `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
 | `--no-claim` | | don't claim blocks; test free frames only (at start, a claim that a killed flipscan left is still undone) |
 | `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
 
 It sets its own `oom_score_adj` to 1000 and nice level to 19. It writes and compares a window
 at 512 MiB/s, so that other programs keep nearly all of the memory bandwidth; a 2 GiB block
-thus takes 16 s of this on top of its holds. It starts a window only when
+thus takes about 16 s of this on top of its holds. Two steps of each block still run at full
+speed in the kernel: claiming the block moves other programs' pages out of it, and locking the
+window zeroes its pages. It starts a window only when
 that leaves a tenth of RAM available, and drops the window if availability falls below a
 tenth during the wait.
 
@@ -130,12 +134,14 @@ boot in N passes, each with another pattern, and reserve what fails.
 - About 6 kernel log lines per claimed block ("Built 1 zonelists ..."), plus udev events.
   Each block that cannot be offlined because of a page the kernel cannot move adds a dump of
   that page ("page dumped because: unmovable page"), about 6 more lines, once per pass.
-- Other processes' pages in a claimed block are migrated out of it once per pass, and some
-  of them may land in a block that is claimed later in the pass.
+- Other processes' pages in a claimed block are migrated out of it once per pass (again for
+  each retry of a scan that a shortage of memory cut short), and some of them may land in a
+  block that is claimed later in the pass.
 - If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
   next start, which reads `/run/flipscan.claim` and puts it back.
-- If the CPU has memory bandwidth counters and resctrl isn't mounted, flipscan mounts it on
-  `/sys/fs/resctrl`, and leaves it mounted.
+- If resctrl isn't mounted, flipscan mounts it on `/sys/fs/resctrl` wherever the kernel and
+  CPU support it, even without bandwidth counters, and leaves it mounted with the default
+  options. Something that wants other options must then remount it.
 - Only one flipscan runs at a time: a second one exits, because the first one holds a lock on
   `/run/flipscan.lock`.
 

@@ -174,7 +174,8 @@ fn calm(config: &Config, extra: u64) -> bool {
 }
 
 /// Mount resctrl unless it is mounted already, so that `dram_traffic` can read the CPU's memory
-/// bandwidth counters. On kernels and CPUs without them, the mount fails and nothing changes.
+/// bandwidth counters. Where the kernel or CPU has no resctrl at all, the mount fails and nothing
+/// changes; where the CPU has resctrl without those counters, it stays mounted all the same.
 fn mount_resctrl() {
     if !Path::new(RESCTRL).join("info").exists() {
         unsafe { libc::mount(c"resctrl".as_ptr(), c"/sys/fs/resctrl".as_ptr(), c"resctrl".as_ptr(), 0, std::ptr::null()) };
