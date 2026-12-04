@@ -1329,7 +1329,7 @@ impl Scanner<'_> {
     /// Scan each online block from `progress.next` on: as soon as the machine is idle, or else
     /// when the block is due, the blocks left being spread evenly until `config.within` after
     /// `progress.started`. Then log the coverage of pass `number`. Returns false if we were asked
-    /// to stop.
+    /// to stop. After an error, `progress` doesn't count the block that failed as done.
     fn pass(&mut self, number: u32, progress: &mut Progress) -> io::Result<bool> {
         self.coverage = Coverage::default();
         publish(TESTED_FILE, &self.coverage.to_bytes());
@@ -1365,10 +1365,8 @@ impl Scanner<'_> {
                     Ok(true) => break,
                     // Memory was wanted elsewhere: try again once there is some to spare.
                     Ok(false) => {}
-                    Err(error) => {
-                        log(WARNING, &format!("block {}: {error}", block.index));
-                        break;
-                    }
+                    // Not saved as done, so that a restart tries the block again.
+                    Err(error) => return Err(io::Error::new(error.kind(), format!("block {}: {error}", block.index))),
                 }
             }
             progress.next = block.index + 1;
