@@ -15,7 +15,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -158,8 +158,8 @@ fn invalid(message: String) -> io::Error {
 fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
-    // A temporary file that an earlier dimmscrub left behind may be open elsewhere, or be readable
-    // by others, so it isn't used again.
+    // A dimmscrub that died here left the temporary file behind; it may be open elsewhere, so it
+    // isn't used again.
     match fs::remove_file(&temporary) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
@@ -1536,10 +1536,8 @@ fn parse_args() -> Config {
 /// claim for a claim that its owner died holding, and undo it.
 /// Returns the file, which keeps the lock until it is closed.
 fn lock() -> io::Result<fs::File> {
+    // Whoever can open the file can lock it, and so keep dimmscrub from starting.
     let file = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(LOCK_FILE)?;
-    // Whoever can open the file can lock it, and so keep dimmscrub from starting; an earlier
-    // dimmscrub may have left the file open to everyone.
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
         return Err(io::Error::new(error.kind(), format!("{LOCK_FILE}: {error}; is another dimmscrub running?")));
@@ -1662,6 +1660,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn every_pattern_notices_one_flipped_bit() {
