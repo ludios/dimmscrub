@@ -145,12 +145,18 @@ flipscan is a background scanner that tests the physical RAM of a running Linux 
 - `src/main.rs`: all of the program, with its unit tests at the end.
 - `docs/flipscan.service`: the systemd unit that README.md tells users to install.
 - `docs/flipscan.nix`: a NixOS module that builds the package and runs it as a service.
+- `tests/vm/`: a NixOS VM where flipscan runs as root (`tests/vm/vm`).
 
 When changing the flags or the requirements, update README.md, and also `docs/flipscan.service` and `docs/flipscan.nix` if they are affected.
 
 The code isn't formatted by rustfmt (some lines are longer than 100 columns); don't run `cargo fmt`, which would rewrite much of the file.
 
-Running the program for real requires root and takes memory blocks offline on this machine, so ask the user first. `--no-claim --passes 1 --hold 1` is the least disruptive real run.
+Running the program for real requires root and takes memory blocks offline, so don't run it on this machine; run it in the VM, where you are root:
+
+	cargo build && tests/vm/vm up
+	tests/vm/vm ssh /flipscan/target/debug/flipscan --passes 1 --hold 0
+
+`tests/vm/vm flip ADDRESS BIT` flips a bit of the VM's RAM from outside the VM, as a failing cell would. The top of `tests/vm/vm` tells the rest.
 
 # Before committing
 

@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Runs the NixOS VM from default.nix in the background, where flipscan can run as root:
+#
+#     tests/vm/vm up                 build the VM, start it unless it's running already, wait for sshd
+#     tests/vm/vm ssh [COMMAND...]   run COMMAND (or a login shell) as root in the VM
+#     tests/vm/vm flip ADDRESS BIT   invert bit BIT (0-7) of the byte at guest physical ADDRESS
+#     tests/vm/vm down               stop the VM
+#
+# The VM sees this repository, read-only, as /flipscan, so `cargo build` makes
+# /flipscan/target/debug/flipscan.  `flip` writes to guest RAM from outside, so that
+# neither the guest's kernel nor its CPU sees it happen.
+#
+# Everything about the VM is in target/vm.  `up` replaces the VM whenever the
+# Nix build gives something different, and a VM that nothing used (with `up`
+# or `ssh`) for three hours stops.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+dir=$root/target/vm
+idle_seconds=$((3 * 60 * 60))
+
+# Whether qemu's launcher with pid $1 (default: the one in $dir/pid) is running, and is ours.
+running() {
+    local pid=${1:-$(cat "$dir/pid" 2>/dev/null)}
+    [[ -n $pid ]] && tr '\0' ' ' 2> /dev/null < "/proc/$pid/cmdline" | grep -qF "$dir/tmp/"
+}
+
+# Wait for the VM's sshd to let root in.
+wait_for_ssh() {
+    local deadline=$((SECONDS + 120))
+    until ssh -F "$dir/ssh_config" -o ConnectTimeout=2 vm true 2>/dev/null; do
+        if ! running; then
+            tail -n 30 "$dir/console.log" >&2
+            echo "the VM stopped while booting; see $dir/console.log" >&2
+            exit 1
+        fi
+        if ((SECONDS >= deadline)); then
+            echo "the VM's sshd didn't let us in within 120 s; see $dir/console.log" >&2
+            exit 1
+        fi
+        sleep 1
+    done
+}
+
+# Start the VM from the Nix build $1, with its sshd on a free port.
+start() {
+    local bundle=$1
+    local port
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+
+    rm -rf "$dir/tmp"
+    mkdir -p "$dir/tmp"
+    install -m 600 "$bundle/client_key" "$dir/client_key"
+    echo "[127.0.0.1]:$port $(cat "$bundle/host_key.pub")" > "$dir/known_hosts"
+    cat > "$dir/ssh_config" <<EOF
+Host vm
+  HostName 127.0.0.1
+  Port $port
+  User root
+  IdentityFile "$dir/client_key"
+  IdentitiesOnly yes
+  IdentityAgent none
+  UserKnownHostsFile "$dir/known_hosts"
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+  ControlMaster auto
+  ControlPath "$dir/ssh.sock"
+  ControlPersist 60
+  LogLevel ERROR
+EOF
+
+    echo "starting the VM; its console is $dir/console.log" >&2
+    # setsid: in a session of its own, so that it outlives this shell and a Ctrl-C of it.
+    USE_TMPDIR=1 TMPDIR=$dir/tmp FLIPSCAN_REPO=$root QEMU_NET_OPTS=hostfwd=tcp:127.0.0.1:$port-:22 \
+        setsid "$bundle/run" < /dev/null > "$dir/console.log" 2>&1 9>&- &
+    local pid=$!
+    echo "$pid" > "$dir/pid"
+    echo "$bundle" > "$dir/bundle"
+    setsid "$0" watch "$pid" < /dev/null >> "$dir/watch.log" 2>&1 9>&- &
+}
+
+up() {
+    mkdir -p "$dir"
+    exec 9> "$dir/lock"
+    flock 9
+    local bundle
+    bundle=$(nix-build "$root/tests/vm" --out-link "$dir/build")
+    if ! running || [[ $(cat "$dir/bundle") != "$bundle" ]]; then
+        down
+        start "$bundle"
+    fi
+    touch "$dir/last-use"
+    wait_for_ssh
+}
+
+down() {
+    running || return 0
+    local pid
+    pid=$(cat "$dir/pid")
+    kill "$pid"
+    for _ in {1..100}; do
+        running "$pid" || return 0
+        sleep 0.1
+    done
+    echo "the VM (pid $pid) didn't stop within 10 s" >&2
+    exit 1
+}
+
+# Stop the VM with launcher pid $1 once nothing used it for $idle_seconds.
+watch() {
+    local pid=$1
+    while running "$pid"; do
+        sleep 60
+        if (($(date +%s) - $(stat -c %Y "$dir/last-use") >= idle_seconds)) && [[ $(cat "$dir/pid") == "$pid" ]]; then
+            echo "$(date -Is): nothing used the VM for $idle_seconds s, stopping it"
+            down
+        fi
+    done
+}
+
+flip() {
+    local address=$(($1)) bit=$2
+    ((bit >= 0 && bit < 8)) || { echo "BIT must be 0 to 7" >&2; exit 2; }
+    running || { echo "the VM isn't running" >&2; exit 1; }
+
+    local qemu memfd=
+    qemu=$(pgrep -P "$(cat "$dir/pid")" -f qemu-system-x86_64)
+    for fd in /proc/"$qemu"/fd/*; do
+        if [[ $(readlink "$fd") == "/memfd:memory-backend-memfd (deleted)" ]]; then
+            memfd=$fd
+        fi
+    done
+    [[ -n $memfd ]] || { echo "qemu (pid $qemu) has no memfd with guest RAM" >&2; exit 1; }
+
+    # Guest RAM is at guest physical 0 up to max-ram-below-4g (see default.nix),
+    # and the rest at 4 GiB.
+    local gib=$((1 << 30)) size below offset
+    size=$(stat -L -c %s "$memfd")
+    below=$((size < 2 * gib ? size : 2 * gib))
+    if ((address < below)); then
+        offset=$address
+    elif ((address >= 4 * gib && address - 4 * gib < size - below)); then
+        offset=$((address - 4 * gib + below))
+    else
+        printf 'guest physical 0x%x is outside guest RAM\n' "$address" >&2
+        exit 1
+    fi
+
+    local byte
+    byte=$(od -An -tu1 -j "$offset" -N1 "$memfd")
+    printf "\\$(printf %03o $((byte ^ (1 << bit))))" | dd of="$memfd" bs=1 seek="$offset" conv=notrunc status=none
+}
+
+case ${1:-} in
+    up)   up ;;
+    down) mkdir -p "$dir"; exec 9> "$dir/lock"; flock 9; down ;;
+    ssh)
+        shift
+        running || { echo "the VM isn't running; start it with: $0 up" >&2; exit 1; }
+        touch "$dir/last-use"
+        exec ssh -F "$dir/ssh_config" vm "$@"
+        ;;
+    flip)  [[ $# == 3 ]] || { echo "usage: $0 flip ADDRESS BIT" >&2; exit 2; }; flip "$2" "$3" ;;
+    watch) watch "$2" ;;
+    *)
+        echo "usage: $0 up | ssh [COMMAND...] | flip ADDRESS BIT | down" >&2
+        exit 2
+        ;;
+esac
