@@ -36,6 +36,9 @@ const LOCK_FILE: &str = "/run/flipscan.lock";
 /// Offlining may retry forever inside the kernel; a signal is the only way out.
 const STATE_TIMEOUT_SECS: libc::time_t = 60;
 const MAX_FLIPS_LOGGED: usize = 32;
+/// More frames than this with a wrong value in one window point at unstable memory settings
+/// (timings, voltage, temperature) rather than at bad cells, so none of them are retired.
+const MAX_RETIRED: usize = 16;
 /// The /proc/kpageflags bit of a frame that the kernel has taken out of use.
 const KPF_HWPOISON: u64 = 1 << 19;
 
@@ -676,17 +679,6 @@ impl Window {
         });
     }
 
-    /// Ask the kernel to move page `page` to another frame, and never to use its current frame
-    /// again until reboot.
-    fn retire(&self, page: usize) -> io::Result<()> {
-        assert!(page < self.bytes() / PAGE, "page {page} outside window");
-        let address = unsafe { self.start.cast::<u8>().add(page * PAGE) };
-        if unsafe { libc::madvise(address.cast(), PAGE, libc::MADV_SOFT_OFFLINE) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
     /// Invert bit `bit` of word `word`, as a failing cell would.
     fn flip(&mut self, word: usize, bit: u32) {
         assert!(word < self.words && bit < 64, "word {word} bit {bit} outside window");
@@ -694,8 +686,9 @@ impl Window {
     }
 
     /// The words that no longer hold what `fill(pattern)` stored: the first `limit` of them,
-    /// and how many there are in all.
-    fn compare(&self, pattern: Pattern, limit: usize) -> (Vec<Flip>, usize) {
+    /// and how many there are in all. Adds to `bad_pages` the index of each page with a word that
+    /// still reads wrong from RAM, until `bad_pages` holds more than MAX_RETIRED.
+    fn compare(&self, pattern: Pattern, limit: usize, bad_pages: &mut BTreeSet<usize>) -> (Vec<Flip>, usize) {
         let mut flips = Vec::new();
         let mut count = 0;
         // Flushing what has been compared would cost as much DRAM bandwidth again, while at PACE
@@ -708,10 +701,17 @@ impl Window {
                     continue;
                 }
                 count += 1;
+                let full = bad_pages.len() > MAX_RETIRED;
+                if flips.len() == limit && full {
+                    continue;
+                }
+                // The first read left the line in the cache.
+                evict_from_cache(pointer.cast(), WORD);
+                let reread = unsafe { pointer.read_volatile() };
+                if reread != pattern.word(word) && !full {
+                    bad_pages.insert(word * WORD / PAGE);
+                }
                 if flips.len() < limit {
-                    // The first read left the line in the cache.
-                    evict_from_cache(pointer.cast(), WORD);
-                    let reread = unsafe { pointer.read_volatile() };
                     flips.push(Flip { word, pattern, found, reread });
                 }
             }
@@ -724,6 +724,63 @@ impl Drop for Window {
     fn drop(&mut self) {
         let status = unsafe { libc::munmap(self.start.cast(), self.bytes()) };
         assert_eq!(status, 0, "munmap failed");
+    }
+}
+
+/// Log each flip with its physical address. `frames` holds the window's frame numbers as they
+/// were before the scan.
+fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
+    for flip in flips {
+        let page = flip.word * WORD / PAGE;
+        let frame = frames[page];
+        let expected = flip.pattern.word(flip.word);
+        let mut message = format!(
+            "FLIP at physical 0x{:x}: wrote 0x{expected:016x}, read 0x{:016x} (bits 0x{:016x}), reread 0x{:016x}, {:x?}",
+            frame as usize * PAGE + flip.word * WORD % PAGE,
+            flip.found,
+            flip.found ^ expected,
+            flip.reread,
+            flip.pattern,
+        );
+        match window.frames(page, 1) {
+            Err(error) => message += &format!("; could not look up the page's frame again: {error}"),
+            Ok(now) if now[0] != frame => {
+                message += &format!("; the page moved to physical 0x{:x} during the scan, and either frame may be at fault", now[0] as usize * PAGE)
+            }
+            Ok(_) if flip.reread == expected => message += "; RAM held the right value when reread, so the first read went wrong",
+            Ok(_) => {}
+        }
+        log(CRITICAL, &message);
+    }
+}
+
+/// The frames to retire after a scan, given `bad_pages` (the pages of the window with a word that
+/// still read wrong from RAM) and the window's frame numbers `before` and `after` the scan.
+/// Logs why the frames of the other bad pages are left in use.
+fn frames_to_retire(bad_pages: &BTreeSet<usize>, before: &[u64], after: &[u64]) -> Vec<u64> {
+    if bad_pages.len() > MAX_RETIRED {
+        log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so none are retired"));
+        return Vec::new();
+    }
+    let mut frames = Vec::new();
+    for &page in bad_pages {
+        if before[page] == after[page] {
+            frames.push(before[page]);
+        } else {
+            log(CRITICAL, &format!("physical 0x{:x} isn't retired: its page moved to physical 0x{:x} during the scan, and either frame may be at fault", before[page] as usize * PAGE, after[page] as usize * PAGE));
+        }
+    }
+    frames
+}
+
+/// Ask the kernel never to use frame `frame` again until reboot (soft-offlining: it first moves
+/// whatever the frame holds elsewhere), and log the outcome.
+fn retire(frame: u64) {
+    let address = frame as usize * PAGE;
+    let exclude = format!("to exclude it at boot: memmap=4K$0x{address:x}");
+    match fs::write(format!("{MEMORY_SYSFS}/soft_offline_page"), format!("0x{address:x}")) {
+        Ok(()) => log(CRITICAL, &format!("physical 0x{address:x} retired until reboot; {exclude}")),
+        Err(error) => log(CRITICAL, &format!("could not retire physical 0x{address:x}: {error}; {exclude}")),
     }
 }
 
@@ -744,12 +801,15 @@ fn hold(config: &Config) -> Option<bool> {
 
 /// Run both patterns for `seed` through `window`, waiting `config.hold` between write and
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
-/// `frames` holds the window's frame numbers as they were before the scan.
-/// Returns how many words read back wrong; and None if a wait was cut short, otherwise whether the
-/// machine was idle during both waits.
-fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool) -> (usize, Option<bool>) {
+/// `frames` holds the window's frame numbers as they were before the scan. If `inject`, one bit
+/// is flipped after the first pattern is written, as a failing cell would.
+/// Returns how many words read back wrong; None if a wait was cut short, otherwise whether the
+/// machine was idle during both waits; and the window's pages with a word that still read wrong
+/// from RAM (more than MAX_RETIRED of them stands for at least that many).
+fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool) -> (usize, Option<bool>, BTreeSet<usize>) {
     let mut count = 0;
     let mut idle = true;
+    let mut bad_pages = BTreeSet::new();
     for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
         window.fill(pattern);
         if inject && round == 0 {
@@ -757,54 +817,15 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         }
         let held = hold(config);
         // A wait that was cut short may still have been long enough for a word to flip.
-        let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(count));
+        let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(count), &mut bad_pages);
         report(window, frames, &flips);
         count += all;
         let Some(idle_meanwhile) = held else {
-            return (count, None);
+            return (count, None, bad_pages);
         };
         idle &= idle_meanwhile;
     }
-    (count, Some(idle))
-}
-
-/// Log each flip with its physical address, and retire each frame that still holds a wrong value.
-/// `frames` holds the window's frame numbers as they were before the scan.
-fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
-    let mut retired = None;
-    for flip in flips {
-        let page = flip.word * WORD / PAGE;
-        let frame = frames[page];
-        let expected = flip.pattern.word(flip.word);
-        let mut message = format!(
-            "FLIP at physical 0x{:x}: wrote 0x{expected:016x}, read 0x{:016x} (bits 0x{:016x}), reread 0x{:016x}, {:x?}; \
-             to exclude the frame at boot: memmap=4K$0x{:x}",
-            frame as usize * PAGE + flip.word * WORD % PAGE,
-            flip.found,
-            flip.found ^ expected,
-            flip.reread,
-            flip.pattern,
-            frame as usize * PAGE,
-        );
-        // Once retired, the page is in another frame, so retire it only once.
-        if retired == Some(page) {
-            message += "; frame already retired";
-        } else {
-            message += &match window.frames(page, 1) {
-                Err(error) => format!("; could not recheck the frame: {error}"),
-                Ok(now) if now[0] != frame => format!("; page migrated to frame 0x{:x} during the scan, either may be at fault", now[0]),
-                Ok(_) if flip.reread == expected => "; the reread was right, so the frame itself holds the right value".to_string(),
-                Ok(_) => {
-                    retired = Some(page);
-                    match window.retire(page) {
-                        Ok(()) => "; frame retired until reboot".to_string(),
-                        Err(error) => format!("; could not retire the frame: {error}"),
-                    }
-                }
-            };
-        }
-        log(CRITICAL, &message);
-    }
+    (count, Some(idle), bad_pages)
 }
 
 /// Which physical frames have been through a complete scan.
@@ -894,32 +915,42 @@ impl Scanner<'_> {
         }
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
-        let (flips, idle) = scan(&mut window, &frames, self.config, self.seed, inject);
+        let (flips, idle, bad_pages) = scan(&mut window, &frames, self.config, self.seed, inject);
         self.flips += flips;
         if flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
         }
         self.idle = idle == Some(true);
+        // The kernel may have moved some pages to other frames meanwhile, as far as a second
+        // lookup can tell.
+        let after = window.frames(0, frames.len())?;
+        let doomed = frames_to_retire(&bad_pages, &frames, &after);
         if idle.is_none() {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
-            return Ok(false);
-        }
-        // Credit only the frames that kept their page through the scan, as far as a second
-        // lookup can tell: the kernel may have moved some pages to other frames meanwhile.
-        let mut moved = 0;
-        for (&frame, &now) in frames.iter().zip(&window.frames(0, frames.len())?) {
-            if frame == now {
-                self.coverage.mark(frame);
-            } else {
-                moved += 1;
+        } else {
+            // Credit only the frames that kept their page through the scan.
+            let mut moved = 0;
+            for (&frame, &now) in frames.iter().zip(&after) {
+                if frame == now {
+                    self.coverage.mark(frame);
+                } else {
+                    moved += 1;
+                }
             }
+            let first = block.index * self.block_bytes / PAGE as u64;
+            let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
+            let how = if claim.is_some() { "claimed" } else { "unclaimed" };
+            log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {flips} flips", block.index, frames.len()));
         }
-        let first = block.index * self.block_bytes / PAGE as u64;
-        let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
-        let how = if claim.is_some() { "claimed" } else { "unclaimed" };
-        log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {flips} flips", block.index, frames.len()));
-        // `window` is dropped before `claim`: the block must be empty again to be offlined.
-        Ok(true)
+        // The block must be empty again to be offlined, so `window` goes before `claim`. Frames are
+        // retired only after that: the kernel won't online a block with a retired frame again, and
+        // a block left in ZONE_MOVABLE would serve later windows instead of their claimed blocks.
+        drop(window);
+        drop(claim);
+        for frame in doomed {
+            retire(frame);
+        }
+        Ok(idle.is_some())
     }
 
     /// Wait until the machine is idle or `due` has come, and has memory to spare for a window.
@@ -1154,27 +1185,40 @@ mod tests {
     fn every_pattern_notices_one_flipped_bit() {
         for pattern in Pattern::pair(12345) {
             let mut window = Window::new(4 * PAGE).unwrap();
+            let mut bad_pages = BTreeSet::new();
             window.fill(pattern);
-            assert_eq!(window.compare(pattern, 1).1, 0);
+            assert_eq!(window.compare(pattern, 1, &mut bad_pages).1, 0);
             window.flip(700, 63);
-            let (flips, count) = window.compare(pattern, 1);
+            let (flips, count) = window.compare(pattern, 1, &mut bad_pages);
             assert_eq!(count, 1);
             assert_eq!((flips[0].word, flips[0].found ^ pattern.word(700)), (700, 1 << 63));
             assert_eq!(flips[0].reread, flips[0].found);
+            assert_eq!(bad_pages, BTreeSet::from([700 * WORD / PAGE]));
         }
     }
 
     #[test]
-    fn compare_lists_at_most_limit_flips_but_counts_all() {
+    fn compare_lists_at_most_limit_flips_but_counts_all_and_finds_their_pages() {
         let mut window = Window::new(4 * PAGE).unwrap();
         let pattern = Pattern::pair(12345)[0];
+        let mut bad_pages = BTreeSet::new();
         window.fill(pattern);
         for word in [3, 400, 2000] {
             window.flip(word, 0);
         }
-        let (flips, count) = window.compare(pattern, 2);
+        let (flips, count) = window.compare(pattern, 2, &mut bad_pages);
         assert_eq!(flips.iter().map(|flip| flip.word).collect::<Vec<_>>(), [3, 400]);
         assert_eq!(count, 3);
+        assert_eq!(bad_pages, BTreeSet::from([0, 3]));
+    }
+
+    #[test]
+    fn only_frames_that_kept_their_page_are_retired() {
+        let bad_pages = BTreeSet::from([1, 3]);
+        assert_eq!(frames_to_retire(&bad_pages, &[10, 11, 12, 13], &[10, 11, 12, 99]), [11]);
+        let too_many = (0..=MAX_RETIRED).collect();
+        let frames: Vec<u64> = (0..=MAX_RETIRED as u64).collect();
+        assert!(frames_to_retire(&too_many, &frames, &frames).is_empty());
     }
 
     #[test]
@@ -1220,7 +1264,7 @@ mod tests {
         let pattern = Pattern::pair(12345)[0];
         let started = Instant::now();
         window.fill(pattern);
-        assert_eq!(window.compare(pattern, 1).1, 0);
+        assert_eq!(window.compare(pattern, 1, &mut BTreeSet::new()).1, 0);
         assert!(started.elapsed().as_secs_f64() >= 2.0 * window.bytes() as f64 / PACE);
     }
 

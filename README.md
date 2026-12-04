@@ -95,16 +95,20 @@ tenth during the wait.
 
 ## When it finds something
 
-A `FLIP` line gives the physical address, the expected and found values, a second read from
-RAM, and a `memmap=4K$0x...` kernel parameter that excludes the frame at boot (some
-bootloaders, such as GRUB, need the `$` escaped). If the second read is wrong too, and the
-page didn't move to another frame during the scan, the kernel retires the frame until reboot
-(`MADV_SOFT_OFFLINE`). A second read that is right points at the path between RAM and the
-CPU rather than at the frame.
+A `FLIP` line gives the physical address, the expected and found values, and a second read
+from RAM. A second read that is right points at the path between RAM and the CPU rather than
+at the frame.
+
+If the second read is wrong too, and the page didn't move to another frame during the scan,
+flipscan asks the kernel to retire the frame until reboot (soft-offlining, through
+`/sys/devices/system/memory/soft_offline_page`), once the window is freed and its block is
+back in its zone. The line that says so also gives a `memmap=4K$0x...` kernel parameter that
+excludes the frame at boot (some bootloaders, such as GRUB, need the `$` escaped). When more
+than 16 frames of one window hold wrong values, flipscan retires none of them: that many
+point at unstable settings rather than at bad cells.
 
 After an offline, the kernel refuses to online a block with a retired frame, so flipscan
-leaves such a block where it is (in ZONE_MOVABLE if it was claimed), and doesn't claim it
-again.
+doesn't claim such a block again.
 
 `--inject` takes this path too, so it retires one healthy frame until reboot.
 
