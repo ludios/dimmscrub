@@ -67,6 +67,8 @@ claimed block, the block is left offline until reboot (at most 4 blocks). To bri
 ## Side effects
 
 - About 6 kernel log lines per claimed block ("Built 1 zonelists ..."), plus udev events.
+  Each block that cannot be offlined because of a page the kernel cannot move adds a dump of
+  that page ("page dumped because: unmovable page"), about 6 more lines, once per pass.
 - Other processes' pages in a block are migrated once per pass.
 - If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
   next start, which reads `/run/flipscan.claim` and puts it back.
