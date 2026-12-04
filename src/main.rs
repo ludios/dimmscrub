@@ -615,6 +615,8 @@ struct Scanner<'a> {
     block_bytes: u64,
     /// Frames scanned during the current pass.
     coverage: Coverage,
+    /// Blocks claimed during the current pass.
+    claimed: usize,
     /// Flips found since start.
     flips: usize,
     /// The seed of the current pass's patterns.
@@ -650,6 +652,7 @@ impl Scanner<'_> {
     /// Scan one window's worth of frames, taken from `block` when it can be claimed.
     fn scan_block(&mut self, block: Block) -> io::Result<()> {
         let claim = self.claim(block);
+        self.claimed += usize::from(claim.is_some());
         let mut window = Window::new(self.block_bytes as usize)?;
         let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
         // An unclaimed window gets mostly the same free frames as the one before it.
@@ -696,8 +699,10 @@ impl Scanner<'_> {
             pass += 1;
             let started = Instant::now();
             self.coverage = Coverage::default();
+            self.claimed = 0;
             self.seed = random();
-            for block in online_blocks()? {
+            let blocks = online_blocks()?;
+            for &block in &blocks {
                 if !calm(self.config, self.block_bytes) {
                     log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
                 }
@@ -718,11 +723,13 @@ impl Scanner<'_> {
             log(
                 INFO,
                 &format!(
-                    "pass {pass}: tested {} of {} MiB ({}%) in {} s, {} flips since start",
+                    "pass {pass}: tested {} of {} MiB ({}%) in {} s, claimed {} of {} blocks, {} flips since start",
                     tested >> 20,
                     total >> 20,
                     tested * 100 / total,
                     started.elapsed().as_secs(),
+                    self.claimed,
+                    blocks.len(),
                     self.flips
                 ),
             );
@@ -775,6 +782,7 @@ fn start(config: &Config) -> io::Result<()> {
         config,
         block_bytes: block_size()?,
         coverage: Coverage::default(),
+        claimed: 0,
         flips: 0,
         seed: 0,
         inject: config.inject,
