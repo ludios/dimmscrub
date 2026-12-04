@@ -258,11 +258,11 @@ fn sleep_until(time: SystemTime) -> bool {
 }
 
 /// When the next block is due even if the machine is busy: the blocks still to scan, `left` of
-/// them counting the next one, are spread evenly from `previous`, when the last one ended, until
-/// `deadline`.
+/// them counting the next one, are spread evenly over the time from `previous`, when the last one
+/// ended, until `deadline`, so that the last one starts a share of that time before `deadline`.
 fn due(previous: SystemTime, deadline: SystemTime, left: usize) -> SystemTime {
-    assert!(left > 0, "no block is left to be due");
-    previous + deadline.duration_since(previous).unwrap_or_default() / left as u32
+    assert!(left > 0, "a block must be left to be due");
+    previous + deadline.duration_since(previous).unwrap_or_default() / (left as u32 + 1)
 }
 
 /// How far the walk over all blocks has got.
@@ -1008,7 +1008,8 @@ impl Scanner<'_> {
             self.flips
         );
         let late = now.duration_since(deadline).unwrap_or_default();
-        if hours(late) >= 0.1 {
+        // With --within 0, every block is due at once, and a pass is late by design.
+        if !self.config.within.is_zero() && hours(late) >= 0.1 {
             message += &format!("; {:.1} h past its deadline", hours(late));
         }
         log(INFO, &message);
@@ -1193,8 +1194,8 @@ mod tests {
     fn blocks_are_spread_evenly_until_the_deadline() {
         let previous = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         let deadline = previous + Duration::from_secs(300);
-        assert_eq!(due(previous, deadline, 3), previous + Duration::from_secs(100));
-        assert_eq!(due(previous, deadline, 1), deadline);
+        assert_eq!(due(previous, deadline, 3), previous + Duration::from_secs(75));
+        assert_eq!(due(previous, deadline, 1), previous + Duration::from_secs(150));
         assert_eq!(due(deadline, previous, 5), deadline, "a late block is due at once");
     }
 
