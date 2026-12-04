@@ -769,6 +769,8 @@ fn lock() -> io::Result<fs::File> {
 fn start(config: &Config) -> io::Result<()> {
     let _lock = lock()?;
     recover()?;
+    // If pagemap hides frame numbers, or mlock fails, find out before moving anyone's pages.
+    Window::new(PAGE)?.frames(0, 1)?;
     let mut scanner = Scanner {
         config,
         block_bytes: block_size()?,
