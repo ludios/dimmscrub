@@ -60,6 +60,9 @@ A pass whose deadline went by while flipscan wasn't running gets a whole `--with
 - 4 KiB pages; with another page size (as on some arm64 and ppc64 kernels), flipscan stops at start
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
 - one NUMA node; on several, the window is not steered to the claimed block's node
+
+Optional:
+
 - resctrl memory bandwidth monitoring (`CONFIG_X86_CPU_RESCTRL`; AMD Zen 2 and later, Intel
   Xeon) to judge idleness by DRAM traffic; without it, flipscan goes by CPU use
 
