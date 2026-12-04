@@ -138,6 +138,7 @@ ZONE_MOVABLE, which holds no kernel data, so its blocks can be claimed in every 
 ## Testing
 
     cargo test         # unit tests
-    tests/vm/test      # runs flipscan as root in a NixOS VM; needs Nix and KVM
+    tests/vm/test      # runs flipscan as root in a NixOS VM; needs x86-64 NixOS with KVM
 
-`tests/vm/vm` runs that VM in the background and gives a root shell in it.
+`tests/vm/vm up` starts that VM in the background, and `tests/vm/vm ssh` gives a root shell
+in it.

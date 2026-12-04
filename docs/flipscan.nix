@@ -1,4 +1,4 @@
-# NixOS module, which tests/vm/test runs. Usage: imports = [ ./flipscan/docs/flipscan.nix ];
+# NixOS module; tests/vm/test starts its unit in a VM (by hand, not at boot). Usage: imports = [ ./flipscan/docs/flipscan.nix ];
 { pkgs, lib, ... }:
 let
   flipscan = pkgs.rustPlatform.buildRustPackage {

@@ -153,8 +153,10 @@ The code isn't formatted by rustfmt (some lines are longer than 100 columns); do
 
 Running the program for real requires root and takes memory blocks offline, so don't run it on this machine; run it in the VM, where you are root:
 
-	cargo build && tests/vm/vm up
+	rejoin sh -c 'cargo build && tests/vm/vm up'
 	tests/vm/vm ssh /flipscan/target/debug/flipscan --passes 1 --hold 0 --within 0
+
+The first `up` builds qemu and the VM, for minutes; after a change to src/, `up` rebuilds the module's package and reboots the VM, which takes about 30 s.
 
 `tests/vm/vm flip ADDRESS BIT` flips a bit of the VM's RAM from outside the VM, as a failing cell would. The top of `tests/vm/vm` tells the rest.
 
@@ -171,7 +173,7 @@ If you changed what flipscan does, or anything in tests/vm, also run the VM test
 
 `tests/vm/test NAME...` runs only the tests named. If you changed `docs/flipscan.nix`, `Cargo.toml`, or `Cargo.lock`, at least run `tests/vm/test service`, which builds the module's package into the VM and runs its unit.
 
-The VM is shared by every session in this checkout: runs of `tests/vm/test` take turns, but they don't wait for whatever you run with `tests/vm/vm ssh`, so ask other sessions before you claim memory blocks in it by hand.
+The VM is shared by every session in this checkout: runs of `tests/vm/test` take turns, and `tests/vm/vm up` and `down` won't replace or stop the VM during a run, but runs don't wait for whatever you run with `tests/vm/vm ssh`, so ask other sessions before you claim memory blocks in it by hand. Don't edit `tests/vm/*` in this checkout while `target/vm/test.lock` is held (`flock -n target/vm/test.lock true` fails then); work on them in a clone of your own, which gets its own VM.
 
 # Using git safely
 

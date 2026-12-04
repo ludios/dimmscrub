@@ -1,7 +1,8 @@
 """
-Pin a page of anonymous memory where the kernel can neither migrate it nor
-see that it can't, the way a long-lived DMA buffer would be: then offlining
-its memory block retries inside the kernel until a signal arrives.
+Hold a reference to a page of anonymous memory in a pipe that nobody reads
+(vmsplice). The page passes the check that offlining makes before it starts,
+because the page looks movable, but each attempt to migrate it fails: so
+offlining its memory block retries inside the kernel until a signal arrives.
 
 Prints the page's physical address, then waits to be killed.
 """
