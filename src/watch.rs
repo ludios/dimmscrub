@@ -160,13 +160,21 @@ struct Seen {
 }
 
 impl Seen {
-    /// What the scanner has published, and the machine's memory blocks. Fails only where the
-    /// kernel doesn't tell of memory blocks, or of its host name; whatever the scanner hasn't
-    /// published is taken as empty.
+    /// What the scanner has published, and the machine's memory blocks. Fails if we may not
+    /// read the scanner's status (only root may), or where the kernel doesn't tell of memory
+    /// blocks or of its host name; whatever the scanner hasn't published is taken as empty.
     fn read() -> io::Result<Seen> {
         // Read before the frames, which the scanner writes first: frames older than the status
         // could show a window in the step of the next one.
-        let text = fs::read_to_string(STATUS_FILE).ok();
+        let mut text = None;
+        match read_trimmed(STATUS_FILE) {
+            Ok(status) => text = Some(status),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(io::Error::new(error.kind(), format!("{error}; only root may see what the scanner is doing")));
+            }
+            Err(error) => return Err(error),
+        }
         let status = text.as_deref().and_then(Status::parse);
         // Not by a try at LOCK_FILE: a scanner that starts just then would find it locked, and exit.
         let running = status.as_ref().is_some_and(|status| status.step != Step::Stopped && alive(status.pid));

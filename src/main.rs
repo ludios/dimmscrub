@@ -15,7 +15,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -152,21 +152,22 @@ fn invalid(message: String) -> io::Error {
 /// Give `file` the contents `bytes` all at once, by way of `file` with ".new" after its name: a
 /// reader can't get half of them, and if we die halfway, `file` keeps what it had. (A power cut
 /// can still lose them: nothing is synced to disk.) We must be the only writer of `file`.
-/// If `public`, everyone may read the file, whatever our umask; otherwise the umask decides.
-fn replace(file: &Path, bytes: &[u8], public: bool) -> io::Result<()> {
+/// Only the file's owner (we, as root) may read or write it, whatever our umask: some of these
+/// files tell physical frame numbers, which the kernel keeps from other users.
+fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
-    fs::write(&temporary, bytes)?;
-    if public {
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
-    }
+    let mut staged = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temporary)?;
+    // `mode` doesn't apply to a temporary file that an earlier flipscan left behind.
+    staged.set_permissions(fs::Permissions::from_mode(0o600))?;
+    staged.write_all(bytes)?;
     fs::rename(&temporary, file)
 }
 
-/// Give `file`, which viewers read without being root, the contents `bytes`. A failure leaves
-/// viewers with old news and nothing worse, so it is only logged.
+/// Give `file`, which viewers read, the contents `bytes`. A failure leaves viewers with old news
+/// and nothing worse, so it is only logged.
 fn publish(file: &str, bytes: &[u8]) {
-    if let Err(error) = replace(Path::new(file), bytes, true) {
+    if let Err(error) = replace(Path::new(file), bytes) {
         log(DEBUG, &format!("{file}: not written: {error}"));
     }
 }
@@ -421,7 +422,7 @@ impl Progress {
             return;
         };
         let started = self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        if let Err(error) = replace(file, format!("{started} {}\n", self.next).as_bytes(), false) {
+        if let Err(error) = replace(file, format!("{started} {}\n", self.next).as_bytes()) {
             log(WARNING, &format!("{}: progress not saved: {error}", file.display()));
         }
     }
@@ -1451,8 +1452,10 @@ impl Scanner<'_> {
         if progress.next > 0 {
             log(INFO, &format!("continuing the current pass from block {}", progress.next));
         }
-        // What an earlier scanner tested isn't part of any pass that `status` tells of.
+        // What an earlier scanner tested isn't part of any pass that `status` tells of, and its
+        // window is gone.
         publish(TESTED_FILE, &[]);
+        publish(WINDOW_FILE, &[]);
         let mut pass = 0;
         loop {
             if let Ok(rest) = progress.started.duration_since(SystemTime::now()) {

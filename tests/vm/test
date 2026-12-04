@@ -36,11 +36,9 @@ block_of() {
     echo $(($1 / 0x$(guest 'cat /sys/devices/system/memory/block_size_bytes')))
 }
 
-# Start flipscan in the background with arguments $1, logging to /tmp/flipscan.log. It gets the
-# umask of the nixpkgs fork's unit, under which everyone must still be able to read what it
-# publishes for viewers.
+# Start flipscan in the background with arguments $1, logging to /tmp/flipscan.log.
 start_flipscan() {
-    guest "umask 077; setsid -f sh -c 'exec $flipscan $1 < /dev/null > /tmp/flipscan.log 2>&1'
+    guest "setsid -f sh -c 'exec $flipscan $1 < /dev/null > /tmp/flipscan.log 2>&1'
         for i in \$(seq 100); do pgrep -x flipscan > /dev/null && exit; sleep 0.1; done
         cat /tmp/flipscan.log; exit 1" || fail "flipscan didn't start"
 }
@@ -329,16 +327,16 @@ test_progress() {
     grep -qE '^<6>flipscan: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
 }
 
-# `flipscan status` draws a pass in progress: first a held window (also for a user who isn't
-# root), then tested frames. `flipscan watch` draws on a terminal until q is pressed. `status`
-# says when nothing is published, and when the scanner has gone.
+# `flipscan status` draws a pass in progress: first a held window, then tested frames. `flipscan
+# watch` draws on a terminal until q is pressed. `status` says when nothing is published, and when
+# the scanner has gone. Only root may read what the scanner publishes.
 test_status() {
     local picture
     picture=$(guest "$binary status")
     grep -q "hasn't published anything" <<< "$picture" || fail "status didn't say that nothing is published: $picture"
     start_flipscan '--hold 3'
     picture=$(guest "for i in \$(seq 300); do
-            picture=\$(runuser -u nobody -- $binary status)
+            picture=\$($binary status)
             case \$picture in *'holding pattern'*) break ;; esac
             sleep 0.1
         done
@@ -347,6 +345,8 @@ test_status() {
     # An unclaimed window may have less than half of every cell that it has frames in.
     grep -qE '^ +0x[0-9a-f]+ .*[Hh]' <<< "$picture" || fail "the map doesn't show the held window: $picture"
     ! grep -q "isn't running" <<< "$picture" || fail "status took the scanner for gone: $picture"
+    picture=$(guest "stat -c %a /run/flipscan.status /run/flipscan.tested /run/flipscan.window | tr '\n' ' '; runuser -u nobody -- $binary status 2>&1; echo exit=\$?")
+    [[ $picture == '600 600 600 '*'only root may see what the scanner is doing'*exit=1 ]] || fail "someone other than root can read what the scanner publishes: $picture"
     await_log ': claimed, ' 60
     picture=$(guest "$binary status")
     grep -qE '^ +0x[0-9a-f]+ .*█' <<< "$picture" || fail "the map doesn't show the frames that the first claimed window tested: $picture"

@@ -116,7 +116,7 @@ tenth during the wait.
     flipscan watch      # what the running flipscan is doing, drawn anew every second; q quits
     flipscan status     # the same picture, printed once
 
-Neither needs root. This is the test VM, 54 s into a pass with `--hold 3 --within 0`:
+Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 54 s into a pass with `--hold 3 --within 0`:
 
     flipscan on flipscan-vm
     24 memory blocks of 128 MiB; each cell is 8 MiB of physical RAM
@@ -214,7 +214,7 @@ A flip that flipscan itself reports, and that its second read confirms, is a rea
   options. Something that wants other options must then remount it.
 - Only one flipscan scans at a time: a second one exits, because the first one holds a lock on
   `/run/flipscan.lock`.
-- For `flipscan watch`, flipscan keeps three files that everyone may read: `/run/flipscan.status` (text, a line for each field; it has the physical addresses of flips), and `/run/flipscan.tested` and `/run/flipscan.window` (one bit for each 4 KiB frame of the physical address space, up to the highest frame marked: about 2 MiB each on a machine with 64 GiB).
+- For `flipscan watch`, flipscan keeps three files that only root may read: `/run/flipscan.status` (text, a line for each field; it has the physical addresses of flips), and `/run/flipscan.tested` and `/run/flipscan.window` (one bit for each 4 KiB frame of the physical address space, up to the highest frame marked: about 2 MiB each on a machine with 64 GiB).
 
 ## Testing
 
