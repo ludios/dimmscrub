@@ -46,9 +46,9 @@ group was removed, it goes by CPU time instead: the machine counts as idle while
 `--idle-cpu` percent of it is busy (neither idle nor waiting for IO). flipscan measures only
 while it sleeps itself, so that its own work doesn't count: over each window's holds, and over
 each minute (or less, until the block is due) that a block waits. A hold shorter than a second
-is too short to tell whether the machine is idle, so with `--hold` under 1, each block waits
-while the machine is watched for a minute (or less, until the block is due), even if the machine
-is idle.
+is too short to tell whether the machine is idle, so with `--hold` under 1, the block after each
+scanned window waits for at least one watch of a minute (or less, until the block is due), even
+on an idle machine.
 
 Under systemd, `StateDirectory=flipscan` (as in `docs/flipscan.service`) gives flipscan
 `/var/lib/flipscan`, where it keeps the current pass's progress. A restart then continues the
