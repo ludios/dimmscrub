@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ const CACHE_LINE: usize = 64;
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
 /// Names the block we have claimed, so that a later run can undo a claim we died holding.
 const CLAIM_FILE: &str = "/run/flipscan.claim";
+/// Locked for as long as flipscan runs, so that only one flipscan runs at a time.
+const LOCK_FILE: &str = "/run/flipscan.lock";
 /// Offlining may retry forever inside the kernel; a signal is the only way out.
 const STATE_TIMEOUT_SECS: u32 = 60;
 const MAX_FLIPS_LOGGED: usize = 32;
@@ -234,8 +237,10 @@ fn unclaim(block: Block, zone: &str) -> io::Result<()> {
 
 /// Undo a claim recorded in CLAIM_FILE that its owner could not release.
 fn recover() -> io::Result<()> {
-    let Ok(record) = fs::read_to_string(CLAIM_FILE) else {
-        return Ok(());
+    let record = match fs::read_to_string(CLAIM_FILE) {
+        Ok(record) => record,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     let fields = record.split_once(' ').and_then(|(index, zone)| Some((index.parse().ok()?, zone)));
     let Some((index, zone)) = fields else {
@@ -263,8 +268,10 @@ impl Claim {
         if poisoned(block)? {
             return Err(invalid("block has a retired frame, which keeps the kernel from onlining it again after an offline".to_string()));
         }
-        let mut record = fs::OpenOptions::new().write(true).create_new(true).open(CLAIM_FILE)?;
-        write!(record, "{} {zone}", block.index)?;
+        // A crash must not leave half a record, so write all of it before it gets its name.
+        let temporary = format!("{CLAIM_FILE}.new");
+        fs::write(&temporary, format!("{} {zone}", block.index))?;
+        fs::rename(&temporary, CLAIM_FILE)?;
         let claim = Claim { block, zone };
         block.set_state("offline")?;
         block.set_state("online_movable")?;
@@ -679,6 +686,33 @@ fn parse_args() -> Config {
     config
 }
 
+/// Lock LOCK_FILE, or fail if another flipscan has. A second flipscan would take this one's
+/// claim for a claim that its owner died holding, and undo it.
+/// Returns the file, which keeps the lock until it is closed.
+fn lock() -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(LOCK_FILE)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(error.kind(), format!("{LOCK_FILE}: {error}; is another flipscan running?")));
+    }
+    Ok(file)
+}
+
+/// Undo any claim left behind, then scan until stopped or `config.passes` is reached.
+fn start(config: &Config) -> io::Result<()> {
+    let _lock = lock()?;
+    recover()?;
+    let mut scanner = Scanner {
+        config,
+        block_bytes: block_size()?,
+        coverage: Coverage::default(),
+        flips: 0,
+        inject: config.inject,
+        stubborn: BTreeSet::new(),
+    };
+    scanner.run()
+}
+
 fn main() {
     let config = parse_args();
     assert_eq!(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }, PAGE as libc::c_long, "only 4 KiB pages are supported");
@@ -686,15 +720,7 @@ fn main() {
     // Be the first process the OOM killer picks, and the last the scheduler does.
     fs::write("/proc/self/oom_score_adj", "1000").expect("cannot set oom_score_adj");
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
-    let scanner = recover().and_then(|()| block_size()).map(|block_bytes| Scanner {
-        config: &config,
-        block_bytes,
-        coverage: Coverage::default(),
-        flips: 0,
-        inject: config.inject,
-        stubborn: BTreeSet::new(),
-    });
-    if let Err(error) = scanner.and_then(|mut scanner| scanner.run()) {
+    if let Err(error) = start(&config) {
         log(CRITICAL, &format!("giving up: {error}"));
         std::process::exit(1);
     }

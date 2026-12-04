@@ -139,6 +139,16 @@ test_sigterm() {
     guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
 }
 
+# A second flipscan exits, instead of taking the first one's claim for one that its owner died holding.
+test_second_instance() {
+    local log
+    start_flipscan '--hold 4'
+    log=$(guest "$flipscan --hold 4 2>&1; echo exit=\$?")
+    stop_flipscan > /dev/null
+    grep -q 'is another flipscan running?' <<< "$log" || fail "the second flipscan didn't see the first: $log"
+    [[ $log == *exit=1 ]] || fail "the second flipscan didn't exit with status 1: $log"
+}
+
 test_sigkill() {
     local before claim log
     before=$(layout)
@@ -202,7 +212,7 @@ test_stuck_offline() {
     [[ $(layout | grep "^memory$block ") == "memory$block online Movable" ]] || fail "block $block isn't back in Movable: $(layout)"
 }
 
-all_tests=(pass no_claim inject flip flip_outside sigterm sigkill service memory_short stuck_offline)
+all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service memory_short stuck_offline)
 
 if [[ ${1:-} == test_* ]]; then
     set -E
