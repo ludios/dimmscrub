@@ -74,8 +74,10 @@ struct Config {
 }
 
 /// Print one line to stderr with a syslog priority prefix, which journald maps to a log level.
+/// A failed write (e.g. EIO once the terminal has hung up) is ignored, so that it can't
+/// interrupt undoing a claim, as eprintln!'s panic would.
 fn log(priority: u8, message: &str) {
-    eprintln!("<{priority}>flipscan: {message}");
+    let _ = writeln!(io::stderr(), "<{priority}>flipscan: {message}");
 }
 
 extern "C" fn on_signal(signal: libc::c_int) {
