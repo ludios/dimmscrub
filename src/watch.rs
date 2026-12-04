@@ -561,14 +561,8 @@ mod tests {
         status.step = Step::Writing;
         status.flips = 1;
         status.flip_addresses = vec![33 * PAGE as u64 + 8];
-        let mut tested = Coverage::default();
-        for frame in (0..10).chain([32]) {
-            tested.mark(frame);
-        }
-        let mut window = Coverage::default();
-        for frame in [9, 16, 17, 18] {
-            window.mark(frame);
-        }
+        let tested = (0..10).chain([32]).collect();
+        let window = [9, 16, 17, 18].into_iter().collect();
         Seen { host: "host".to_string(), block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, tested, window }
     }
 

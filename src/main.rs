@@ -1211,6 +1211,17 @@ impl Coverage {
     }
 }
 
+impl FromIterator<u64> for Coverage {
+    /// The coverage that marks exactly `frames`.
+    fn from_iter<I: IntoIterator<Item = u64>>(frames: I) -> Coverage {
+        let mut coverage = Coverage::default();
+        for frame in frames {
+            coverage.mark(frame);
+        }
+        coverage
+    }
+}
+
 /// The walk over all memory blocks, and what it has learned so far.
 struct Scanner<'a> {
     config: &'a Config,
@@ -1270,12 +1281,8 @@ impl Scanner<'_> {
                 return Ok(true);
             }
         }
-        let mut in_window = Coverage::default();
-        for &frame in &frames {
-            in_window.mark(frame);
-        }
-        publish(WINDOW_FILE, &in_window.to_bytes());
-        drop(in_window);
+        // A temporary, so that the bitmap is freed before the scan rather than after it.
+        publish(WINDOW_FILE, &frames.iter().copied().collect::<Coverage>().to_bytes());
         self.status.window_claimed = claim.is_some();
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
@@ -1793,20 +1800,14 @@ mod tests {
 
     #[test]
     fn coverage_counts_each_frame_once() {
-        let mut coverage = Coverage::default();
-        for frame in [5, 5, 64, 1 << 24] {
-            coverage.mark(frame);
-        }
+        let coverage: Coverage = [5, 5, 64, 1 << 24].into_iter().collect();
         assert_eq!(coverage.frames(), 3);
         assert!(coverage.has(64) && !coverage.has(65) && !coverage.has(1 << 30));
     }
 
     #[test]
     fn coverage_counts_the_marked_frames_of_a_range() {
-        let mut coverage = Coverage::default();
-        for frame in [0, 5, 63, 64, 127, 128, 200] {
-            coverage.mark(frame);
-        }
+        let coverage: Coverage = [0, 5, 63, 64, 127, 128, 200].into_iter().collect();
         for (frames, count) in [(0..0, 0), (0..1, 1), (1..5, 0), (0..64, 3), (5..65, 3), (63..129, 4), (64..128, 2), (129..1 << 40, 1), (0..u64::MAX, 7)] {
             assert_eq!(coverage.count(frames.clone()), count, "{frames:?}");
         }
