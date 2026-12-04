@@ -1546,28 +1546,21 @@ fn progress_file() -> Option<PathBuf> {
     Some(Path::new(first).join("progress"))
 }
 
-/// Check what flipscan needs from the kernel and from its privileges, which waiting won't bring,
-/// and make this process the first one that the OOM killer picks, and the last one that the
-/// scheduler does. Returns the bytes per memory block.
-fn prepare() -> io::Result<u64> {
+/// Check what flipscan needs from the kernel and from its privileges: 4 KiB pages, the memory
+/// blocks' sysfs, frame numbers in pagemap, and mlock. Returns the bytes per memory block.
+fn check() -> io::Result<u64> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page != PAGE as libc::c_long {
         return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but flipscan supports only 4 KiB pages")));
     }
-    if let Err(error) = fs::write("/proc/self/oom_score_adj", "1000") {
-        return Err(io::Error::new(error.kind(), format!("can't set oom_score_adj: {error}")));
-    }
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
-    // If pagemap hides frame numbers, or mlock fails, find out before moving anyone's pages.
+    let block_bytes = block_size()?;
+    // If pagemap hides frame numbers, or mlock fails, find out before claiming a block.
     Window::new(PAGE)?.frames(0, 1)?;
-    block_size()
+    Ok(block_bytes)
 }
 
-/// Undo any claim left behind, then scan memory blocks of `block_bytes` each until stopped or
-/// `config.passes` is reached. Unlike those of `prepare`, its errors may go away by themselves.
+/// Scan memory blocks of `block_bytes` each until stopped or `config.passes` is reached.
 fn start(config: &Config, block_bytes: u64) -> io::Result<()> {
-    let _lock = lock()?;
-    recover()?;
     if let Err(error) = mount_resctrl() {
         log(WARNING, &format!("could not mount resctrl on {RESCTRL}: {error}"));
     }
@@ -1592,6 +1585,19 @@ fn start(config: &Config, block_bytes: u64) -> io::Result<()> {
     result
 }
 
+/// Log `error`, and exit with status 1, after which our units don't start flipscan again.
+fn give_up(error: io::Error) -> ! {
+    log(CRITICAL, &format!("giving up: {error}"));
+    std::process::exit(1);
+}
+
+/// Log `error`, and exit with status 75 (EX_TEMPFAIL of sysexits.h), after which our units start
+/// flipscan again 5 minutes later.
+fn stop_for_now(error: io::Error) -> ! {
+    log(WARNING, &format!("stopping for now: {error}"));
+    std::process::exit(75);
+}
+
 fn main() {
     install_signal_handlers();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -1609,15 +1615,16 @@ fn main() {
         return;
     }
     let config = parse_args();
-    let block_bytes = prepare().unwrap_or_else(|error| {
-        log(CRITICAL, &format!("giving up: {error}"));
-        std::process::exit(1);
-    });
-    if let Err(error) = start(&config, block_bytes) {
-        log(WARNING, &format!("stopping for now: {error}"));
-        // EX_TEMPFAIL of sysexits.h: a later start may succeed.
-        std::process::exit(75);
+    // Be the first process that the OOM killer picks, and the last one that the scheduler does.
+    if let Err(error) = fs::write("/proc/self/oom_score_adj", "1000") {
+        give_up(io::Error::new(error.kind(), format!("can't set oom_score_adj: {error}")));
     }
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+    let _lock = lock().unwrap_or_else(|error| stop_for_now(error));
+    // Before the checks, so that a claim that a killed flipscan left goes back even if they fail.
+    recover().unwrap_or_else(|error| stop_for_now(error));
+    let block_bytes = check().unwrap_or_else(|error| give_up(error));
+    start(&config, block_bytes).unwrap_or_else(|error| stop_for_now(error));
 }
 
 #[cfg(test)]
