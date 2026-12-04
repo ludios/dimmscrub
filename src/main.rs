@@ -138,6 +138,15 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// Give `file` the contents `bytes` all at once, so that a crash can't leave half of them, and a
+/// reader can't get half of them.
+fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temporary = file.as_os_str().to_owned();
+    temporary.push(".new");
+    fs::write(&temporary, bytes)?;
+    fs::rename(&temporary, file)
+}
+
 /// A small text file's contents; errors name the file.
 fn read_trimmed(path: impl Into<PathBuf>) -> io::Result<String> {
     let path = path.into();
@@ -314,10 +323,7 @@ impl Progress {
             return;
         };
         let started = self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        // A crash must not leave half a file, so write all of it before it gets its name.
-        let temporary = file.with_extension("new");
-        let result = fs::write(&temporary, format!("{started} {}\n", self.next)).and_then(|()| fs::rename(&temporary, file));
-        if let Err(error) = result {
+        if let Err(error) = replace(file, format!("{started} {}\n", self.next).as_bytes()) {
             log(WARNING, &format!("{}: progress not saved: {error}", file.display()));
         }
     }
