@@ -1,0 +1,21 @@
+Checked against Linux 6.18 source on 2026-12-04 (with reviews by GPT-6 Pro, Astra 6.2 and Fable 5.2).
+
+- mlock doesn't pin a page to its frame: compaction moves mlocked pages while `vm.compact_unevictable_allowed` is 1, the default (`isolate_migratepages()`, mm/compaction.c). While a page moves, pagemap shows it without the present bit (`pte_to_pagemap_entry()`).
+- A block with a poisoned (retired) frame can be offlined, but `memory_block_online()` (drivers/base/memory.c) then refuses to online it with EHWPOISON, since 6.2. So flipscan never claims such a block, and leaves a claimed one where it is.
+- `madvise(MADV_SOFT_OFFLINE)` needs CAP_SYS_ADMIN; it's EINVAL without `CONFIG_MEMORY_FAILURE`, and EOPNOTSUPP when `vm.enable_soft_offline` is 0 (6.11+). It migrates the page and poisons the old frame until reboot.
+- `unpoison_memory()` (debugfs `hwpoison/unpoison-pfn`, module hwpoison_inject) undoes soft-offlining, unless a real hardware memory failure has happened since boot. tests/vm/poison.py uses it.
+- `offline_pages()` checks `signal_pending()`, returns EINTR, and puts the block back online (the pages it moved stay moved). `lock_device_hotplug_sysfs()` calls `restart_syscall()`, which restarts the write regardless of SA_RESTART, so one SIGALRM can be swallowed; hence the repeating timer.
+- `online_kernel` puts a block in the lowest zone whose span covers it (`default_kernel_zone_for_pfn()`); offlining the last block of DMA32 shrinks DMA32's span.
+- Offlining dissolves free hugetlb pages in the block and lowers the pool size (`dissolve_free_hugetlb_folio()`: `max_huge_pages--`).
+- A failed offline makes `set_migratetype_isolate()` dump the unmovable page (about 6 kernel log lines).
+- Memory controllers XOR data with an address-dependent keystream, so 0xAA/0x55 don't make a checkerboard of charge; a pattern and its complement still put both values in every cell.
+- DDR5 on-die ECC corrects one bit per 128-bit word inside the chip, so one weak cell stays invisible to software.
+- On xclank (Ryzen 9950X3D, 2 × DDR5, 64 GiB in 33 blocks of 2 GiB), PSI memory `some avg10` is often well above 1 (swap-ins), even with 27+ GiB available.
+
+Ideas from those reviews that aren't done:
+
+- a quick first pass (hold of about 1 s) to find stuck bits soon after boot, at the cost of more migration in a short time;
+- backing off from blocks that fail to be claimed, instead of retrying (and dumping a page) every pass;
+- an exit status that tells systemd's RestartPreventExitStatus a permanent error from a transient one;
+- DIMM temperature (spd5118 hwmon) in FLIP and pass lines;
+- `mbind()` to steer the window to the claimed block's NUMA node.
