@@ -13,6 +13,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,9 +34,17 @@ const RESCTRL: &str = "/sys/fs/resctrl";
 const CLAIM_FILE: &str = "/run/flipscan.claim";
 /// Locked for as long as flipscan runs, so that only one flipscan runs at a time.
 const LOCK_FILE: &str = "/run/flipscan.lock";
+/// Where the scanner tells viewers what it is doing: a `Status`.
+const STATUS_FILE: &str = "/run/flipscan.status";
+/// The frames tested so far in the pass, as `Coverage::to_bytes` gives them.
+const TESTED_FILE: &str = "/run/flipscan.tested";
+/// The frames of the window that the last scan began on, in the same form.
+const WINDOW_FILE: &str = "/run/flipscan.window";
 /// Offlining may retry forever inside the kernel; a signal is the only way out.
 const STATE_TIMEOUT_SECS: libc::time_t = 60;
 const MAX_FLIPS_LOGGED: usize = 32;
+/// The most flips whose addresses `Status` keeps: the latest ones.
+const MAX_FLIPS_PUBLISHED: usize = 256;
 /// More frames than this with a wrong value in one window point at unstable memory settings
 /// (timings, voltage, temperature) rather than at bad cells, so none of them are retired.
 const MAX_RETIRED: usize = 16;
@@ -139,12 +148,23 @@ fn invalid(message: String) -> io::Error {
 }
 
 /// Give `file` the contents `bytes` all at once, so that a crash can't leave half of them, and a
-/// reader can't get half of them.
-fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
+/// reader can't get half of them. If `public`, everyone may read the file, whatever our umask.
+fn replace(file: &Path, bytes: &[u8], public: bool) -> io::Result<()> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
     fs::write(&temporary, bytes)?;
+    if public {
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
+    }
     fs::rename(&temporary, file)
+}
+
+/// Give `file`, which viewers read without being root, the contents `bytes`. A failure leaves
+/// viewers with old news and nothing worse, so it is only logged.
+fn publish(file: &str, bytes: &[u8]) {
+    if let Err(error) = replace(Path::new(file), bytes, true) {
+        log(DEBUG, &format!("{file}: not written: {error}"));
+    }
 }
 
 /// A small text file's contents; errors name the file.
@@ -225,6 +245,15 @@ fn cpu_ticks() -> (u64, u64) {
     (total - ticks[3] - ticks[4], total)
 }
 
+/// How busy the machine was for some time.
+#[derive(Clone, Debug, PartialEq)]
+struct Load {
+    /// Whether that counts as idle.
+    idle: bool,
+    /// What was measured, and the limit that it was held against.
+    text: String,
+}
+
 /// How busy the machine has been since boot, to be compared with a later reading.
 struct Activity {
     at: Instant,
@@ -239,27 +268,30 @@ impl Activity {
         Activity { at: Instant::now(), traffic: dram_traffic(), cpu: cpu_ticks() }
     }
 
-    /// Whether the machine has been idle since this reading: by DRAM traffic where both readings
+    /// How busy the machine has been since this reading: by DRAM traffic where both readings
     /// counted it and the count grew, otherwise by CPU use. This means the other programs only if
-    /// we slept meanwhile. Less than a second after this reading, as after `--hold 0`, it's false:
-    /// so short a time says too little.
-    fn idle_since(&self, config: &Config) -> bool {
+    /// we slept meanwhile. Less than a second after this reading, as after `--hold 0`, the machine
+    /// doesn't count as idle: so short a time says too little.
+    fn load_since(&self, config: &Config) -> Load {
         let now = Activity::now();
         let seconds = now.at.duration_since(self.at).as_secs_f64();
         if seconds < 1.0 {
-            return false;
+            return Load { idle: false, text: "watched for less than a second, which says too little".to_string() };
         }
         let traffic = match (self.traffic, now.traffic) {
             (Some(before), Some(after)) => after.checked_sub(before),
             _ => None,
         };
         if let Some(bytes) = traffic {
-            return (bytes as f64) < config.idle_traffic * seconds;
+            let rate = bytes as f64 / seconds;
+            let text = format!("DRAM traffic {:.0} MB/s (idle below {:.0})", rate / 1e6, config.idle_traffic / 1e6);
+            return Load { idle: rate < config.idle_traffic, text };
         }
         // The kernel's iowait can go down, and so can idle when a CPU goes offline.
         let busy = now.cpu.0.saturating_sub(self.cpu.0);
         let total = now.cpu.1.saturating_sub(self.cpu.1);
-        (busy as f64) < config.idle_cpu / 100.0 * total as f64
+        let text = format!("{:.1}% of CPU time busy (idle below {}%)", busy as f64 * 100.0 / total.max(1) as f64, config.idle_cpu);
+        Load { idle: (busy as f64) < config.idle_cpu / 100.0 * total as f64, text }
     }
 }
 
@@ -323,9 +355,148 @@ impl Progress {
             return;
         };
         let started = self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        if let Err(error) = replace(file, format!("{started} {}\n", self.next).as_bytes()) {
+        if let Err(error) = replace(file, format!("{started} {}\n", self.next).as_bytes(), false) {
             log(WARNING, &format!("{}: progress not saved: {error}", file.display()));
         }
+    }
+}
+
+/// What the scanner is doing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// Between passes, until `Status::until` if that is set.
+    Resting,
+    /// The block at `Status::next` waits until the machine is idle, or until `Status::until`.
+    AwaitingIdle,
+    /// That block waits until the machine has memory to spare.
+    AwaitingMemory,
+    /// Claiming that block, then mapping and locking a window.
+    Preparing,
+    /// Writing pattern `Status::pattern` to the window.
+    Writing,
+    /// Leaving that pattern in RAM.
+    Holding,
+    /// Comparing the window with that pattern.
+    Comparing,
+    /// Freeing the window and undoing the claim.
+    Releasing,
+}
+
+/// What the scanner tells viewers through STATUS_FILE.
+#[derive(Clone, Debug, PartialEq)]
+struct Status {
+    /// The scanner's process; once it's gone, the rest is old news.
+    pid: u32,
+    /// The pass in progress, or the last one while resting, counted from 1 since the scanner
+    /// started; 0 before its first pass.
+    pass: u32,
+    /// When that pass started (before the scanner did, if a restart continued the pass).
+    started: SystemTime,
+    /// When that pass should be over: --within after `started`.
+    deadline: SystemTime,
+    /// When this process began that pass or continued it; TESTED_FILE counts from then.
+    counted_since: SystemTime,
+    /// The first block that this process visits in that pass: above 0 if a restart continued it.
+    first: u64,
+    /// The block that the pass is at; it has visited every block below this one.
+    next: u64,
+    /// How many blocks this process visits in that pass.
+    blocks: usize,
+    /// How many of them it has visited so far.
+    visited: usize,
+    /// How many of those it claimed and scanned.
+    claimed: usize,
+    step: Step,
+    /// When the step began; for several of the same step in a row, when the first one did.
+    since: SystemTime,
+    /// When the step is expected to end, or will end at the latest, if that is known.
+    until: Option<SystemTime>,
+    /// Whether the block of the window in WINDOW_FILE was claimed.
+    window_claimed: bool,
+    /// Which of a scan's two patterns is in the window: 1 or 2.
+    pattern: usize,
+    /// How busy the machine was when last watched.
+    load: Option<Load>,
+    /// Flips found since the scanner started.
+    flips: usize,
+    /// The physical addresses of the latest of them, MAX_FLIPS_PUBLISHED at most.
+    flip_addresses: Vec<u64>,
+}
+
+impl Status {
+    /// The status of a scanner that has just started.
+    fn new() -> Status {
+        let now = SystemTime::now();
+        Status {
+            pid: std::process::id(),
+            pass: 0,
+            started: now,
+            deadline: now,
+            counted_since: now,
+            first: 0,
+            next: 0,
+            blocks: 0,
+            visited: 0,
+            claimed: 0,
+            step: Step::Resting,
+            since: now,
+            until: None,
+            window_claimed: false,
+            pattern: 1,
+            load: None,
+            flips: 0,
+            flip_addresses: Vec::new(),
+        }
+    }
+
+    /// The contents of STATUS_FILE: a line for each field, as its name, a space, and its value.
+    /// Times are in seconds since 1970. A field that is None, or empty, has no line.
+    fn to_text(&self) -> String {
+        let seconds = |time: SystemTime| format!("{:.3}", time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
+        let mut fields = vec![
+            ("pid",            self.pid.to_string()),
+            ("pass",           self.pass.to_string()),
+            ("started",        seconds(self.started)),
+            ("deadline",       seconds(self.deadline)),
+            ("counted_since",  seconds(self.counted_since)),
+            ("first",          self.first.to_string()),
+            ("next",           self.next.to_string()),
+            ("blocks",         self.blocks.to_string()),
+            ("visited",        self.visited.to_string()),
+            ("claimed",        self.claimed.to_string()),
+            ("step",           format!("{:?}", self.step)),
+            ("since",          seconds(self.since)),
+            ("window_claimed", self.window_claimed.to_string()),
+            ("pattern",        self.pattern.to_string()),
+            ("flips",          self.flips.to_string()),
+        ];
+        if let Some(until) = self.until {
+            fields.push(("until", seconds(until)));
+        }
+        if let Some(load) = &self.load {
+            fields.push(("idle", load.idle.to_string()));
+            fields.push(("load", load.text.clone()));
+        }
+        if !self.flip_addresses.is_empty() {
+            let addresses: Vec<String> = self.flip_addresses.iter().map(|address| format!("0x{address:x}")).collect();
+            fields.push(("flip_addresses", addresses.join(" ")));
+        }
+        fields.iter().map(|(name, value)| format!("{name} {value}\n")).collect()
+    }
+
+    /// Write this to STATUS_FILE.
+    fn publish(&self) {
+        publish(STATUS_FILE, self.to_text().as_bytes());
+    }
+
+    /// Go on to `step`, which is expected to end at `until`, and publish that.
+    fn begin(&mut self, step: Step, until: Option<SystemTime>) {
+        if step != self.step {
+            self.since = SystemTime::now();
+        }
+        self.step = step;
+        self.until = until;
+        self.publish();
     }
 }
 
@@ -566,6 +737,13 @@ struct Flip {
     reread: u64,
 }
 
+impl Flip {
+    /// The physical address of the word, given the frame numbers of its window.
+    fn address(&self, frames: &[u64]) -> u64 {
+        frames[self.word * WORD / PAGE] * PAGE as u64 + (self.word * WORD % PAGE) as u64
+    }
+}
+
 /// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM.
 #[cfg(target_arch = "x86_64")]
 fn evict_from_cache(start: *const u8, bytes: usize) {
@@ -740,7 +918,7 @@ fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
         let expected = flip.pattern.word(flip.word);
         let mut message = format!(
             "FLIP at physical 0x{:x}: wrote 0x{expected:016x}, read 0x{:016x} (bits 0x{:016x}), reread 0x{:016x}, {:x?}",
-            frame as usize * PAGE + flip.word * WORD % PAGE,
+            flip.address(frames),
             flip.found,
             flip.found ^ expected,
             flip.reread,
@@ -788,11 +966,11 @@ fn retire(frame: u64) {
     }
 }
 
-/// Wait `config.hold`, and watch whether the machine is idle meanwhile. Returns None if the wait
-/// was cut short by a stop request or by a shortage of available memory, otherwise whether the
-/// machine was idle. Memory pressure alone doesn't cut the wait short: stalls such as those of
+/// Wait `config.hold`, and watch how busy the machine is meanwhile. Returns None if the wait
+/// was cut short by a stop request or by a shortage of available memory, otherwise how busy the
+/// machine was. Memory pressure alone doesn't cut the wait short: stalls such as those of
 /// swap-ins go on whether or not the window is freed.
-fn hold(config: &Config) -> Option<bool> {
+fn hold(config: &Config) -> Option<Load> {
     let activity = Activity::now();
     let end = Instant::now() + config.hold;
     while Instant::now() < end {
@@ -800,34 +978,45 @@ fn hold(config: &Config) -> Option<bool> {
             return None;
         }
     }
-    Some(activity.idle_since(config))
+    Some(activity.load_since(config))
 }
 
 /// Run both patterns for `seed` through `window`, waiting `config.hold` between write and
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
 /// `frames` holds the window's frame numbers as they were before the scan. If `inject`, one bit
-/// is flipped after the first pattern is written, as a failing cell would.
+/// is flipped after the first pattern is written, as a failing cell would. `status` is told each
+/// step, the addresses of the reported flips, and how busy the machine was during each wait.
 /// Returns how many words read back wrong; None if a wait was cut short, otherwise whether the
 /// machine was idle during both waits; and the window's pages with a word that still read wrong
 /// from RAM (more than MAX_RETIRED of them stands for at least that many).
-fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool) -> (usize, Option<bool>, BTreeSet<usize>) {
+fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool, status: &mut Status) -> (usize, Option<bool>, BTreeSet<usize>) {
     let mut count = 0;
     let mut idle = true;
     let mut bad_pages = BTreeSet::new();
+    // How long a fill or a comparison takes at PACE.
+    let paced = Duration::from_secs_f64(window.bytes() as f64 / PACE);
     for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
+        status.pattern = round + 1;
+        status.begin(Step::Writing, Some(SystemTime::now() + paced));
         window.fill(pattern);
         if inject && round == 0 {
             window.flip(window.words / 2, 13);
         }
+        status.begin(Step::Holding, Some(SystemTime::now() + config.hold));
         let held = hold(config);
+        status.begin(Step::Comparing, Some(SystemTime::now() + paced));
         // A wait that was cut short may still have been long enough for a word to flip.
         let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(count), &mut bad_pages);
         report(window, frames, &flips);
+        status.flip_addresses.extend(flips.iter().map(|flip| flip.address(frames)));
+        let excess = status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
+        status.flip_addresses.drain(..excess);
         count += all;
-        let Some(idle_meanwhile) = held else {
+        let Some(load) = held else {
             return (count, None, bad_pages);
         };
-        idle &= idle_meanwhile;
+        idle &= load.idle;
+        status.load = Some(load);
     }
     (count, Some(idle), bad_pages)
 }
@@ -855,6 +1044,11 @@ impl Coverage {
     fn frames(&self) -> u64 {
         self.bits.iter().map(|bits| u64::from(bits.count_ones())).sum()
     }
+
+    /// The bits, 8 to a byte: frame `8 * n + b` is bit `b` of byte `n`.
+    fn to_bytes(&self) -> Vec<u8> {
+        self.bits.iter().flat_map(|bits| bits.to_le_bytes()).collect()
+    }
 }
 
 /// The walk over all memory blocks, and what it has learned so far.
@@ -863,10 +1057,9 @@ struct Scanner<'a> {
     block_bytes: u64,
     /// Frames scanned during the current pass.
     coverage: Coverage,
-    /// Blocks claimed during the current pass.
-    claimed: usize,
-    /// Flips found since start.
-    flips: usize,
+    /// What viewers are told; it also keeps the pass's count of claimed blocks, and the count
+    /// of flips.
+    status: Status,
     /// The seed of the current pass's patterns.
     seed: u64,
     /// Where `Progress` is kept across restarts, if anywhere.
@@ -905,6 +1098,7 @@ impl Scanner<'_> {
     /// Scan one window's worth of frames, taken from `block` when it can be claimed.
     /// Returns false if the scan was abandoned: memory is wanted elsewhere, or we are stopping.
     fn scan_block(&mut self, block: Block) -> io::Result<bool> {
+        self.status.begin(Step::Preparing, None);
         let claim = self.claim(block);
         let mut window = Window::new(self.block_bytes as usize)?;
         let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
@@ -916,10 +1110,16 @@ impl Scanner<'_> {
                 return Ok(true);
             }
         }
+        let mut in_window = Coverage::default();
+        for &frame in &frames {
+            in_window.mark(frame);
+        }
+        publish(WINDOW_FILE, &in_window.to_bytes());
+        self.status.window_claimed = claim.is_some();
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
-        let (flips, idle, bad_pages) = scan(&mut window, &frames, self.config, self.seed, inject);
-        self.flips += flips;
+        let (flips, idle, bad_pages) = scan(&mut window, &frames, self.config, self.seed, inject, &mut self.status);
+        self.status.flips += flips;
         if flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
         }
@@ -932,7 +1132,7 @@ impl Scanner<'_> {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
         } else {
             // Here, and not at each attempt, so that a block whose scan was retried counts once.
-            self.claimed += usize::from(claim.is_some());
+            self.status.claimed += usize::from(claim.is_some());
             // Credit only the frames that kept their page through the scan.
             let mut moved = 0;
             for (&frame, &now) in frames.iter().zip(&after) {
@@ -942,6 +1142,7 @@ impl Scanner<'_> {
                     moved += 1;
                 }
             }
+            publish(TESTED_FILE, &self.coverage.to_bytes());
             let first = block.index * self.block_bytes / PAGE as u64;
             let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
             let how = if claim.is_some() { "claimed" } else { "unclaimed" };
@@ -950,6 +1151,7 @@ impl Scanner<'_> {
         // The block must be empty again to be offlined, so `window` goes before `claim`. Frames are
         // retired only after that: the kernel won't online a block with a retired frame again, and
         // a block left in ZONE_MOVABLE would serve later windows instead of their claimed blocks.
+        self.status.begin(Step::Releasing, None);
         drop(window);
         drop(claim);
         for frame in doomed {
@@ -984,6 +1186,9 @@ impl Scanner<'_> {
                     log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
                     told = true;
                 }
+                self.status.begin(Step::AwaitingMemory, None);
+            } else {
+                self.status.begin(Step::AwaitingIdle, Some(due));
             }
             let wait = match due.duration_since(now) {
                 Ok(left) if !left.is_zero() => left.min(IDLE_SAMPLE),
@@ -993,7 +1198,9 @@ impl Scanner<'_> {
             if !pause(wait) {
                 return false;
             }
-            self.idle = activity.idle_since(self.config);
+            let load = activity.load_since(self.config);
+            self.idle = load.idle;
+            self.status.load = Some(load);
         }
     }
 
@@ -1003,7 +1210,7 @@ impl Scanner<'_> {
     /// to stop.
     fn pass(&mut self, number: u32, progress: &mut Progress) -> io::Result<bool> {
         self.coverage = Coverage::default();
-        self.claimed = 0;
+        publish(TESTED_FILE, &self.coverage.to_bytes());
         self.seed = random();
         // Whether the machine was idle before the rest says nothing about now.
         self.idle = false;
@@ -1011,7 +1218,16 @@ impl Scanner<'_> {
         let continued_from = progress.next;
         let blocks: Vec<Block> = online_blocks()?.into_iter().filter(|block| block.index >= progress.next).collect();
         let mut previous = SystemTime::now();
+        self.status.pass = number;
+        self.status.started = progress.started;
+        self.status.deadline = deadline;
+        self.status.counted_since = previous;
+        self.status.first = continued_from;
+        self.status.blocks = blocks.len();
+        self.status.claimed = 0;
         for (scanned, &block) in blocks.iter().enumerate() {
+            self.status.next = block.index;
+            self.status.visited = scanned;
             loop {
                 if !self.wait_for_turn(block, due(previous, deadline, blocks.len() - scanned)) {
                     return Ok(false);
@@ -1036,6 +1252,9 @@ impl Scanner<'_> {
             progress.save(self.progress_file.as_deref());
             previous = SystemTime::now();
         }
+        self.status.next = progress.next;
+        self.status.visited = blocks.len();
+        self.status.begin(Step::Resting, None);
         let tested = self.coverage.frames() * PAGE as u64;
         let total = meminfo("MemTotal");
         let now = SystemTime::now();
@@ -1046,9 +1265,9 @@ impl Scanner<'_> {
             total >> 20,
             tested * 100 / total,
             hours(now.duration_since(progress.started).unwrap_or_default()),
-            self.claimed,
+            self.status.claimed,
             blocks.len(),
-            self.flips
+            self.status.flips
         );
         let late = now.duration_since(deadline).unwrap_or_default();
         // With --within 0, every block is due at once, and a pass is late by design.
@@ -1080,10 +1299,13 @@ impl Scanner<'_> {
         if progress.next > 0 {
             log(INFO, &format!("continuing the current pass from block {}", progress.next));
         }
+        // What an earlier scanner tested isn't part of any pass that `status` tells of.
+        publish(TESTED_FILE, &[]);
         let mut pass = 0;
         loop {
             if let Ok(rest) = progress.started.duration_since(SystemTime::now()) {
                 log(INFO, &format!("next pass in {:.1} h", rest.as_secs_f64() / 3600.0));
+                self.status.begin(Step::Resting, Some(progress.started));
             }
             if !sleep_until(progress.started) || !self.pass(pass + 1, &mut progress)? {
                 return Ok(());
@@ -1183,8 +1405,7 @@ fn start(config: &Config) -> io::Result<()> {
         config,
         block_bytes: block_size()?,
         coverage: Coverage::default(),
-        claimed: 0,
-        flips: 0,
+        status: Status::new(),
         seed: 0,
         progress_file: progress_file(),
         inject: config.inject,
