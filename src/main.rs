@@ -150,7 +150,8 @@ impl Block {
     }
 
     /// Ask the kernel for `state`: "offline", "online_movable" or "online_kernel".
-    /// Only the timeout abandons the attempt; a stop request must not leave a block half-moved.
+    /// Only the timeout abandons the attempt (with an error of kind TimedOut); a stop request
+    /// must not leave a block half-moved.
     fn set_state(self, state: &str) -> io::Result<()> {
         let mut file = fs::OpenOptions::new().write(true).open(self.path("state"))?;
         TIMED_OUT.store(false, Ordering::Relaxed);
@@ -160,7 +161,13 @@ impl Block {
             result = file.write(state.as_bytes());
         }
         unsafe { libc::alarm(0) };
-        result.map(|_| ())
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, format!("{state} did not finish within {STATE_TIMEOUT_SECS} s")))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -499,7 +506,7 @@ impl Scanner<'_> {
         match Claim::new(block) {
             Ok(claim) => Some(claim),
             Err(error) => {
-                if error.kind() == io::ErrorKind::Interrupted {
+                if error.kind() == io::ErrorKind::TimedOut {
                     self.stubborn.insert(block.index);
                 }
                 log(DEBUG, &format!("block {}: not claimed: {error}", block.index));
