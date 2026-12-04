@@ -879,8 +879,8 @@ impl Flip {
 }
 
 /// The pages of a window that have a word which still read wrong from RAM. More than MAX_RETIRED
-/// of them point at unstable memory settings rather than at bad cells, so the pages beyond that
-/// many aren't noted.
+/// of them point at unstable memory settings rather than at bad cells, so once there are more
+/// than MAX_RETIRED, further pages aren't noted.
 #[derive(Default)]
 struct BadPages {
     /// Each page's position in the window; MAX_RETIRED + 1 of them at most.
@@ -1026,7 +1026,7 @@ impl Window {
 
     /// The words that no longer hold what `fill(pattern)` stored: the first `limit` of them,
     /// and how many there are in all. Notes in `bad_pages` each page with a word that still reads
-    /// wrong from RAM.
+    /// wrong from RAM, until `bad_pages` has too many.
     fn compare(&self, pattern: Pattern, limit: usize, bad_pages: &mut BadPages) -> (Vec<Flip>, usize) {
         let mut flips = Vec::new();
         let mut count = 0;
@@ -1040,7 +1040,8 @@ impl Window {
                     continue;
                 }
                 count += 1;
-                // The second read is for the list of flips and for `bad_pages`.
+                // The second read is only for the list of flips and for `bad_pages`, and neither
+                // takes more.
                 if flips.len() == limit && bad_pages.too_many() {
                     continue;
                 }
@@ -1140,9 +1141,9 @@ fn hold(config: &Config) -> Option<Load> {
 /// How the waits of a scan went; there is one after each pattern is written.
 #[derive(PartialEq)]
 enum Waits {
-    /// Each lasted `Config::hold`, and the machine was idle during all of them.
+    /// None was cut short, and the machine counted as idle (`Load::idle`) during each.
     Idle,
-    /// Each lasted `Config::hold`, and the machine was busy during at least one.
+    /// None was cut short, and the machine didn't count as idle during at least one.
     Busy,
     /// A stop request or a shortage of available memory cut one short, and the scan ended with
     /// the comparison after it.
@@ -1163,6 +1164,8 @@ struct Scanned {
 /// is flipped after the first pattern is written, as a failing cell would. `status` is told each
 /// step, the flips with the addresses of the reported ones, and how busy the machine was during
 /// each wait that wasn't cut short.
+/// Returns what the scan found. A wait that is cut short ends the scan after that pattern's
+/// comparison, so the second pattern may not run.
 fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
     // Idle until a wait says otherwise.
     let mut scanned = Scanned { flips: 0, bad_pages: BadPages::default(), waits: Waits::Idle };
@@ -1310,7 +1313,7 @@ impl Scanner<'_> {
     /// Scan one window's worth of frames, taken from `block` when it can be claimed.
     /// Returns whether the block has had its turn: true if the scan was completed, or skipped
     /// because an unclaimed window had too few frames that are new in this pass; false if the scan
-    /// was abandoned (memory is wanted elsewhere, or we are stopping) and is to be tried again.
+    /// was abandoned, because memory is wanted elsewhere or we are stopping.
     fn scan_block(&mut self, block: Block) -> io::Result<bool> {
         self.status.begin(Step::Preparing, None);
         let claim = self.claim(block);
