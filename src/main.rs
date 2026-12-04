@@ -367,17 +367,27 @@ impl Window {
     }
 
     /// The physical frame number behind each of `count` pages starting at page `first`.
+    /// While the kernel moves a page to another frame (as compaction may, even for locked pages),
+    /// pagemap shows the page without a frame; this looks again a few times before failing.
     fn frames(&self, first: usize, count: usize) -> io::Result<Vec<u64>> {
         assert!((first + count) * PAGE <= self.bytes(), "pages {first}+{count} outside window");
         let mut raw = vec![0u8; count * 8];
         let mut pagemap = fs::File::open("/proc/self/pagemap")?;
-        pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
-        pagemap.read_exact(&mut raw)?;
+        let present = |entry: &[u8]| u64::from_ne_bytes(entry.try_into().unwrap()) >> 63 == 1;
+        for attempt in 1.. {
+            pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
+            pagemap.read_exact(&mut raw)?;
+            if raw.chunks_exact(8).all(present) {
+                break;
+            }
+            if attempt == 3 {
+                return Err(io::Error::other("pagemap kept showing a page of the window without a frame"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let mut frames = Vec::with_capacity(count);
         for entry in raw.chunks_exact(8) {
-            let entry = u64::from_ne_bytes(entry.try_into().unwrap());
-            let frame = entry & ((1 << 55) - 1);
-            assert!(entry >> 63 == 1, "locked page is not present");
+            let frame = u64::from_ne_bytes(entry.try_into().unwrap()) & ((1 << 55) - 1);
             if frame == 0 {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pagemap hides frame numbers without CAP_SYS_ADMIN"));
             }
@@ -588,13 +598,20 @@ impl Scanner<'_> {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
             return Ok(());
         }
-        for &frame in &frames {
-            self.coverage.mark(frame);
+        // Credit only the frames that kept their page through the scan, as far as a second
+        // lookup can tell: the kernel may have moved some pages to other frames meanwhile.
+        let mut moved = 0;
+        for (&frame, &now) in frames.iter().zip(&window.frames(0, frames.len())?) {
+            if frame == now {
+                self.coverage.mark(frame);
+            } else {
+                moved += 1;
+            }
         }
         let first = block.index * self.block_bytes / PAGE as u64;
         let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
         let how = if claim.is_some() { "claimed" } else { "unclaimed" };
-        log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {flips} flips", block.index, frames.len()));
+        log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {flips} flips", block.index, frames.len()));
         // `window` is dropped before `claim`: the block must be empty again to be offlined.
         Ok(())
     }
