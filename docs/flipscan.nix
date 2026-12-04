@@ -11,6 +11,7 @@ let
     cargoLock.lockFile = ../Cargo.lock;
     # The unit tests lock memory, which the build sandbox may refuse.
     doCheck = false;
+    meta.license = lib.licenses.cc0;
   };
 in
 {
