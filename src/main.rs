@@ -246,6 +246,12 @@ fn group_traffic(group: &Path) -> Option<u64> {
     bytes
 }
 
+/// Whether the resctrl group whose directory is `group` has neither tasks nor CPUs, so that its
+/// counters aren't counting anything.
+fn group_is_empty(group: &Path) -> bool {
+    ["tasks", "cpus_list"].iter().all(|file| read_trimmed(group.join(file)).is_ok_and(|text| text.is_empty()))
+}
+
 /// What resctrl counted of the traffic between DRAM and the L3 caches.
 #[derive(Debug, PartialEq)]
 struct Traffic {
@@ -256,9 +262,9 @@ struct Traffic {
     groups: BTreeSet<PathBuf>,
 }
 
-/// What resctrl mounted on `root` counts of the traffic between DRAM and the L3 caches; None
-/// where resctrl isn't mounted there, the CPU can't count it, or a group's counter reads
-/// something other than a number.
+/// What resctrl mounted on `root` counts of the traffic between DRAM and the L3 caches, leaving
+/// out a group that can't be counted if `group_is_empty`; None where resctrl isn't mounted
+/// there, the CPU can't count the traffic, or a group with tasks or CPUs can't be counted.
 fn dram_traffic(root: &Path) -> Option<Traffic> {
     // The root and each directory in it, other than these three, is a control group, whose count
     // covers its monitoring groups (in its mon_groups) too, but silently leaves out any of them
@@ -272,13 +278,22 @@ fn dram_traffic(root: &Path) -> Option<Traffic> {
     }
     let mut traffic = Traffic { bytes: 0, groups: BTreeSet::new() };
     for control in controls {
-        traffic.bytes = traffic.bytes.checked_add(group_traffic(&control)?)?;
+        let mut groups = vec![control.clone()];
         for monitor in fs::read_dir(control.join("mon_groups")).ok()? {
-            let monitor = monitor.ok()?.path();
-            group_traffic(&monitor)?;
-            traffic.groups.insert(monitor);
+            groups.push(monitor.ok()?.path());
         }
-        traffic.groups.insert(control);
+        for group in groups {
+            let Some(bytes) = group_traffic(&group) else {
+                if group_is_empty(&group) {
+                    continue;
+                }
+                return None;
+            };
+            if group == control {
+                traffic.bytes = traffic.bytes.checked_add(bytes)?;
+            }
+            traffic.groups.insert(group);
+        }
     }
     Some(traffic)
 }
@@ -1707,7 +1722,14 @@ mod tests {
         fs::create_dir_all(root.join("mon_data/mon_MB_00")).unwrap();
         let groups = ["", "mon_groups/mon_data", "control"].map(|group| root.join(group)).into();
         assert_eq!(dram_traffic(&root), Some(Traffic { bytes: 1420, groups }), "a control group's count covers its monitoring groups");
-        count("mon_groups/mon_data", "mon_L3_01", "Unassigned");
+        let traffic = dram_traffic(&root);
+        // An empty group, such as a new one, may read "Unavailable" in every L3 cache.
+        count("control/mon_groups/new", "mon_L3_00", "Unavailable");
+        count("control/mon_groups/new", "mon_L3_01", "Unavailable");
+        fs::write(root.join("control/mon_groups/new/tasks"), "").unwrap();
+        fs::write(root.join("control/mon_groups/new/cpus_list"), "\n").unwrap();
+        assert_eq!(dram_traffic(&root), traffic, "an empty group is left out");
+        fs::write(root.join("control/mon_groups/new/tasks"), "1234\n").unwrap();
         assert_eq!(dram_traffic(&root), None, "a control group's count may leave out a monitoring group");
         fs::remove_dir_all(&root).unwrap();
     }

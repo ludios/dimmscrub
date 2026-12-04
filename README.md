@@ -40,10 +40,10 @@ waits while memory is short (see below).
 The machine counts as idle while its DRAM traffic averages under `--idle-traffic` MB/s.
 flipscan reads that traffic, for the tasks of every resctrl group, from the CPU's memory
 bandwidth counters (resctrl), and mounts `/sys/fs/resctrl` for them if nothing has. Where those
-counters are missing or unavailable for any L3 cache or group (as for one of the two L3 caches
-of a Ryzen 9955HX in our testing), and over a time in which a resctrl group was removed, it goes
-by CPU time instead: the machine counts as idle while less than `--idle-cpu` percent of it is
-busy (neither idle nor waiting for IO). flipscan measures only
+counters are missing or unavailable for any L3 cache or for any group with tasks or CPUs (as for
+one of the two L3 caches of a Ryzen 9955HX in our testing), and over a time in which a resctrl
+group was removed, it goes by CPU time instead: the machine counts as idle while less than
+`--idle-cpu` percent of it is busy (neither idle nor waiting for IO). flipscan measures only
 while it sleeps itself, so that its own work doesn't count: over each window's holds, and over
 each minute (or less, until the block is due) that a block waits. A hold shorter than a second
 is too short to tell whether the machine is idle, so with `--hold` under 1, each block waits
