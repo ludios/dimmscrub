@@ -189,7 +189,8 @@ fn mount_resctrl() {
 
 /// Bytes moved so far between DRAM and the L3 caches on behalf of the tasks in resctrl's default
 /// group (all tasks, unless some were moved to other groups), summed over all L3 caches; None
-/// where resctrl isn't mounted, the CPU can't count them, or a counter reads "Unavailable".
+/// where resctrl isn't mounted, the CPU can't count them, or a counter reads something other than
+/// a number, such as "Unavailable" or "Unassigned".
 fn dram_traffic() -> Option<u64> {
     let mut bytes = None;
     for domain in fs::read_dir(Path::new(RESCTRL).join("mon_data")).ok()? {
