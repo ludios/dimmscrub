@@ -36,9 +36,11 @@ block_of() {
     echo $(($1 / 0x$(guest 'cat /sys/devices/system/memory/block_size_bytes')))
 }
 
-# Start flipscan in the background with arguments $1, logging to /tmp/flipscan.log.
+# Start flipscan in the background with arguments $1, logging to /tmp/flipscan.log. It gets the
+# umask of the nixpkgs fork's unit, under which everyone must still be able to read what it
+# publishes for viewers.
 start_flipscan() {
-    guest "setsid -f sh -c 'exec $flipscan $1 < /dev/null > /tmp/flipscan.log 2>&1'
+    guest "umask 077; setsid -f sh -c 'exec $flipscan $1 < /dev/null > /tmp/flipscan.log 2>&1'
         for i in \$(seq 100); do pgrep -x flipscan > /dev/null && exit; sleep 0.1; done
         cat /tmp/flipscan.log; exit 1" || fail "flipscan didn't start"
 }
@@ -314,9 +316,9 @@ test_progress() {
     grep -qE '^<6>flipscan: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
 }
 
-# `flipscan status` draws a pass in progress, also for a user who isn't root: first a held window,
-# then tested frames. `flipscan watch` draws on a terminal until q is pressed. Both say when the
-# scanner has gone.
+# `flipscan status` draws a pass in progress: first a held window (also for a user who isn't
+# root), then tested frames. `flipscan watch` draws on a terminal until q is pressed. `status`
+# says when nothing is published, and when the scanner has gone.
 test_status() {
     local picture
     picture=$(guest "$binary status")
@@ -328,16 +330,17 @@ test_status() {
             sleep 0.1
         done
         echo \"\$picture\"")
-    grep -qE '^Now +block [0-9]+ at 0x[0-9a-f]+: holding pattern [12] of 2 in ' <<< "$picture" || fail "status didn't show a held pattern within 30 s: $picture"
-    grep -qE '^ +0x[0-9a-f]+ .*H' <<< "$picture" || fail "the map doesn't show the held window: $picture"
+    grep -qE '^Now +block [0-9]+ at 0x[0-9a-f]+: holding pattern [12] of 2 in ' <<< "$picture" || fail "status didn't show a held pattern in 300 tries: $picture"
+    # An unclaimed window may have less than half of every cell that it has frames in.
+    grep -qE '^ +0x[0-9a-f]+ .*[Hh]' <<< "$picture" || fail "the map doesn't show the held window: $picture"
     ! grep -q "isn't running" <<< "$picture" || fail "status took the scanner for gone: $picture"
     await_log ': claimed, ' 60
     picture=$(guest "$binary status")
     grep -qE '^ +0x[0-9a-f]+ .*█' <<< "$picture" || fail "the map doesn't show the frames that the first claimed window tested: $picture"
     grep -qE '^Tested +[0-9]+ MiB of ' <<< "$picture" || fail "status doesn't say how much is tested: $picture"
-    # script gives watch a terminal, which starts without a size.
-    picture=$(guest "(sleep 2; printf q) | script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; echo exit=\$?")
-    [[ $picture == *'holding pattern'*'q quits'*exit=0 ]] || fail "watch didn't draw the pass, or didn't end when q was pressed: $picture"
+    # script gives watch a terminal, which starts without a size, as one on a serial line may be.
+    picture=$(guest "(sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
+    [[ $picture == *'Tested'*'q quits'*exit=0 ]] || fail "watch didn't draw the pass, or didn't end when q was pressed: $picture"
     stop_flipscan > /dev/null
     picture=$(guest "$binary status")
     grep -q "isn't running" <<< "$picture" || fail "status didn't say that the scanner has gone: $picture"
