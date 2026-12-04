@@ -1517,15 +1517,15 @@ fn parse_args() -> Config {
         // The upper bounds (a million seconds or hours) keep every time that dimmscrub computes
         // within what Duration and SystemTime can hold.
         match arg.as_str() {
-            "--hold" => config.hold = Duration::from_secs_f64(number(&value(), 1e6)),
-            "--passes" => config.passes = value().parse().unwrap_or_else(|_| usage()),
-            "--every" => config.every = Duration::from_secs_f64(number(&value(), 1e6) * 3600.0),
-            "--within" => config.within = Duration::from_secs_f64(number(&value(), 1e6) * 3600.0),
+            "--hold"         => config.hold = Duration::from_secs_f64(number(&value(), 1e6)),
+            "--passes"       => config.passes = value().parse().unwrap_or_else(|_| usage()),
+            "--every"        => config.every = Duration::from_secs_f64(number(&value(), 1e6) * 3600.0),
+            "--within"       => config.within = Duration::from_secs_f64(number(&value(), 1e6) * 3600.0),
             "--idle-traffic" => config.idle_traffic = number(&value(), 1e9) * 1e6,
-            "--idle-cpu" => config.idle_cpu = number(&value(), 100.0),
+            "--idle-cpu"     => config.idle_cpu = number(&value(), 100.0),
             "--max-pressure" => config.max_pressure = number(&value(), 100.0),
-            "--no-claim" => config.claim = false,
-            "--inject" => config.inject = true,
+            "--no-claim"     => config.claim = false,
+            "--inject"       => config.inject = true,
             _ => usage(),
         }
     }
