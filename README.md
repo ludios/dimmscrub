@@ -42,6 +42,10 @@ two L3 caches reads "Unavailable"), the machine counts as idle while its CPU use
 `--idle-cpu` percent. flipscan watches the machine only while it sleeps itself:
 during each window's holds, and for a minute at a time while a block waits.
 
+Under systemd, `StateDirectory=flipscan` (as in `docs/flipscan.service`) gives flipscan
+`/var/lib/flipscan`, where it keeps the current pass's progress. A restart then continues the
+pass, or the rest after it, instead of starting over.
+
 ## Requirements
 
 - root (frame numbers in pagemap, `mlock`, memory block state changes)

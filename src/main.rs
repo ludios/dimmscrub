@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PAGE: usize = 4096;
 const WORD: usize = 8;
@@ -250,11 +250,47 @@ fn due(previous: SystemTime, deadline: SystemTime, left: usize) -> SystemTime {
 }
 
 /// How far the walk over all blocks has got.
+#[derive(Debug, PartialEq)]
 struct Progress {
     /// When the pass started, or will start once the rest after the previous pass is over.
     started: SystemTime,
     /// Every online block below this index has been scanned in this pass.
     next: u64,
+}
+
+impl Progress {
+    /// What `save` last stored in `file`; or, without that, a pass that starts now.
+    fn load(file: Option<&Path>) -> Progress {
+        let fresh = Progress { started: SystemTime::now(), next: 0 };
+        let Some(file) = file else {
+            return fresh;
+        };
+        let text = match fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return fresh,
+            Err(error) => {
+                log(WARNING, &format!("{}: {error}; starting a new pass", file.display()));
+                return fresh;
+            }
+        };
+        let fields = text.trim().split_once(' ').and_then(|(started, next)| Some((started.parse().ok()?, next.parse().ok()?)));
+        let Some((started, next)) = fields else {
+            log(WARNING, &format!("{}: {text:?}; starting a new pass", file.display()));
+            return fresh;
+        };
+        Progress { started: UNIX_EPOCH + Duration::from_secs(started), next }
+    }
+
+    /// Store this in `file`, if there is one, as the start time in seconds since 1970 and `next`.
+    fn save(&self, file: Option<&Path>) {
+        let Some(file) = file else {
+            return;
+        };
+        let started = self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if let Err(error) = fs::write(file, format!("{started} {}\n", self.next)) {
+            log(WARNING, &format!("{}: {error}", file.display()));
+        }
+    }
 }
 
 /// One hot-pluggable unit of physical RAM: /sys/devices/system/memory/memory<index>.
@@ -780,6 +816,8 @@ struct Scanner<'a> {
     flips: usize,
     /// The seed of the current pass's patterns.
     seed: u64,
+    /// Where `Progress` is kept across restarts, if anywhere.
+    progress_file: Option<PathBuf>,
     /// The injected flip has not been placed yet.
     inject: bool,
     /// Whether the machine was idle when last watched: while the last window sat in RAM, or
@@ -919,6 +957,7 @@ impl Scanner<'_> {
                 }
             }
             progress.next = block.index + 1;
+            progress.save(self.progress_file.as_deref());
             previous = SystemTime::now();
         }
         let tested = self.coverage.frames() * PAGE as u64;
@@ -946,7 +985,12 @@ impl Scanner<'_> {
     /// Make passes over all online blocks, starting one every `config.every` at most, until
     /// stopped or `config.passes` is reached.
     fn run(&mut self) -> io::Result<()> {
-        let mut progress = Progress { started: SystemTime::now(), next: 0 };
+        let mut progress = Progress::load(self.progress_file.as_deref());
+        // A clock that has been set back must not stretch the rest.
+        progress.started = progress.started.min(SystemTime::now() + self.config.every);
+        if progress.next > 0 {
+            log(INFO, &format!("continuing the current pass from block {}", progress.next));
+        }
         let mut pass = 0;
         loop {
             if let Ok(rest) = progress.started.duration_since(SystemTime::now()) {
@@ -956,10 +1000,11 @@ impl Scanner<'_> {
                 return Ok(());
             }
             pass += 1;
+            progress = Progress { started: SystemTime::now().max(progress.started + self.config.every), next: 0 };
+            progress.save(self.progress_file.as_deref());
             if pass == self.config.passes {
                 return Ok(());
             }
-            progress = Progress { started: SystemTime::now().max(progress.started + self.config.every), next: 0 };
         }
     }
 }
@@ -1042,6 +1087,8 @@ fn start(config: &Config) -> io::Result<()> {
         claimed: 0,
         flips: 0,
         seed: 0,
+        // systemd's StateDirectory= sets this.
+        progress_file: std::env::var_os("STATE_DIRECTORY").map(|directory| PathBuf::from(directory).join("progress")),
         inject: config.inject,
         idle: false,
         stubborn: BTreeSet::new(),
@@ -1116,6 +1163,18 @@ mod tests {
         assert_eq!(due(previous, deadline, 3), previous + Duration::from_secs(100));
         assert_eq!(due(previous, deadline, 1), deadline);
         assert_eq!(due(deadline, previous, 5), deadline, "a late block is due at once");
+    }
+
+    #[test]
+    fn progress_survives_a_restart() {
+        let file = std::env::temp_dir().join(format!("flipscan-progress-{}", std::process::id()));
+        let progress = Progress { started: UNIX_EPOCH + Duration::from_secs(1_800_000_000), next: 17 };
+        progress.save(Some(&file));
+        assert_eq!(Progress::load(Some(&file)), progress);
+        fs::write(&file, "17").unwrap();
+        assert_eq!(Progress::load(Some(&file)).next, 0, "a damaged file starts a new pass");
+        fs::remove_file(&file).unwrap();
+        assert_eq!(Progress::load(Some(&file)).next, 0);
     }
 
     #[test]

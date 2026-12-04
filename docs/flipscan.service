@@ -6,6 +6,8 @@ ExecStart=/usr/local/bin/flipscan
 Restart=on-failure
 RestartPreventExitStatus=1
 RestartSec=5min
+# Gives flipscan /var/lib/flipscan, to keep the current pass's progress across restarts.
+StateDirectory=flipscan
 # Needs root: reads frame numbers from /proc/self/pagemap, locks memory, offlines memory blocks.
 # Do not set MemoryMax below the memory block size (cat /sys/devices/system/memory/block_size_bytes).
 

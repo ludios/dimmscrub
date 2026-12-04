@@ -22,6 +22,8 @@ in
       Restart = "on-failure";
       RestartPreventExitStatus = 1;
       RestartSec = "5min";
+      # Gives flipscan /var/lib/flipscan, to keep the current pass's progress across restarts.
+      StateDirectory = "flipscan";
     };
   };
 }
