@@ -1,4 +1,4 @@
-# NixOS module. Not build-tested. Usage: imports = [ ./flipscan/docs/flipscan.nix ];
+# NixOS module. Its package builds; the module itself is untested. Usage: imports = [ ./flipscan/docs/flipscan.nix ];
 { pkgs, lib, ... }:
 let
   flipscan = pkgs.rustPlatform.buildRustPackage {

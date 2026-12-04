@@ -36,6 +36,8 @@ Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_
     install -m 644 docs/flipscan.service /etc/systemd/system/
     systemctl enable --now flipscan
 
+On NixOS, import `docs/flipscan.nix` instead.
+
     journalctl -u flipscan -p crit          # flips
     journalctl -u flipscan -p info          # one coverage line per pass
     journalctl -u flipscan                  # plus one debug line per block
