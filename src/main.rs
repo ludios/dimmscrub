@@ -895,7 +895,7 @@ impl Scanner<'_> {
     }
 
     /// Wait until the machine is idle or `due` has come, and has memory to spare for a window.
-    /// Returns false if we were asked to stop meanwhile.
+    /// Returns false if we were asked to stop, before or during the wait.
     fn wait_for_turn(&mut self, block: Block, due: SystemTime) -> bool {
         let waits = !self.idle && SystemTime::now() < due;
         if waits {
@@ -904,6 +904,10 @@ impl Scanner<'_> {
         }
         let mut told = false;
         loop {
+            // A scan whose holds take no time never sleeps, so it never sees a stop request.
+            if STOP.load(Ordering::Relaxed) {
+                return false;
+            }
             let now = SystemTime::now();
             if self.idle || now >= due {
                 if calm(self.config, self.block_bytes) {
