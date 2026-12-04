@@ -892,7 +892,6 @@ impl Scanner<'_> {
     /// Returns false if the scan was abandoned: memory is wanted elsewhere, or we are stopping.
     fn scan_block(&mut self, block: Block) -> io::Result<bool> {
         let claim = self.claim(block);
-        self.claimed += usize::from(claim.is_some());
         let mut window = Window::new(self.block_bytes as usize)?;
         let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
         // An unclaimed window gets mostly the same free frames as the one before it.
@@ -918,6 +917,8 @@ impl Scanner<'_> {
         if idle.is_none() {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
         } else {
+            // Here, and not at each attempt, so that a block whose scan was retried counts once.
+            self.claimed += usize::from(claim.is_some());
             // Credit only the frames that kept their page through the scan.
             let mut moved = 0;
             for (&frame, &now) in frames.iter().zip(&after) {
