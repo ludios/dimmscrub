@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
@@ -488,12 +489,10 @@ impl Pattern {
     }
 }
 
-/// A random number from the kernel.
+/// A number that is different and unpredictable in each call, though not secret: std seeds
+/// RandomState without waiting for the kernel's entropy pool at boot.
 fn random() -> u64 {
-    let mut value = 0u64;
-    let status = unsafe { libc::getrandom((&raw mut value).cast(), WORD, 0) };
-    assert_eq!(status, WORD as isize, "getrandom failed");
-    value
+    RandomState::new().hash_one(0)
 }
 
 /// One word that read back differently from what was written.
