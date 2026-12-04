@@ -68,7 +68,8 @@ A pass whose deadline went by while flipscan wasn't running gets a whole `--with
     install -m 644 docs/flipscan.service /etc/systemd/system/
     systemctl enable --now flipscan
 
-On NixOS, import `docs/flipscan.nix` instead.
+On NixOS, import `docs/flipscan.nix` instead. Our nixpkgs fork also has a `services.flipscan`
+module, with an option for each flag below except `--passes` and `--inject`.
 
     journalctl -u flipscan -p crit          # flips
     journalctl -u flipscan -p info          # plus a coverage line per pass, and waits for memory
