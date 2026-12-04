@@ -10,13 +10,18 @@
 let
   pkgs = import nixpkgs { };
 
-  # Test-only keys from RFC 9500, shipped with nixpkgs for use in VM tests.
-  sshKeys = import "${nixpkgs}/nixos/tests/ssh-keys.nix" pkgs;
+  # Well-known keys that nixpkgs ships for VM tests (the Ed25519 ones are
+  # from OpenSSH's fuzz tests).  Anyone on this machine who can connect to the
+  # VM's ssh port can use them.
+  #
+  # Paths here are joined with `+`, because "${nixpkgs}" would copy all of
+  # nixpkgs into the store.
+  sshKeys = import (nixpkgs + "/nixos/tests/ssh-keys.nix") pkgs;
 
   machine = { lib, modulesPath, pkgs, ... }: {
     imports = [
-      "${modulesPath}/virtualisation/qemu-vm.nix"
-      "${modulesPath}/profiles/minimal.nix"
+      (modulesPath + "/virtualisation/qemu-vm.nix")
+      (modulesPath + "/profiles/minimal.nix")
       ../../docs/flipscan.nix
     ];
 
@@ -33,8 +38,10 @@ let
       # Guest RAM in a memfd that `tests/vm/vm flip` can write to, as a failing cell would
       # (virtiofs needs this too).
       qemu.enableSharedMemory = true;
-      # Guest physical [0, 2 GiB) is the memfd's first 2 GiB, and the rest of
-      # the memfd starts at guest physical 4 GiB.  `tests/vm/vm flip` relies on this.
+      # Guest RAM below guest physical 2 GiB is at the same offset in the memfd,
+      # and the rest of the memfd is at guest physical 4 GiB and up (the PC's
+      # firmware and devices have holes in the first range).  `tests/vm/vm flip`
+      # relies on this.
       qemu.options = [ "-machine max-ram-below-4g=2G" ];
       # This repository (which tests/vm/vm passes), read-only, so that the VM
       # can run what cargo builds, and the helpers in tests/vm.
@@ -62,7 +69,7 @@ let
     };
     users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
 
-    # For tests/vm/pin.py, and for poking at /proc/PID/pagemap by hand.
+    # For the helpers in tests/vm, and for reading /proc/PID/pagemap by hand.
     environment.systemPackages = [ pkgs.python3 ];
 
     networking.firewall.enable = false;
@@ -70,7 +77,7 @@ let
     nix.settings.substituters = lib.mkForce [ ];
   };
 
-  vm = (import "${nixpkgs}/nixos/lib/eval-config.nix" {
+  vm = (import (nixpkgs + "/nixos/lib/eval-config.nix") {
     system = pkgs.stdenv.hostPlatform.system;
     modules = [ machine ];
   }).config.system.build.vm;
