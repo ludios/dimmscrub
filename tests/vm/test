@@ -219,14 +219,16 @@ test_service() {
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
-# No block is claimed while a hugetlb pool has free huge pages, which an offline would take away.
+# A block that holds hugetlb pages isn't claimed, because an offline would take its free ones out of
+# their pool, but the other blocks still are.
 test_hugetlb() {
     local pool=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages before log
     before=$(guest "echo 8 > $pool; cat $pool")
     ((before > 0)) || fail "no huge pages in the pool"
     log=$(guest "$flipscan --passes 1 --hold 0 2>&1")
-    ! grep -q ': claimed, ' <<< "$log" || fail "a block was claimed: $log"
-    [[ $(guest "cat $pool") == "$before" ]] || fail "the pool shrank from $before pages: $log"
+    grep -q ': not claimed: block holds hugetlb pages' <<< "$log" || fail "no block was left alone for its huge pages: $log"
+    grep -q ': claimed, ' <<< "$log" || fail "no block was claimed: $log"
+    [[ $(guest "cat $pool") == "$before" ]] || fail "the pool went from $before pages to $(guest "cat $pool"): $log"
 }
 
 # flipscan waits while a window would leave less than a tenth of RAM available, gives up a window if that happens during the wait, and tries the block again later.

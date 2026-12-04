@@ -39,6 +39,8 @@ const MAX_FLIPS_LOGGED: usize = 32;
 /// More frames than this with a wrong value in one window point at unstable memory settings
 /// (timings, voltage, temperature) rather than at bad cells, so none of them are retired.
 const MAX_RETIRED: usize = 16;
+/// The /proc/kpageflags bit of a frame in a hugetlb page.
+const KPF_HUGE: u64 = 1 << 17;
 /// The /proc/kpageflags bit of a frame that the kernel has taken out of use.
 const KPF_HWPOISON: u64 = 1 << 19;
 
@@ -390,37 +392,21 @@ fn online_blocks() -> io::Result<Vec<Block>> {
     Ok(blocks)
 }
 
-/// Whether some hugetlb pool has free huge pages. Offlining a block that holds one either fails
-/// or dissolves it and shrinks the pool for good (dissolve_free_hugetlb_folio()).
-fn hugetlb_pages_free() -> io::Result<bool> {
-    let Ok(pools) = fs::read_dir("/sys/kernel/mm/hugepages") else {
-        return Ok(false);
-    };
-    for pool in pools {
-        let free = read_trimmed(pool?.path().join("free_hugepages"))?;
-        if free != "0" {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether the kernel has retired any frame of `block` (KPF_HWPOISON in /proc/kpageflags).
-/// The kernel can offline such a block, but then refuses to online it again.
-fn poisoned(block: Block) -> io::Result<bool> {
+/// The page flags (KPF_* in /proc/kpageflags) that at least one frame of `block` has.
+fn block_flags(block: Block) -> io::Result<u64> {
     let frames = block_size()? / PAGE as u64;
     let mut kpageflags = fs::File::open("/proc/kpageflags")?;
     kpageflags.seek(SeekFrom::Start(block.index * frames * 8))?;
     // The read stops early at the last frame of RAM, which a block may extend beyond.
     let mut raw = Vec::new();
     kpageflags.take(frames * 8).read_to_end(&mut raw)?;
-    Ok(raw.chunks_exact(8).any(|entry| u64::from_ne_bytes(entry.try_into().unwrap()) & KPF_HWPOISON != 0))
+    Ok(raw.chunks_exact(8).fold(0, |flags, entry| flags | u64::from_ne_bytes(entry.try_into().unwrap())))
 }
 
 /// Return `block` to `zone` from whatever state a claim left it in, then forget the claim.
 fn unclaim(block: Block, zone: &str) -> io::Result<()> {
     if block.state()? == "online" && block.zone()? != zone {
-        if poisoned(block)? {
+        if block_flags(block)? & KPF_HWPOISON != 0 {
             log(WARNING, &format!("block {} stays in zone Movable: it has a retired frame, which keeps the kernel from onlining it again after an offline", block.index));
             return fs::remove_file(CLAIM_FILE);
         }
@@ -489,10 +475,14 @@ impl Claim {
                 return Err(invalid(format!("block is at an end of zone {zone}, which online_kernel would not give it back to")));
             }
         }
-        if hugetlb_pages_free()? {
-            return Err(invalid("a hugetlb pool has free huge pages, which an offline could take away".to_string()));
+        let flags = block_flags(block)?;
+        // Offlining dissolves the free huge pages in the block, which shrinks their pool for
+        // good (dissolve_free_hugetlb_folio()), and has to move the others.
+        if flags & KPF_HUGE != 0 {
+            return Err(invalid("block holds hugetlb pages, which an offline could take out of their pool".to_string()));
         }
-        if poisoned(block)? {
+        // The kernel can offline such a block, but then refuses to online it again.
+        if flags & KPF_HWPOISON != 0 {
             return Err(invalid("block has a retired frame, which keeps the kernel from onlining it again after an offline".to_string()));
         }
         // A crash must not leave half a record, so write all of it before it gets its name. Unlike
