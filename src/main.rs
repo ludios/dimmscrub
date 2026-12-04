@@ -226,13 +226,12 @@ fn mount_resctrl() -> io::Result<()> {
     Ok(())
 }
 
-/// Bytes moved so far between DRAM and the L3 caches on behalf of the tasks in resctrl's default
-/// group (all tasks, unless some were moved to other groups), summed over all L3 caches; None
-/// where resctrl isn't mounted, the CPU can't count them, or a counter reads something other than
-/// a number, such as "Unavailable" or "Unassigned".
-fn dram_traffic() -> Option<u64> {
+/// Bytes moved so far between DRAM and the L3 caches, as counted by the resctrl group whose
+/// directory is `group`, summed over all L3 caches; None where the group has no such counters,
+/// or a counter reads something other than a number, such as "Unavailable" or "Unassigned".
+fn group_traffic(group: &Path) -> Option<u64> {
     let mut bytes = None;
-    for domain in fs::read_dir(Path::new(RESCTRL).join("mon_data")).ok()? {
+    for domain in fs::read_dir(group.join("mon_data")).ok()? {
         let domain = domain.ok()?;
         // Resources other than L3 can have monitoring domains too.
         if !domain.file_name().to_string_lossy().starts_with("mon_L3_") {
@@ -242,6 +241,30 @@ fn dram_traffic() -> Option<u64> {
         bytes = Some(bytes.unwrap_or(0u64).checked_add(count)?);
     }
     bytes
+}
+
+/// Bytes moved so far between DRAM and the L3 caches on behalf of all tasks, summed over all L3
+/// caches, as counted by resctrl mounted on `root`; None where resctrl isn't mounted there, the
+/// CPU can't count them, or a group's counter reads something other than a number.
+fn dram_traffic(root: &Path) -> Option<u64> {
+    // The root and each directory in it that has mon_data is a control group, whose count covers
+    // its monitoring groups (in its mon_groups) too, but silently leaves out any of them whose
+    // counter can't be read; so each monitoring group is read as well, just to find out.
+    let mut controls = vec![root.to_path_buf()];
+    for entry in fs::read_dir(root).ok()? {
+        let path = entry.ok()?.path();
+        if path.join("mon_data").is_dir() {
+            controls.push(path);
+        }
+    }
+    let mut bytes = 0u64;
+    for control in controls {
+        bytes = bytes.checked_add(group_traffic(&control)?)?;
+        for monitor in fs::read_dir(control.join("mon_groups")).ok()? {
+            group_traffic(&monitor.ok()?.path())?;
+        }
+    }
+    Some(bytes)
 }
 
 /// CPU time since boot in clock ticks, summed over all CPUs: (busy, total), where busy is
@@ -275,7 +298,7 @@ struct Activity {
 
 impl Activity {
     fn now() -> Activity {
-        Activity { at: Instant::now(), traffic: dram_traffic(), cpu: cpu_ticks() }
+        Activity { at: Instant::now(), traffic: dram_traffic(Path::new(RESCTRL)), cpu: cpu_ticks() }
     }
 
     /// How busy the machine has been since this reading: by DRAM traffic where both readings
@@ -1487,7 +1510,7 @@ fn start(config: &Config) -> io::Result<()> {
     if let Err(error) = mount_resctrl() {
         log(WARNING, &format!("could not mount resctrl on {RESCTRL}: {error}"));
     }
-    if dram_traffic().is_some() {
+    if dram_traffic(Path::new(RESCTRL)).is_some() {
         log(INFO, &format!("the machine counts as idle while DRAM traffic stays under {} MB/s", config.idle_traffic / 1e6));
     } else {
         log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while CPU use stays under {}%", config.idle_cpu));
@@ -1614,6 +1637,29 @@ mod tests {
         }
         fs::remove_file(&file).unwrap();
         assert_eq!(Progress::load(Some(&file)).next, 0);
+    }
+
+    #[test]
+    fn dram_traffic_counts_every_group_once() {
+        let root = std::env::temp_dir().join(format!("flipscan-resctrl-{}", std::process::id()));
+        let count = |group: &str, domain: &str, value: &str| {
+            let directory = root.join(group).join("mon_data").join(domain);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("mbm_total_bytes"), format!("{value}\n")).unwrap();
+        };
+        assert_eq!(dram_traffic(&root), None, "nothing is mounted");
+        fs::create_dir_all(root.join("info/L3_MON")).unwrap();
+        fs::create_dir_all(root.join("mon_groups")).unwrap();
+        fs::create_dir_all(root.join("control/mon_groups")).unwrap();
+        for (group, l3_0, l3_1) in [("", "100", "20"), ("mon_groups/monitor", "5", "1"), ("control", "1000", "300")] {
+            count(group, "mon_L3_00", l3_0);
+            count(group, "mon_L3_01", l3_1);
+        }
+        fs::create_dir_all(root.join("mon_data/mon_MB_00")).unwrap();
+        assert_eq!(dram_traffic(&root), Some(1420), "a control group's count covers its monitoring groups");
+        count("mon_groups/monitor", "mon_L3_01", "Unassigned");
+        assert_eq!(dram_traffic(&root), None, "a control group's count may leave out a monitoring group");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

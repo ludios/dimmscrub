@@ -37,13 +37,13 @@ machine that is never idle still gets one every three days. Whatever its deadlin
 waits while memory is short (see below).
 
 The machine counts as idle while its DRAM traffic averages under `--idle-traffic` MB/s.
-flipscan reads that traffic from the CPU's memory bandwidth counters (resctrl), and mounts
-`/sys/fs/resctrl` for them if nothing has. Where those counters are missing or unavailable (as
-one of the two L3 caches of a Ryzen 9955HX was in our testing), it goes by CPU time instead: the
-machine counts as idle while less than `--idle-cpu` percent of it is busy (neither idle nor
-waiting for IO). flipscan measures only while it sleeps itself, so that its own work doesn't
-count: over each window's holds, and over each minute (or less, until the block is due) that a
-block waits.
+flipscan reads that traffic from the CPU's memory bandwidth counters (resctrl), summed over all
+resctrl groups, and mounts `/sys/fs/resctrl` for them if nothing has. Where those counters are
+missing or unavailable for any L3 cache or group (as for one of the two L3 caches of a Ryzen
+9955HX in our testing), it goes by CPU time instead: the machine counts as idle while less than
+`--idle-cpu` percent of it is busy (neither idle nor waiting for IO). flipscan measures only
+while it sleeps itself, so that its own work doesn't count: over each window's holds, and over
+each minute (or less, until the block is due) that a block waits.
 
 Under systemd, `StateDirectory=flipscan` (as in `docs/flipscan.service`) gives flipscan
 `/var/lib/flipscan`, where it keeps the current pass's progress. A restart then continues the
