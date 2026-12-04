@@ -57,6 +57,7 @@ clean_up() {
         pkill -f "/flipscan/tests/vm/[p]in.py"
         while pgrep -x flipscan > /dev/null; do sleep 0.1; done
         if mountpoint -q /mnt/fill; then umount /mnt/fill; fi
+        echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
         python3 /flipscan/tests/vm/poison.py --clear
         cd /sys/devices/system/memory
         for b in memory*; do
@@ -174,6 +175,16 @@ test_service() {
     grep -q '^flipscan: block 0: ' <<< "$result" || fail "no debug-level line in the journal: $result"
 }
 
+# No block is claimed while a hugetlb pool has free huge pages, which an offline would take away.
+test_hugetlb() {
+    local pool=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages before log
+    before=$(guest "echo 8 > $pool; cat $pool")
+    ((before > 0)) || fail "no huge pages in the pool"
+    log=$(guest "$flipscan --passes 1 --hold 0 2>&1")
+    ! grep -q ': claimed, ' <<< "$log" || fail "a block was claimed: $log"
+    [[ $(guest "cat $pool") == "$before" ]] || fail "the pool shrank from $before pages: $log"
+}
+
 # flipscan waits while a window would leave less than a tenth of RAM available, and gives up a window if that happens during the wait.
 test_memory_short() {
     local fill_mib
@@ -212,7 +223,7 @@ test_stuck_offline() {
     [[ $(layout | grep "^memory$block ") == "memory$block online Movable" ]] || fail "block $block isn't back in Movable: $(layout)"
 }
 
-all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service memory_short stuck_offline)
+all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service hugetlb memory_short stuck_offline)
 
 if [[ ${1:-} == test_* ]]; then
     set -E

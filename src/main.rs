@@ -211,6 +211,21 @@ fn online_blocks() -> io::Result<Vec<Block>> {
     Ok(blocks)
 }
 
+/// Whether some hugetlb pool has free huge pages. Offlining a block that holds one either fails
+/// or dissolves it and shrinks the pool for good (dissolve_free_hugetlb_folio()).
+fn hugetlb_pages_free() -> io::Result<bool> {
+    let Ok(pools) = fs::read_dir("/sys/kernel/mm/hugepages") else {
+        return Ok(false);
+    };
+    for pool in pools {
+        let free = read_trimmed(pool?.path().join("free_hugepages"))?;
+        if free != "0" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the kernel has retired any frame of `block` (KPF_HWPOISON in /proc/kpageflags).
 /// The kernel can offline such a block, but then refuses to online it again.
 fn poisoned(block: Block) -> io::Result<bool> {
@@ -287,6 +302,9 @@ impl Claim {
             if !(next.state().is_ok_and(|state| state == "online") && next.zone().is_ok_and(|next_zone| next_zone == zone)) {
                 return Err(invalid(format!("block is the last one in zone {zone}, which online_kernel would not give it back to")));
             }
+        }
+        if hugetlb_pages_free()? {
+            return Err(invalid("a hugetlb pool has free huge pages, which an offline could take away".to_string()));
         }
         if poisoned(block)? {
             return Err(invalid("block has a retired frame, which keeps the kernel from onlining it again after an offline".to_string()));
