@@ -328,37 +328,41 @@ impl Drop for Claim {
     }
 }
 
-/// What a scan writes into each 64-bit word of a window.
+/// What a scan writes into each 64-bit word of a window: a hash of the word's position, so that
+/// two addresses decoding to one cell disagree, or the complement of that hash.
+/// Memory controllers scramble data on its way to the DIMM, so no pattern written here puts a
+/// known layout of charge in the cells. But scrambling XORs, so a pattern and its complement
+/// still put both values in every cell.
 #[derive(Clone, Copy, Debug)]
-enum Pattern {
-    /// The same value everywhere; 0xAA.. and 0x55.. put opposite charge in adjacent bits.
-    Solid(u64),
-    /// A hash of the word's position, so that two addresses decoding to one cell disagree.
-    Hash { inverted: bool },
+struct Pattern {
+    /// Changes every word's hash, so that each cell and its neighbours hold new data.
+    seed: u64,
+    inverted: bool,
 }
 
-const PATTERNS: [Pattern; 4] = [
-    Pattern::Solid(0xAAAA_AAAA_AAAA_AAAA),
-    Pattern::Solid(0x5555_5555_5555_5555),
-    Pattern::Hash { inverted: false },
-    Pattern::Hash { inverted: true },
-];
-
 impl Pattern {
+    /// The patterns of one scan: the hash for `seed`, then its complement.
+    fn pair(seed: u64) -> [Pattern; 2] {
+        [Pattern { seed, inverted: false }, Pattern { seed, inverted: true }]
+    }
+
     /// The value this pattern stores in word `index` of a window.
     fn word(self, index: usize) -> u64 {
-        match self {
-            Pattern::Solid(value) => value,
-            Pattern::Hash { inverted } => {
-                // splitmix64 finalizer
-                let mut hash = (index as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
-                hash = (hash ^ (hash >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                hash = (hash ^ (hash >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                hash ^= hash >> 31;
-                if inverted { !hash } else { hash }
-            }
-        }
+        // splitmix64 finalizer
+        let mut hash = (index as u64 ^ self.seed).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        hash = (hash ^ (hash >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        hash ^= hash >> 31;
+        if self.inverted { !hash } else { hash }
     }
+}
+
+/// A random number from the kernel.
+fn random() -> u64 {
+    let mut value = 0u64;
+    let status = unsafe { libc::getrandom((&raw mut value).cast(), WORD, 0) };
+    assert_eq!(status, WORD as isize, "getrandom failed");
+    value
 }
 
 /// One word that read back differently from what was written.
@@ -511,13 +515,13 @@ fn hold(config: &Config) -> bool {
     true
 }
 
-/// Run every pattern through `window`, waiting `config.hold` between write and compare, and
-/// report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
+/// Run both patterns for `seed` through `window`, waiting `config.hold` between write and
+/// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
 /// `frames` holds the window's frame numbers as they were before the scan.
 /// Returns how many words read back wrong, and false if a wait was cut short.
-fn scan(window: &mut Window, frames: &[u64], config: &Config, inject: bool) -> (usize, bool) {
+fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool) -> (usize, bool) {
     let mut count = 0;
-    for (round, pattern) in PATTERNS.into_iter().enumerate() {
+    for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
         window.fill(pattern);
         if inject && round == 0 {
             window.flip(window.words / 2, 13);
@@ -606,6 +610,8 @@ struct Scanner<'a> {
     coverage: Coverage,
     /// Flips found since start.
     flips: usize,
+    /// The seed of the current pass's patterns.
+    seed: u64,
     /// The injected flip has not been placed yet.
     inject: bool,
     /// Blocks whose offlining timed out; trying again would burn a minute of kernel time each.
@@ -649,7 +655,7 @@ impl Scanner<'_> {
         }
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
-        let (flips, held) = scan(&mut window, &frames, self.config, inject);
+        let (flips, held) = scan(&mut window, &frames, self.config, self.seed, inject);
         self.flips += flips;
         if flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
@@ -683,6 +689,7 @@ impl Scanner<'_> {
             pass += 1;
             let started = Instant::now();
             self.coverage = Coverage::default();
+            self.seed = random();
             for block in online_blocks()? {
                 if !calm(self.config, self.block_bytes) {
                     log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
@@ -760,6 +767,7 @@ fn start(config: &Config) -> io::Result<()> {
         block_bytes: block_size()?,
         coverage: Coverage::default(),
         flips: 0,
+        seed: 0,
         inject: config.inject,
         stubborn: BTreeSet::new(),
     };
@@ -785,7 +793,7 @@ mod tests {
 
     #[test]
     fn every_pattern_notices_one_flipped_bit() {
-        for pattern in PATTERNS {
+        for pattern in Pattern::pair(12345) {
             let mut window = Window::new(4 * PAGE).unwrap();
             window.fill(pattern);
             assert_eq!(window.compare(pattern, 1).1, 0);
@@ -800,20 +808,30 @@ mod tests {
     #[test]
     fn compare_lists_at_most_limit_flips_but_counts_all() {
         let mut window = Window::new(4 * PAGE).unwrap();
-        window.fill(PATTERNS[0]);
+        let pattern = Pattern::pair(12345)[0];
+        window.fill(pattern);
         for word in [3, 400, 2000] {
             window.flip(word, 0);
         }
-        let (flips, count) = window.compare(PATTERNS[0], 2);
+        let (flips, count) = window.compare(pattern, 2);
         assert_eq!(flips.iter().map(|flip| flip.word).collect::<Vec<_>>(), [3, 400]);
         assert_eq!(count, 3);
     }
 
     #[test]
     fn patterns_put_both_values_in_every_bit() {
-        for pair in PATTERNS.chunks(2) {
-            assert_eq!(pair[0].word(12345) ^ pair[1].word(12345), u64::MAX);
+        for seed in [0, 1, random()] {
+            let [pattern, complement] = Pattern::pair(seed);
+            for index in [0, 1, 12345] {
+                assert_eq!(pattern.word(index) ^ complement.word(index), u64::MAX);
+            }
         }
+    }
+
+    #[test]
+    fn seeds_change_every_word() {
+        let [one, two] = [1, 2].map(|seed| Pattern::pair(seed)[0]);
+        assert!((0..1000).all(|index| one.word(index) != two.word(index)));
     }
 
     #[test]

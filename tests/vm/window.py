@@ -13,7 +13,6 @@ import time
 
 PAGE = 4096
 MEMORY = "/sys/devices/system/memory"
-FIRST_PATTERN = 0xAAAA_AAAA_AAAA_AAAA
 
 outside = "--outside" in sys.argv
 claimed = outside or "--claimed" in sys.argv
@@ -50,11 +49,12 @@ while True:
         sys.exit("flipscan didn't map a window in time")
     time.sleep(0.05)
 
-# The first pattern is in place once Window::fill wrote it to the last word.
+# The first pattern is in place once Window::fill wrote the last word, which is 0 until then
+# (a random pattern's word is 0 once in 2**64 times).
 with open(f"/proc/{pid}/mem", "rb") as memory:
     while True:
         memory.seek(start + size - 8)
-        if struct.unpack("<Q", memory.read(8))[0] == FIRST_PATTERN:
+        if struct.unpack("<Q", memory.read(8))[0] != 0:
             break
         if time.monotonic() > deadline:
             sys.exit("flipscan didn't fill its window with the first pattern in time")

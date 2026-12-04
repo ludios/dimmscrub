@@ -11,7 +11,8 @@ For each memory block in `/sys/devices/system/memory`:
 2. `online_movable` it: the block becomes ZONE_MOVABLE, which anonymous allocations prefer.
 3. Allocate and lock one block's worth of memory (the window); read its frame numbers from
    `/proc/self/pagemap`.
-4. For each of four patterns: write, `clflush`, wait `--hold` seconds, compare.
+4. For a pattern (a hash of each word's position, seeded anew in each pass) and then for its
+   complement: write, `clflush`, wait `--hold` seconds, compare.
 5. Free the window, `offline` the block again, `online_kernel` it back into its old zone.
 
 Blocks holding kernel data cannot be offlined. The last block of zone DMA32 (or DMA) is not
