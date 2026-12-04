@@ -2,17 +2,17 @@
 Description=Background RAM bit-flip scanner
 
 [Service]
-ExecStart=/usr/local/bin/flipscan
+ExecStart=/usr/local/bin/dimmscrub
 Restart=on-failure
-# flipscan exits with 1 when a check at start fails, with 2 for bad arguments, and with 75 after
+# dimmscrub exits with 1 when a check at start fails, with 2 for bad arguments, and with 75 after
 # any other failure, which a later start may get past (its log says why).
 RestartPreventExitStatus=1 2
 RestartSec=5min
-# When stopped, flipscan may still have to finish putting a block back in its zone: up to three
+# When stopped, dimmscrub may still have to finish putting a block back in its zone: up to three
 # changes of the block's state, each of which it gives 60 s.
 TimeoutStopSec=4min
-# Gives flipscan /var/lib/flipscan, to keep the current pass's progress across restarts.
-StateDirectory=flipscan
+# Gives dimmscrub /var/lib/dimmscrub, to keep the current pass's progress across restarts.
+StateDirectory=dimmscrub
 # Needs root: reads frame numbers from /proc/self/pagemap, locks memory, offlines memory blocks.
 # Do not set MemoryMax below the memory block size (cat /sys/devices/system/memory/block_size_bytes).
 

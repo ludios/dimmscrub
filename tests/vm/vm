@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the NixOS VM from default.nix in the background, where flipscan can run as root:
+# Runs the NixOS VM from default.nix in the background, where dimmscrub can run as root:
 #
 #     tests/vm/vm up                 build the VM, start it unless it's running already, wait for sshd
 #     tests/vm/vm ssh [COMMAND...]   run COMMAND with the VM's shell (or start a login shell) as root
@@ -7,8 +7,8 @@
 #                                    which must be in guest RAM
 #     tests/vm/vm down               stop the VM
 #
-# The VM sees this repository, read-only, as /flipscan, so `cargo build` makes
-# /flipscan/target/debug/flipscan.  `flip` writes to guest RAM from outside, so that
+# The VM sees this repository, read-only, as /dimmscrub, so `cargo build` makes
+# /dimmscrub/target/debug/dimmscrub.  `flip` writes to guest RAM from outside, so that
 # neither the guest's kernel nor its CPU sees it happen.
 #
 # The VM keeps its state in target/vm, and its sockets in a directory under
@@ -20,7 +20,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$root/target/vm
-run=${XDG_RUNTIME_DIR:-/tmp}/flipscan-vm-$(sha256sum <<< "$dir" | cut -c 1-12)
+run=${XDG_RUNTIME_DIR:-/tmp}/dimmscrub-vm-$(sha256sum <<< "$dir" | cut -c 1-12)
 idle_seconds=$((3 * 60 * 60))
 
 # Whether qemu's launcher with pid $1 (default: the one in $dir/pid) is running, and is ours.
@@ -29,10 +29,10 @@ running() {
     [[ -n $pid ]] && tr '\0' ' ' 2> /dev/null < "/proc/$pid/cmdline" | grep -qF "$run/"
 }
 
-# Exit unless the VM can be replaced or stopped: tests/vm/test sets FLIPSCAN_VM_TEST
+# Exit unless the VM can be replaced or stopped: tests/vm/test sets DIMMSCRUB_VM_TEST
 # for its own `up`, and holds test.lock while it runs.
 refuse_during_test_run() {
-    if [[ -z ${FLIPSCAN_VM_TEST:-} ]] && running && ! flock -n "$dir/test.lock" true; then
+    if [[ -z ${DIMMSCRUB_VM_TEST:-} ]] && running && ! flock -n "$dir/test.lock" true; then
         echo "a run of tests/vm/test is using the VM; try again once it ends" >&2
         exit 1
     fi
@@ -97,7 +97,7 @@ EOF
 
     echo "starting the VM; its console is $dir/console.log" >&2
     # setsid: in a session of its own, so that it outlives this shell and a Ctrl-C of it.
-    USE_TMPDIR=1 TMPDIR=$run FLIPSCAN_REPO=$root QEMU_NET_OPTS=hostfwd=tcp:127.0.0.1:$port-:22 \
+    USE_TMPDIR=1 TMPDIR=$run DIMMSCRUB_REPO=$root QEMU_NET_OPTS=hostfwd=tcp:127.0.0.1:$port-:22 \
         setsid "$bundle/run" < /dev/null > "$dir/console.log" 2>&1 9>&- &
     local pid=$!
     # Until the start script execs the launcher, `running` can't tell that it's ours.

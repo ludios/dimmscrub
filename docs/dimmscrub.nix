@@ -1,8 +1,8 @@
-# NixOS module; tests/vm/test starts its unit in a VM (by hand, not at boot). Usage: imports = [ ./flipscan/docs/flipscan.nix ];
+# NixOS module; tests/vm/test starts its unit in a VM (by hand, not at boot). Usage: imports = [ ./dimmscrub/docs/dimmscrub.nix ];
 { pkgs, lib, ... }:
 let
-  flipscan = pkgs.rustPlatform.buildRustPackage {
-    pname = "flipscan";
+  dimmscrub = pkgs.rustPlatform.buildRustPackage {
+    pname = "dimmscrub";
     version = "0.1.0";
     src = lib.fileset.toSource {
       root = ../.;
@@ -15,24 +15,24 @@ let
   };
 in
 {
-  # For `flipscan watch` and `flipscan status`.
-  environment.systemPackages = [ flipscan ];
+  # For `dimmscrub watch` and `dimmscrub status`.
+  environment.systemPackages = [ dimmscrub ];
 
-  systemd.services.flipscan = {
+  systemd.services.dimmscrub = {
     description = "Background RAM bit-flip scanner";
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
-      ExecStart = "${flipscan}/bin/flipscan";
+      ExecStart = "${dimmscrub}/bin/dimmscrub";
       Restart = "on-failure";
-      # flipscan exits with 1 when a check at start fails, with 2 for bad arguments, and with 75
+      # dimmscrub exits with 1 when a check at start fails, with 2 for bad arguments, and with 75
       # after any other failure, which a later start may get past (its log says why).
       RestartPreventExitStatus = "1 2";
       RestartSec = "5min";
-      # When stopped, flipscan may still have to finish putting a block back in its zone: up to
+      # When stopped, dimmscrub may still have to finish putting a block back in its zone: up to
       # three changes of the block's state, each of which it gives 60 s.
       TimeoutStopSec = "4min";
-      # Gives flipscan /var/lib/flipscan, to keep the current pass's progress across restarts.
-      StateDirectory = "flipscan";
+      # Gives dimmscrub /var/lib/dimmscrub, to keep the current pass's progress across restarts.
+      StateDirectory = "dimmscrub";
     };
   };
 }

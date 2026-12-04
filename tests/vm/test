@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests flipscan in the VM that tests/vm/vm runs (and that this starts):
+# Tests dimmscrub in the VM that tests/vm/vm runs (and that this starts):
 #
 #     tests/vm/test           run every test
 #     tests/vm/test NAME...   run only these, e.g. `tests/vm/test inject flip`
@@ -12,9 +12,9 @@ self=$(realpath "$0")
 cd "$(dirname "$self")/../.."
 
 vm=tests/vm/vm
-binary=/flipscan/target/debug/flipscan
+binary=/dimmscrub/target/debug/dimmscrub
 # Scans every block without waiting for the VM to be idle, and starts each pass right after the last.
-flipscan="$binary --every 0 --within 0"
+dimmscrub="$binary --every 0 --within 0"
 
 # Run the shell code in $1 as root in the VM.
 guest() {
@@ -36,36 +36,36 @@ block_of() {
     echo $(($1 / 0x$(guest 'cat /sys/devices/system/memory/block_size_bytes')))
 }
 
-# Start flipscan in the background with arguments $1, logging to /tmp/flipscan.log.
-start_flipscan() {
-    guest "setsid -f sh -c 'exec $flipscan $1 < /dev/null > /tmp/flipscan.log 2>&1'
-        for i in \$(seq 100); do pgrep -x flipscan > /dev/null && exit; sleep 0.1; done
-        cat /tmp/flipscan.log; exit 1" || fail "flipscan didn't start"
+# Start dimmscrub in the background with arguments $1, logging to /tmp/dimmscrub.log.
+start_dimmscrub() {
+    guest "setsid -f sh -c 'exec $dimmscrub $1 < /dev/null > /tmp/dimmscrub.log 2>&1'
+        for i in \$(seq 100); do pgrep -x dimmscrub > /dev/null && exit; sleep 0.1; done
+        cat /tmp/dimmscrub.log; exit 1" || fail "dimmscrub didn't start"
 }
 
-# Wait up to $2 seconds for a line matching the extended regex $1 in /tmp/flipscan.log.
+# Wait up to $2 seconds for a line matching the extended regex $1 in /tmp/dimmscrub.log.
 await_log() {
-    guest "for i in \$(seq $(($2 * 5))); do grep -qE '$1' /tmp/flipscan.log && exit; sleep 0.2; done; cat /tmp/flipscan.log; exit 1" ||
-        fail "flipscan didn't log /$1/ within $2 s"
+    guest "for i in \$(seq $(($2 * 5))); do grep -qE '$1' /tmp/dimmscrub.log && exit; sleep 0.2; done; cat /tmp/dimmscrub.log; exit 1" ||
+        fail "dimmscrub didn't log /$1/ within $2 s"
 }
 
-# Stop flipscan and give its log.
-stop_flipscan() {
-    guest 'pkill -x flipscan; for i in $(seq 1200); do pgrep -x flipscan > /dev/null || exit 0; sleep 0.1; done; exit 1' ||
-        fail "flipscan didn't stop within 120 s"
-    guest 'cat /tmp/flipscan.log'
+# Stop dimmscrub and give its log.
+stop_dimmscrub() {
+    guest 'pkill -x dimmscrub; for i in $(seq 1200); do pgrep -x dimmscrub > /dev/null || exit 0; sleep 0.1; done; exit 1' ||
+        fail "dimmscrub didn't stop within 120 s"
+    guest 'cat /tmp/dimmscrub.log'
 }
 
 # Undo whatever a test (perhaps a failing one) left behind.
 clean_up() {
     guest '
-        systemctl stop flipscan
-        pkill -x flipscan
-        pkill -f "/flipscan/tests/vm/[p]in.py"
-        for i in $(seq 1200); do pgrep -x flipscan > /dev/null || break; sleep 0.1; done
+        systemctl stop dimmscrub
+        pkill -x dimmscrub
+        pkill -f "/dimmscrub/tests/vm/[p]in.py"
+        for i in $(seq 1200); do pgrep -x dimmscrub > /dev/null || break; sleep 0.1; done
         if mountpoint -q /mnt/fill; then umount /mnt/fill; fi
         echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-        python3 /flipscan/tests/vm/poison.py --clear
+        python3 /dimmscrub/tests/vm/poison.py --clear
         cd /sys/devices/system/memory
         for b in memory*; do
             if [ "$(cat $b/valid_zones)" = Movable ]; then echo offline > $b/state; fi
@@ -76,7 +76,7 @@ clean_up() {
                 "online Movable" | offline*) echo "$b is still $(cat $b/state) $(cat $b/valid_zones)"; exit 1 ;;
             esac
         done
-        rm -f /run/flipscan.claim /run/flipscan.status /run/flipscan.tested /run/flipscan.window /var/lib/flipscan/progress
+        rm -f /run/dimmscrub.claim /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /var/lib/dimmscrub/progress
     ' || fail "couldn't put the VM back the way it booted"
 }
 
@@ -84,10 +84,10 @@ clean_up() {
 test_pass() {
     local before log percent claimed blocks
     before=$(layout)
-    log=$(guest "$flipscan --passes 1 --hold 0 2>&1; echo exit=\$?")
-    [[ $log == *exit=0 ]] || fail "flipscan failed: $log"
-    read -r percent claimed blocks < <(sed -nE 's/^<6>flipscan: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).* claimed ([0-9]+) of ([0-9]+) blocks.*/\1 \2 \3/p' <<< "$log") || true
-    [[ -n $percent ]] || fail "flipscan didn't log its coverage: $log"
+    log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1; echo exit=\$?")
+    [[ $log == *exit=0 ]] || fail "dimmscrub failed: $log"
+    read -r percent claimed blocks < <(sed -nE 's/^<6>dimmscrub: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).* claimed ([0-9]+) of ([0-9]+) blocks.*/\1 \2 \3/p' <<< "$log") || true
+    [[ -n $percent ]] || fail "dimmscrub didn't log its coverage: $log"
     ((percent >= 50 && claimed * 2 > blocks)) || fail "tested $percent% of RAM, and claimed $claimed of $blocks blocks: $log"
     # A claimed block's window comes almost entirely from the block.
     (($(grep -c ': claimed, ' <<< "$log") == claimed)) || fail "the log doesn't have a line for each of the $claimed claimed blocks: $log"
@@ -95,7 +95,7 @@ test_pass() {
         ((inside * 10 >= total * 9)) || fail "only $inside of $total frames inside a claimed block"
     done
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
+    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
 }
 
 # --no-claim doesn't change any block.
@@ -104,10 +104,10 @@ test_no_claim() {
     before=$(layout)
     # The kernel logs "Built 1 zonelists" when a block's change empties or fills a zone.
     log=$(guest "zonelists=\$(dmesg | grep -c zonelists)
-        $flipscan --passes 1 --hold 0 --no-claim 2>&1; echo exit=\$?
+        $dimmscrub --passes 1 --hold 0 --no-claim 2>&1; echo exit=\$?
         echo zonelists=\$((\$(dmesg | grep -c zonelists) - zonelists))")
-    grep -q '^exit=0$' <<< "$log" || fail "flipscan failed: $log"
-    grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "flipscan didn't log its coverage: $log"
+    grep -q '^exit=0$' <<< "$log" || fail "dimmscrub failed: $log"
+    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "dimmscrub didn't log its coverage: $log"
     ! grep -qE ': claimed, |not claimed' <<< "$log" || fail "a block was claimed: $log"
     grep -q '^zonelists=0$' <<< "$log" || fail "the kernel rebuilt its zonelists: $log"
     # Each unclaimed window gets mostly the frames that the one before it freed.
@@ -124,13 +124,13 @@ frame_of() {
 test_inject() {
     local before log address
     before=$(layout)
-    log=$(guest "$flipscan --passes 2 --hold 0 --inject 2>&1")
+    log=$(guest "$dimmscrub --passes 2 --hold 0 --inject 2>&1")
     (($(grep -c FLIP <<< "$log") == 1)) || fail "not exactly one FLIP: $log"
-    address=$(sed -nE 's/^<2>flipscan: FLIP at physical (0x[0-9a-f]+): .*\(bits 0x0000000000002000\).*/\1/p' <<< "$log")
-    [[ -n $address ]] || fail "flipscan didn't log a FLIP of bit 13: $log"
-    grep -q "^<2>flipscan: physical $(frame_of "$address") retired until reboot; " <<< "$log" || fail "flipscan didn't retire the frame at $address: $log"
-    guest "python3 /flipscan/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
-    grep -q "^<7>flipscan: block $(block_of "$address"): not claimed: block has a retired frame" <<< "$log" || fail "the block of $address was claimed again: $log"
+    address=$(sed -nE 's/^<2>dimmscrub: FLIP at physical (0x[0-9a-f]+): .*\(bits 0x0000000000002000\).*/\1/p' <<< "$log")
+    [[ -n $address ]] || fail "dimmscrub didn't log a FLIP of bit 13: $log"
+    grep -q "^<2>dimmscrub: physical $(frame_of "$address") retired until reboot; " <<< "$log" || fail "dimmscrub didn't retire the frame at $address: $log"
+    guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
+    grep -q "^<7>dimmscrub: block $(block_of "$address"): not claimed: block has a retired frame" <<< "$log" || fail "the block of $address was claimed again: $log"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
@@ -139,13 +139,13 @@ test_inject() {
 test_flip() {
     local before address log
     before=$(layout)
-    start_flipscan '--hold 4 --passes 1'
-    address=$(guest 'python3 /flipscan/tests/vm/window.py --claimed')
+    start_dimmscrub '--hold 4 --passes 1'
+    address=$(guest 'python3 /dimmscrub/tests/vm/window.py --claimed')
     "$vm" flip "$address" 0
     await_log "physical $(frame_of "$address") retired until reboot" 60
-    log=$(stop_flipscan)
-    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "flipscan didn't log a FLIP at $address: $log"
-    guest "python3 /flipscan/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
+    log=$(stop_dimmscrub)
+    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "dimmscrub didn't log a FLIP at $address: $log"
+    guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
@@ -153,95 +153,95 @@ test_flip() {
 test_flip_outside() {
     local before address log
     before=$(layout)
-    start_flipscan '--hold 4 --passes 1'
-    address=$(guest 'python3 /flipscan/tests/vm/window.py --outside')
+    start_dimmscrub '--hold 4 --passes 1'
+    address=$(guest 'python3 /dimmscrub/tests/vm/window.py --outside')
     "$vm" flip "$address" 0
     await_log "physical $(frame_of "$address") retired until reboot" 60
-    log=$(stop_flipscan)
-    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "flipscan didn't log a FLIP at $address: $log"
-    guest "python3 /flipscan/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
+    log=$(stop_dimmscrub)
+    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "dimmscrub didn't log a FLIP at $address: $log"
+    guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
-# SIGTERM during a claimed block's scan puts the block back, and flipscan exits with status 0.
+# SIGTERM during a claimed block's scan puts the block back, and dimmscrub exits with status 0.
 test_sigterm() {
     local before log block
     before=$(layout)
-    log=$(guest "$flipscan --hold 4 2>&1 & pid=\$!
-        python3 /flipscan/tests/vm/window.py --claimed > /dev/null || { kill -KILL \$pid; exit 1; }
-        echo claimed=\$(cut -d ' ' -f 1 /run/flipscan.claim)
+    log=$(guest "$dimmscrub --hold 4 2>&1 & pid=\$!
+        python3 /dimmscrub/tests/vm/window.py --claimed > /dev/null || { kill -KILL \$pid; exit 1; }
+        echo claimed=\$(cut -d ' ' -f 1 /run/dimmscrub.claim)
         kill \$pid; wait \$pid; echo exit=\$?") || fail "window.py failed: $log"
     block=$(sed -n 's/^claimed=//p' <<< "$log")
-    grep -q "block $block: scan abandoned" <<< "$log" || fail "flipscan didn't abandon block $block's scan: $log"
-    [[ $log == *exit=0 ]] || fail "flipscan failed: $log"
+    grep -q "block $block: scan abandoned" <<< "$log" || fail "dimmscrub didn't abandon block $block's scan: $log"
+    [[ $log == *exit=0 ]] || fail "dimmscrub failed: $log"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
+    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
 }
 
-# A second flipscan exits, instead of taking the first one's claim for one that its owner died holding. It exits with status 75, because a start after the first one has ended can succeed.
+# A second dimmscrub exits, instead of taking the first one's claim for one that its owner died holding. It exits with status 75, because a start after the first one has ended can succeed.
 test_second_instance() {
     local log
-    start_flipscan '--hold 4'
-    log=$(guest "$flipscan --hold 4 2>&1; echo exit=\$?")
-    stop_flipscan > /dev/null
-    grep -q 'is another flipscan running?' <<< "$log" || fail "the second flipscan didn't see the first: $log"
-    [[ $log == *exit=75 ]] || fail "the second flipscan didn't exit with status 75: $log"
+    start_dimmscrub '--hold 4'
+    log=$(guest "$dimmscrub --hold 4 2>&1; echo exit=\$?")
+    stop_dimmscrub > /dev/null
+    grep -q 'is another dimmscrub running?' <<< "$log" || fail "the second dimmscrub didn't see the first: $log"
+    [[ $log == *exit=75 ]] || fail "the second dimmscrub didn't exit with status 75: $log"
 }
 
-# Without CAP_IPC_LOCK, flipscan gives up at start, with status 1, if it may not lock a whole block.
+# Without CAP_IPC_LOCK, dimmscrub gives up at start, with status 1, if it may not lock a whole block.
 test_memlock_limit() {
     local log
-    log=$(guest "setpriv --bounding-set -ipc_lock prlimit --memlock=1048576 $flipscan --hold 0 2>&1; echo exit=\$?")
-    grep -q '^<2>flipscan: giving up: without CAP_IPC_LOCK, ' <<< "$log" && [[ $log == *exit=1 ]] || fail "flipscan didn't give up with status 1: $log"
+    log=$(guest "setpriv --bounding-set -ipc_lock prlimit --memlock=1048576 $dimmscrub --hold 0 2>&1; echo exit=\$?")
+    grep -q '^<2>dimmscrub: giving up: without CAP_IPC_LOCK, ' <<< "$log" && [[ $log == *exit=1 ]] || fail "dimmscrub didn't give up with status 1: $log"
 }
 
 # A claimed block whose scan fails (here because a limit on address space keeps the window from
-# being mapped) goes back where it was, and then flipscan exits with status 75. The progress file
+# being mapped) goes back where it was, and then dimmscrub exits with status 75. The progress file
 # doesn't count the block as done, so that a restart tries it again.
 test_failed_block() {
     local before block log
-    local state=/tmp/flipscan-test-state
+    local state=/tmp/dimmscrub-test-state
     before=$(layout)
     # Blocks 0 and 1 aren't claimed in this VM, so the pass begins at block 2.
     guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) 2\" > $state/progress"
-    log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $flipscan --hold 0 2>&1; echo exit=\$?")
-    block=$(sed -nE 's/^<4>flipscan: stopping for now: block ([0-9]+): Cannot allocate memory .*/\1/p' <<< "$log")
-    [[ -n $block && $log == *exit=75 ]] || fail "a failed block didn't stop flipscan with status 75: $log"
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $dimmscrub --hold 0 2>&1; echo exit=\$?")
+    block=$(sed -nE 's/^<4>dimmscrub: stopping for now: block ([0-9]+): Cannot allocate memory .*/\1/p' <<< "$log")
+    [[ -n $block && $log == *exit=75 ]] || fail "a failed block didn't stop dimmscrub with status 75: $log"
     ! grep -q "block $block: not claimed" <<< "$log" || fail "block $block wasn't claimed: $log"
     (($(guest "cut -d ' ' -f 2 $state/progress") <= block)) || fail "the progress file counts block $block as done: $(guest "cat $state/progress")"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
+    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
 }
 
 test_sigkill() {
     local before claim log
     before=$(layout)
-    claim=$(guest "$flipscan --hold 4 > /dev/null 2>&1 & pid=\$!
-        python3 /flipscan/tests/vm/window.py --claimed > /dev/null; status=\$?
+    claim=$(guest "$dimmscrub --hold 4 > /dev/null 2>&1 & pid=\$!
+        python3 /dimmscrub/tests/vm/window.py --claimed > /dev/null; status=\$?
         kill -KILL \$pid; wait \$pid
-        [ \$status = 0 ] && cat /run/flipscan.claim") || fail "window.py failed"
+        [ \$status = 0 ] && cat /run/dimmscrub.claim") || fail "window.py failed"
     [[ $(layout) != "$before" ]] || fail "the claimed block ($claim) is back already"
-    log=$(guest "timeout 5 $flipscan --hold 4 2>&1; true")
-    grep -q "^<4>flipscan: returning block ${claim% *} to zone ${claim#* } after an unreleased claim" <<< "$log" ||
-        fail "flipscan didn't return the block of claim \"$claim\": $log"
+    log=$(guest "timeout 5 $dimmscrub --hold 4 2>&1; true")
+    grep -q "^<4>dimmscrub: returning block ${claim% *} to zone ${claim#* } after an unreleased claim" <<< "$log" ||
+        fail "dimmscrub didn't return the block of claim \"$claim\": $log"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
+    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
 }
 
-# The unit that docs/flipscan.nix installs runs flipscan, which logs to the journal at debug level, and stops cleanly.
+# The unit that docs/dimmscrub.nix installs runs dimmscrub, which logs to the journal at debug level, and stops cleanly.
 test_service() {
     local before result
     before=$(layout)
     result=$(guest '
-        systemctl start flipscan
-        id=$(systemctl show -P InvocationID flipscan)
+        systemctl start dimmscrub
+        id=$(systemctl show -P InvocationID dimmscrub)
         sleep 3
-        systemctl stop flipscan
-        echo "$(systemctl show -P Result flipscan) $(systemctl show -P ExecMainStatus flipscan)"
+        systemctl stop dimmscrub
+        echo "$(systemctl show -P Result dimmscrub) $(systemctl show -P ExecMainStatus dimmscrub)"
         journalctl -o cat -p 7..7 _SYSTEMD_INVOCATION_ID=$id
     ')
     [[ $(head -n 1 <<< "$result") == "success 0" ]] || fail "the service failed: $result"
-    grep -qE '^flipscan: block [0-9]+: ' <<< "$result" || fail "the journal doesn't have a debug-level line from flipscan: $result"
+    grep -qE '^dimmscrub: block [0-9]+: ' <<< "$result" || fail "the journal doesn't have a debug-level line from dimmscrub: $result"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
@@ -251,35 +251,35 @@ test_hugetlb() {
     local pool=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages before log
     before=$(guest "echo 8 > $pool; cat $pool")
     ((before > 0)) || fail "no huge pages in the pool"
-    log=$(guest "$flipscan --passes 1 --hold 0 2>&1")
+    log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1")
     grep -q ': not claimed: block holds hugetlb pages' <<< "$log" || fail "no block was left alone for its huge pages: $log"
     grep -q ': claimed, ' <<< "$log" || fail "no block was claimed: $log"
     [[ $(guest "cat $pool") == "$before" ]] || fail "the pool went from $before pages to $(guest "cat $pool"): $log"
 }
 
-# flipscan waits while a window would leave less than a tenth of RAM available, gives up a window if that happens during the wait, and tries the block again later.
+# dimmscrub waits while a window would leave less than a tenth of RAM available, gives up a window if that happens during the wait, and tries the block again later.
 test_memory_short() {
     local fill_mib
     guest 'mkdir -p /mnt/fill; mount -t tmpfs -o size=3G tmpfs /mnt/fill'
     # Leave 300 MiB available: less than a window (128 MiB) plus a tenth of RAM.
     fill_mib=$(guest 'echo $(($(sed -nE "s/^MemAvailable: +([0-9]+) kB/\1/p" /proc/meminfo) / 1024 - 300))')
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
-    start_flipscan '--hold 3'
+    start_dimmscrub '--hold 3'
     await_log 'block 0: waiting until the machine has memory to spare' 5
-    guest '! grep -q "block 0: not claimed" /tmp/flipscan.log' || fail "flipscan didn't wait"
+    guest '! grep -q "block 0: not claimed" /tmp/dimmscrub.log' || fail "dimmscrub didn't wait"
     guest 'rm /mnt/fill/x'
     await_log 'block 0: not claimed' 15
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
     await_log 'block 0: scan abandoned' 5
     guest 'rm /mnt/fill/x'
     await_log 'block 0: (un)?claimed, ' 30
-    guest "awk '/block 0: (un)?claimed, /{exit} /block 1:/{exit 1}' /tmp/flipscan.log" || fail "block 1 came before block 0 was tried again: $(guest 'cat /tmp/flipscan.log')"
+    guest "awk '/block 0: (un)?claimed, /{exit} /block 1:/{exit 1}' /tmp/dimmscrub.log" || fail "block 1 came before block 0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
 }
 
 # A block whose offlining never finishes is given up on after a minute, and not tried again.
 test_stuck_offline() {
     local block address log
-    # Make a block the preferred home of new pages, as flipscan would, and pin one of them there.
+    # Make a block the preferred home of new pages, as dimmscrub would, and pin one of them there.
     block=$(guest '
         cd /sys/devices/system/memory
         for b in memory*; do
@@ -288,12 +288,12 @@ test_stuck_offline() {
         done
     ')
     [[ -n $block ]] || fail "couldn't offline any block"
-    address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /flipscan/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"
+    address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /dimmscrub/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"
         for i in $(seq 100); do [ -s /tmp/pin.out ] && break; sleep 0.1; done; cat /tmp/pin.out')
     [[ $address == 0x* ]] || fail "pin.py didn't give an address: $address"
     (($(block_of "$address") == block)) || fail "the pinned page at $address isn't in block $block"
-    log=$(guest "timeout 600 $flipscan --passes 2 --hold 0 2>&1; true")
-    [[ $(grep "block $block: not claimed" <<< "$log") == "<7>flipscan: block $block: not claimed: offline did not finish within 60 s" ]] ||
+    log=$(guest "timeout 600 $dimmscrub --passes 2 --hold 0 2>&1; true")
+    [[ $(grep "block $block: not claimed" <<< "$log") == "<7>dimmscrub: block $block: not claimed: offline did not finish within 60 s" ]] ||
         fail "block $block wasn't given up on exactly once: $log"
     (($(grep -c "block $block: unclaimed" <<< "$log") == 2)) || fail "block $block wasn't scanned unclaimed in both passes: $log"
     [[ $(layout | grep "^memory$block ") == "memory$block online Movable" ]] || fail "block $block isn't back in Movable: $(layout)"
@@ -304,9 +304,9 @@ test_stuck_offline() {
 test_idle() {
     local log
     # A block that waits until it's due waits about an hour, so the timeout catches that.
-    log=$(guest "timeout 300 $flipscan --passes 1 --hold 1 --within 24 2>&1; true")
-    grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "flipscan didn't log its coverage: $log"
-    [[ $(grep -c 'waiting until the machine is idle' <<< "$log") == 1 ]] && grep -q '^<7>flipscan: block 0: waiting until the machine is idle' <<< "$log" ||
+    log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 1 --within 24 2>&1; true")
+    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "dimmscrub didn't log its coverage: $log"
+    [[ $(grep -c 'waiting until the machine is idle' <<< "$log") == 1 ]] && grep -q '^<7>dimmscrub: block 0: waiting until the machine is idle' <<< "$log" ||
         fail "it wasn't block 0 alone that waited for the machine to be idle: $log"
     ! grep -q 'due, so scanning' <<< "$log" || fail "a block was scanned because it was due: $log"
 }
@@ -314,10 +314,10 @@ test_idle() {
 # On a busy machine, each block waits until it is due, and the pass is spread over --within.
 test_busy() {
     local log
-    # One busy CPU of the VM's two, at flipscan's nice level, and gone in 5 min even if the test
+    # One busy CPU of the VM's two, at dimmscrub's nice level, and gone in 5 min even if the test
     # is cut short.
-    log=$(guest "timeout 300 nice -n 19 sh -c 'while :; do :; done' & hog=\$!; start=\$(date +%s); $flipscan --passes 1 --hold 0 --within 0.02 2>&1; echo seconds=\$((\$(date +%s) - start)); kill \$hog || true")
-    grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "flipscan didn't log its coverage: $log"
+    log=$(guest "timeout 300 nice -n 19 sh -c 'while :; do :; done' & hog=\$!; start=\$(date +%s); $dimmscrub --passes 1 --hold 0 --within 0.02 2>&1; echo seconds=\$((\$(date +%s) - start)); kill \$hog || true")
+    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "dimmscrub didn't log its coverage: $log"
     (($(grep -c 'due, so scanning although the machine is busy' <<< "$log") >= 10)) || fail "fewer than 10 blocks waited until due: $log"
     (($(sed -n 's/^seconds=//p' <<< "$log") >= 60)) || fail "the pass took less than 60 of the 72 s it was given: $log"
 }
@@ -325,28 +325,28 @@ test_busy() {
 # A restart continues the pass where it stopped, and after a pass, a restart keeps resting.
 test_progress() {
     local next log
-    local state=/tmp/flipscan-test-state
+    local state=/tmp/dimmscrub-test-state
     guest "rm -rf $state; mkdir $state"
-    guest "STATE_DIRECTORY=$state timeout 10 $flipscan --hold 1 > /dev/null 2>&1; true"
+    guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 > /dev/null 2>&1; true"
     next=$(guest "cut -d ' ' -f 2 $state/progress")
-    ((next > 0)) || fail "flipscan didn't scan a block in 10 s"
-    log=$(guest "STATE_DIRECTORY=$state timeout 120 $flipscan --hold 0 --passes 1 --every 24 2>&1")
-    grep -q "^<6>flipscan: continuing the current pass from block $next\$" <<< "$log" || fail "the pass didn't continue from block $next: $log"
-    [[ $(sed -nE 's/^<7>flipscan: block ([0-9]+): .*/\1/p' <<< "$log" | head -n 1) == "$next" ]] || fail "block $next wasn't the first one scanned: $log"
-    (($(sed -nE 's/^<7>flipscan: block ([0-9]+): .*/\1/p' <<< "$log" | sort -n | head -n 1) >= next)) || fail "a block below $next was scanned again: $log"
+    ((next > 0)) || fail "dimmscrub didn't scan a block in 10 s"
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
+    grep -q "^<6>dimmscrub: continuing the current pass from block $next\$" <<< "$log" || fail "the pass didn't continue from block $next: $log"
+    [[ $(sed -nE 's/^<7>dimmscrub: block ([0-9]+): .*/\1/p' <<< "$log" | head -n 1) == "$next" ]] || fail "block $next wasn't the first one scanned: $log"
+    (($(sed -nE 's/^<7>dimmscrub: block ([0-9]+): .*/\1/p' <<< "$log" | sort -n | head -n 1) >= next)) || fail "a block below $next was scanned again: $log"
     grep -q "counted from block $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
-    log=$(guest "STATE_DIRECTORY=$state timeout 3 $flipscan --every 24 2>&1; true")
-    grep -qE '^<6>flipscan: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
+    log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
+    grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
 }
 
-# `flipscan status` draws a pass in progress: first a held window, then tested frames. `flipscan
+# `dimmscrub status` draws a pass in progress: first a held window, then tested frames. `dimmscrub
 # watch` draws on a terminal until q is pressed. `status` says when nothing is published, and when
 # the scanner has gone. Only root may read what the scanner publishes.
 test_status() {
     local picture
     picture=$(guest "$binary status")
     grep -q "hasn't published anything" <<< "$picture" || fail "status didn't say that nothing is published: $picture"
-    start_flipscan '--hold 3'
+    start_dimmscrub '--hold 3'
     picture=$(guest "for i in \$(seq 300); do
             picture=\$($binary status)
             case \$picture in *'holding pattern'*) break ;; esac
@@ -357,7 +357,7 @@ test_status() {
     # An unclaimed window may have less than half of every cell that it has frames in.
     grep -qE '^ +0x[0-9a-f]+ .*[Hh]' <<< "$picture" || fail "the map doesn't show the held window: $picture"
     ! grep -q "isn't running" <<< "$picture" || fail "status took the scanner for gone: $picture"
-    picture=$(guest "stat -c %a /run/flipscan.status /run/flipscan.tested /run/flipscan.window | tr '\n' ' '; runuser -u nobody -- $binary status 2>&1; echo exit=\$?")
+    picture=$(guest "stat -c %a /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window | tr '\n' ' '; runuser -u nobody -- $binary status 2>&1; echo exit=\$?")
     [[ $picture == '600 600 600 '*'only root may see what the scanner is doing'*exit=1 ]] || fail "someone other than root can read what the scanner publishes: $picture"
     await_log ': claimed, ' 60
     picture=$(guest "$binary status")
@@ -366,7 +366,7 @@ test_status() {
     # script gives watch a terminal, which starts without a size, as one on a serial line may be.
     picture=$(guest "(sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *'Tested'*'q quits'*exit=0 ]] || fail "watch didn't draw the pass, or didn't end when q was pressed: $picture"
-    stop_flipscan > /dev/null
+    stop_dimmscrub > /dev/null
     picture=$(guest "$binary status")
     grep -q "isn't running" <<< "$picture" || fail "status didn't say that the scanner has gone: $picture"
 }
@@ -393,7 +393,7 @@ main() {
         flock 8
     fi
     cargo build 8>&-
-    FLIPSCAN_VM_TEST=1 "$vm" up 8>&-
+    DIMMSCRUB_VM_TEST=1 "$vm" up 8>&-
     clean_up
     failed=()
     for name in "${tests[@]}"; do

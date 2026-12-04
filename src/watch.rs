@@ -1,4 +1,4 @@
-//! `flipscan watch` and `flipscan status`: a map of physical RAM that shows what the scanner has
+//! `dimmscrub watch` and `dimmscrub status`: a map of physical RAM that shows what the scanner has
 //! tested in its pass and what it is testing now, drawn from what the scanner publishes in
 //! STATUS_FILE, TESTED_FILE and WINDOW_FILE.
 
@@ -147,9 +147,9 @@ struct Seen {
     /// The RAM that the kernel has (MemTotal), in bytes.
     total: u64,
     /// What the scanner last published; None if that is nothing, or nothing that this version
-    /// of flipscan can read.
+    /// of dimmscrub can read.
     status: Option<Status>,
-    /// Whether the scanner has published a status that this version of flipscan can't read.
+    /// Whether the scanner has published a status that this version of dimmscrub can't read.
     foreign: bool,
     /// Whether the scanner that published `status` is still running.
     running: bool,
@@ -356,7 +356,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         facts.push(("Flips", PLAIN, "none since the scanner started".to_string()));
     } else {
         let latest: Vec<String> = status.flip_addresses.iter().rev().take(4).map(|address| format!("{address:#x}")).collect();
-        facts.push(("Flips", RED, format!("{} since the scanner started, the latest at {}; see journalctl -u flipscan -p crit", status.flips, latest.join(", "))));
+        facts.push(("Flips", RED, format!("{} since the scanner started, the latest at {}; see journalctl -u dimmscrub -p crit", status.flips, latest.join(", "))));
     }
     facts
 }
@@ -367,7 +367,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
 fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTime) -> Vec<String> {
     let row = || Row::new(width, terminal);
     let mut title = row();
-    title.put(BOLD, "flipscan");
+    title.put(BOLD, "dimmscrub");
     title.put(PLAIN, &format!(" on {}", seen.host));
     if seen.foreign {
         title.put(RED, "  can't read what the scanner published: is it another version?");
@@ -481,7 +481,7 @@ impl Terminal {
     fn take() -> io::Result<Terminal> {
         let mut settings: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::isatty(1) } != 1 || unsafe { libc::tcgetattr(0, &mut settings) } != 0 {
-            return Err(io::Error::other("watch needs a terminal; `flipscan status` prints the same picture once"));
+            return Err(io::Error::other("watch needs a terminal; `dimmscrub status` prints the same picture once"));
         }
         let mut quiet = settings;
         quiet.c_lflag &= !(libc::ICANON | libc::ECHO);
@@ -633,7 +633,7 @@ mod tests {
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%), at 44 KiB/h");
         assert!(text("Done").starts_with("about ") && text("Done").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Done"));
         assert_eq!(text("Machine"), "not watched yet");
-        assert_eq!(text("Flips"), "1 since the scanner started, the latest at 0x21008; see journalctl -u flipscan -p crit");
+        assert_eq!(text("Flips"), "1 since the scanner started, the latest at 0x21008; see journalctl -u dimmscrub -p crit");
         seen.running = false;
         let facts = super::facts(&seen, now);
         assert_eq!(facts[0], ("Now", PLAIN, "the scanner isn't running".to_string()));

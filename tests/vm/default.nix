@@ -22,11 +22,11 @@ let
     imports = [
       (modulesPath + "/virtualisation/qemu-vm.nix")
       (modulesPath + "/profiles/minimal.nix")
-      ../../docs/flipscan.nix
+      ../../docs/dimmscrub.nix
     ];
 
     system.stateVersion = "26.05";
-    networking.hostName = "flipscan-vm";
+    networking.hostName = "dimmscrub-vm";
 
     virtualisation = {
       # Several memory blocks in each of DMA32 and Normal (see max-ram-below-4g).
@@ -45,15 +45,15 @@ let
       qemu.options = [ "-machine max-ram-below-4g=2G" ];
       # This repository (which tests/vm/vm passes), read-only, so that the VM
       # can run what cargo builds, and the helpers in tests/vm.
-      sharedDirectories.flipscan = {
-        source = ''"''${FLIPSCAN_REPO:?}"'';
-        target = "/flipscan";
+      sharedDirectories.dimmscrub = {
+        source = ''"''${DIMMSCRUB_REPO:?}"'';
+        target = "/dimmscrub";
       };
     };
 
     # Installed by the module, but started only by tests, so that it doesn't
-    # hold a claim while someone runs flipscan by hand.
-    systemd.services.flipscan.wantedBy = lib.mkForce [ ];
+    # hold a claim while someone runs dimmscrub by hand.
+    systemd.services.dimmscrub.wantedBy = lib.mkForce [ ];
 
     services.openssh = {
       enable = true;
@@ -82,9 +82,9 @@ let
     modules = [ machine ];
   }).config.system.build.vm;
 in
-pkgs.runCommand "flipscan-test-vm" { } ''
+pkgs.runCommand "dimmscrub-test-vm" { } ''
   mkdir $out
-  ln -s ${vm}/bin/run-flipscan-vm-vm $out/run
+  ln -s ${vm}/bin/run-dimmscrub-vm-vm $out/run
   ln -s ${sshKeys.snakeOilEd25519PrivateKey} $out/client_key
   echo ${pkgs.lib.escapeShellArg sshKeys.snakeOilEd25519PublicKey} > $out/host_key.pub
 ''

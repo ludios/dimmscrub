@@ -1,4 +1,4 @@
-//! flipscan: test physical RAM in the background and report bits that unexpectedly flipped.
+//! dimmscrub: test physical RAM in the background and report bits that unexpectedly flipped.
 //!
 //! RAM is visited one memory block (/sys/devices/system/memory/memoryN) at a time. Offlining a
 //! block makes the kernel migrate everyone else's pages out of it; re-onlining it as ZONE_MOVABLE
@@ -33,15 +33,15 @@ const IDLE_SAMPLE: Duration = Duration::from_secs(60);
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
 const RESCTRL: &str = "/sys/fs/resctrl";
 /// Names the block we have claimed, so that a later run can undo a claim we died holding.
-const CLAIM_FILE: &str = "/run/flipscan.claim";
-/// Locked for as long as flipscan runs, so that only one flipscan runs at a time.
-const LOCK_FILE: &str = "/run/flipscan.lock";
+const CLAIM_FILE: &str = "/run/dimmscrub.claim";
+/// Locked for as long as dimmscrub runs, so that only one dimmscrub runs at a time.
+const LOCK_FILE: &str = "/run/dimmscrub.lock";
 /// Where the scanner tells viewers what it is doing: a `Status`.
-const STATUS_FILE: &str = "/run/flipscan.status";
+const STATUS_FILE: &str = "/run/dimmscrub.status";
 /// The frames tested so far in the pass, as `Coverage::to_bytes` gives them.
-const TESTED_FILE: &str = "/run/flipscan.tested";
+const TESTED_FILE: &str = "/run/dimmscrub.tested";
 /// The frames of the window that the last scan began on, in the same form.
-const WINDOW_FILE: &str = "/run/flipscan.window";
+const WINDOW_FILE: &str = "/run/dimmscrub.window";
 /// Offlining may retry forever inside the kernel; a signal is the only way out.
 const STATE_TIMEOUT_SECS: libc::time_t = 60;
 const MAX_FLIPS_LOGGED: usize = 32;
@@ -96,7 +96,7 @@ struct Config {
 /// A failed write (e.g. EIO once the terminal has hung up) is ignored, so that it can't
 /// interrupt undoing a claim, as eprintln!'s panic would.
 fn log(priority: u8, message: &str) {
-    let _ = writeln!(io::stderr(), "<{priority}>flipscan: {message}");
+    let _ = writeln!(io::stderr(), "<{priority}>dimmscrub: {message}");
 }
 
 extern "C" fn on_signal(signal: libc::c_int) {
@@ -158,7 +158,7 @@ fn invalid(message: String) -> io::Error {
 fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
-    // A temporary file that an earlier flipscan left behind may be open elsewhere, or be readable
+    // A temporary file that an earlier dimmscrub left behind may be open elsewhere, or be readable
     // by others, so it isn't used again.
     match fs::remove_file(&temporary) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -1448,7 +1448,7 @@ impl Scanner<'_> {
         // A clock that has been set back must not delay a pass in progress, nor stretch the wait
         // for the next one.
         progress.started = progress.started.min(if progress.next > 0 { now } else { now + self.config.every });
-        // A deadline that went by while flipscan wasn't running would make all the blocks left due
+        // A deadline that went by while dimmscrub wasn't running would make all the blocks left due
         // at once, on a machine that has just started; they get a whole `config.within` instead.
         if progress.started + self.config.within < now {
             progress.started = now;
@@ -1483,10 +1483,10 @@ impl Scanner<'_> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: flipscan [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
+        "usage: dimmscrub [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
          [--idle-cpu PERCENT] [--max-pressure PERCENT] [--no-claim] [--inject]\n       \
-         flipscan watch     show what a running flipscan is doing, until q is pressed\n       \
-         flipscan status    print that once"
+         dimmscrub watch     show what a running dimmscrub is doing, until q is pressed\n       \
+         dimmscrub status    print that once"
     );
     std::process::exit(2);
 }
@@ -1514,7 +1514,7 @@ fn parse_args() -> Config {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
-        // The upper bounds (a million seconds or hours) keep every time that flipscan computes
+        // The upper bounds (a million seconds or hours) keep every time that dimmscrub computes
         // within what Duration and SystemTime can hold.
         match arg.as_str() {
             "--hold" => config.hold = Duration::from_secs_f64(number(&value(), 1e6)),
@@ -1532,17 +1532,17 @@ fn parse_args() -> Config {
     config
 }
 
-/// Lock LOCK_FILE, or fail if another flipscan has. A second flipscan would take this one's
+/// Lock LOCK_FILE, or fail if another dimmscrub has. A second dimmscrub would take this one's
 /// claim for a claim that its owner died holding, and undo it.
 /// Returns the file, which keeps the lock until it is closed.
 fn lock() -> io::Result<fs::File> {
     let file = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(LOCK_FILE)?;
-    // Whoever can open the file can lock it, and so keep flipscan from starting; an earlier
-    // flipscan may have left the file open to everyone.
+    // Whoever can open the file can lock it, and so keep dimmscrub from starting; an earlier
+    // dimmscrub may have left the file open to everyone.
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
-        return Err(io::Error::new(error.kind(), format!("{LOCK_FILE}: {error}; is another flipscan running?")));
+        return Err(io::Error::new(error.kind(), format!("{LOCK_FILE}: {error}; is another dimmscrub running?")));
     }
     Ok(file)
 }
@@ -1573,19 +1573,19 @@ fn may_lock(bytes: u64) -> io::Result<bool> {
     Ok(limit.rlim_cur >= bytes)
 }
 
-/// Check what flipscan needs from the kernel and from its privileges: 4 KiB pages, the memory
+/// Check what dimmscrub needs from the kernel and from its privileges: 4 KiB pages, the memory
 /// blocks' sysfs, frame numbers in pagemap, and the locking of a whole block's worth of memory.
 /// Returns the bytes per memory block.
 fn check() -> io::Result<u64> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page != PAGE as libc::c_long {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but flipscan supports only 4 KiB pages")));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but dimmscrub supports only 4 KiB pages")));
     }
     let block_bytes = block_size()?;
     // If pagemap hides frame numbers, or mlock fails, find out before claiming a block.
     Window::new(PAGE)?.frames(0, 1)?;
     if !may_lock(block_bytes)? {
-        let message = format!("without CAP_IPC_LOCK, RLIMIT_MEMLOCK must let flipscan lock a whole memory block ({} MiB)", block_bytes >> 20);
+        let message = format!("without CAP_IPC_LOCK, RLIMIT_MEMLOCK must let dimmscrub lock a whole memory block ({} MiB)", block_bytes >> 20);
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     }
     Ok(block_bytes)
@@ -1617,14 +1617,14 @@ fn start(config: &Config, block_bytes: u64) -> io::Result<()> {
     result
 }
 
-/// Log `error`, and exit with status 1, after which our units don't start flipscan again.
+/// Log `error`, and exit with status 1, after which our units don't start dimmscrub again.
 fn give_up(error: io::Error) -> ! {
     log(CRITICAL, &format!("giving up: {error}"));
     std::process::exit(1);
 }
 
 /// Log `error`, and exit with status 75 (EX_TEMPFAIL of sysexits.h), after which our units start
-/// flipscan again 5 minutes later.
+/// dimmscrub again 5 minutes later.
 fn stop_for_now(error: io::Error) -> ! {
     log(WARNING, &format!("stopping for now: {error}"));
     std::process::exit(75);
@@ -1641,7 +1641,7 @@ fn main() {
     }
     if let Some(result) = shown {
         if let Err(error) = result {
-            eprintln!("flipscan: {error}");
+            eprintln!("dimmscrub: {error}");
             std::process::exit(1);
         }
         return;
@@ -1653,7 +1653,7 @@ fn main() {
     }
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
     let _lock = lock().unwrap_or_else(|error| stop_for_now(error));
-    // Before the checks, so that a claim that a killed flipscan left goes back even if they fail.
+    // Before the checks, so that a claim that a killed dimmscrub left goes back even if they fail.
     recover().unwrap_or_else(|error| stop_for_now(error));
     let block_bytes = check().unwrap_or_else(|error| give_up(error));
     start(&config, block_bytes).unwrap_or_else(|error| stop_for_now(error));
@@ -1730,7 +1730,7 @@ mod tests {
 
     #[test]
     fn progress_survives_a_restart() {
-        let file = std::env::temp_dir().join(format!("flipscan-progress-{}", std::process::id()));
+        let file = std::env::temp_dir().join(format!("dimmscrub-progress-{}", std::process::id()));
         let progress = Progress { started: UNIX_EPOCH + Duration::from_secs(1_800_000_000), next: 17 };
         // A temporary file that was left behind, open to everyone, doesn't become the saved file.
         let left_behind = file.with_extension("new");
@@ -1750,7 +1750,7 @@ mod tests {
 
     #[test]
     fn dram_traffic_counts_every_group_once() {
-        let root = std::env::temp_dir().join(format!("flipscan-resctrl-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("dimmscrub-resctrl-{}", std::process::id()));
         // A failed run may have left it.
         let _ = fs::remove_dir_all(&root);
         // Makes the counter of L3 cache `domain` in the group at `group` (under `root`) read `value`.

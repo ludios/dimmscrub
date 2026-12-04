@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "flipscan"
+name = "dimmscrub"
 version = "0.1.0"
 dependencies = [
  "libc",

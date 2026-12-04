@@ -1,12 +1,12 @@
 """
-Wait until the running flipscan has filled a window, then print the guest
+Wait until the running dimmscrub has filled a window, then print the guest
 physical address of a word in it (800 bytes into one of its pages):
 
     window.py             in the window's middle page
-    window.py --claimed   in a frame of the block that flipscan claimed for the window
+    window.py --claimed   in a frame of the block that dimmscrub claimed for the window
     window.py --outside   in a frame that the window took from another block than the claimed one
 
-With --claimed or --outside, it waits for a window that flipscan took for a claimed block.
+With --claimed or --outside, it waits for a window that dimmscrub took for a claimed block.
 """
 
 import os
@@ -25,16 +25,16 @@ if mode not in (None, "--claimed", "--outside"):
     sys.exit(f"usage: {sys.argv[0]} [--claimed | --outside]")
 size = int(open(f"{MEMORY}/block_size_bytes").read(), 16)
 pages = size // PAGE
-pid = int(subprocess.check_output(["pgrep", "-x", "flipscan"]))
+pid = int(subprocess.check_output(["pgrep", "-x", "dimmscrub"]))
 # Read with pread, without a buffer that would give back what an earlier read saw.
 memory = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
 pagemap = os.open(f"/proc/{pid}/pagemap", os.O_RDONLY)
 
 
 def claimed_block():
-    """The index of the block that flipscan has claimed and put in ZONE_MOVABLE, or None."""
+    """The index of the block that dimmscrub has claimed and put in ZONE_MOVABLE, or None."""
     try:
-        index = int(open("/run/flipscan.claim").read().split()[0])
+        index = int(open("/run/dimmscrub.claim").read().split()[0])
         zones = open(f"{MEMORY}/memory{index}/valid_zones").read().split()
     except (OSError, ValueError, IndexError):
         return None
@@ -42,7 +42,7 @@ def claimed_block():
 
 
 def window_start():
-    """The virtual address of flipscan's window, or None."""
+    """The virtual address of dimmscrub's window, or None."""
     for line in open(f"/proc/{pid}/maps"):
         start, end = (int(address, 16) for address in line.split()[0].split("-"))
         if end - start == size:
@@ -70,7 +70,7 @@ def pick():
         return None
     entries = struct.unpack(f"<{pages}Q", entries)
     if not all(entry & PRESENT for entry in entries):
-        sys.exit("a page of flipscan's locked window isn't present")
+        sys.exit("a page of dimmscrub's locked window isn't present")
     frames = [entry & FRAME_MASK for entry in entries]
     if mode:
         first = block * pages
@@ -84,6 +84,6 @@ def pick():
 deadline = time.monotonic() + 120
 while (address := pick()) is None:
     if time.monotonic() > deadline:
-        sys.exit("flipscan didn't fill a window in time")
+        sys.exit("dimmscrub didn't fill a window in time")
     time.sleep(0.05)
 print(hex(address))

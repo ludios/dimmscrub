@@ -1,8 +1,8 @@
-# flipscan
+# dimmscrub
 
 Background scanner that tests physical RAM on Linux and reports bits that unexpectedly flipped. More important for machines without ECC, but intended to be run everywhere.
 
-(Where ECC works, the memory controller corrects a wrong bit on its way to flipscan, so flipscan's own log rarely shows a flip; "On a machine with ECC" says where to look instead.)
+(Where ECC works, the memory controller corrects a wrong bit on its way to dimmscrub, so dimmscrub's own log rarely shows a flip; "On a machine with ECC" says where to look instead.)
 
 ## How it reaches RAM it does not own
 
@@ -26,7 +26,7 @@ pass. Each pass logs how much of RAM was actually tested.
 
 Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
 (128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more). The files
-for `flipscan watch` take a few MiB more (see Side effects).
+for `dimmscrub watch` take a few MiB more (see Side effects).
 
 ## When it scans
 
@@ -38,24 +38,24 @@ machine that is never idle still gets one every three days. Whatever its deadlin
 waits while memory is short (see below).
 
 The machine counts as idle while its DRAM traffic averages under `--idle-traffic` MB/s.
-flipscan reads that traffic, for the tasks of every resctrl group, from the CPU's memory
+dimmscrub reads that traffic, for the tasks of every resctrl group, from the CPU's memory
 bandwidth counters (resctrl), and mounts `/sys/fs/resctrl` for them if nothing has. Where those
 counters are missing or unavailable for any L3 cache or for any group with tasks or CPUs (as for
 one of the two L3 caches of a Ryzen 9955HX in our testing), and over a time in which a resctrl
 group was removed, it goes by CPU time instead: the machine counts as idle while less than
-`--idle-cpu` percent of it is busy (neither idle nor waiting for IO). flipscan measures only
+`--idle-cpu` percent of it is busy (neither idle nor waiting for IO). dimmscrub measures only
 while it sleeps itself, so that its own work doesn't count: over each window's holds, and over
 each minute (or less, until the block is due) that a block waits. A hold shorter than a second
 is too short to tell whether the machine is idle, so with `--hold` under 1, the block after each
 scanned window waits for at least one watch of a minute (or less, until the block is due), even
 on an idle machine.
 
-Under systemd, `StateDirectory=flipscan` (as in `docs/flipscan.service`) gives flipscan
-`/var/lib/flipscan`, where it keeps the current pass's progress. A restart then continues the
+Under systemd, `StateDirectory=dimmscrub` (as in `docs/dimmscrub.service`) gives dimmscrub
+`/var/lib/dimmscrub`, where it keeps the current pass's progress. A restart then continues the
 pass where it stopped, or keeps waiting for the next pass, instead of starting a pass at once.
-A pass whose deadline went by while flipscan wasn't running gets a whole `--within` hours again.
+A pass whose deadline went by while dimmscrub wasn't running gets a whole `--within` hours again.
 
-flipscan exits with status 1 when a check at start fails: for pages that aren't 4 KiB, for frame numbers that pagemap hides, or for a limit on locked memory that is below a block, for example. It exits with status 75 after any other failure, such as another flipscan holding the lock, a claim that a killed flipscan left and that can't be undone yet, or a block whose scan failed. The log says why. `docs/flipscan.service` restarts flipscan 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the block that failed.
+dimmscrub exits with status 1 when a check at start fails: for pages that aren't 4 KiB, for frame numbers that pagemap hides, or for a limit on locked memory that is below a block, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, a claim that a killed dimmscrub left and that can't be undone yet, or a block whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the block that failed.
 
 ## Requirements
 
@@ -63,8 +63,8 @@ flipscan exits with status 1 when a check at start fails: for pages that aren't 
 - `CONFIG_MEMORY_HOTPLUG`, for `/sys/devices/system/memory`, which even `--no-claim` reads
 - `CONFIG_MEMORY_HOTREMOVE` to claim blocks; without it, only the unclaimed fallback works
 - `CONFIG_MEMORY_FAILURE`, and `vm.enable_soft_offline` left at 1, to retire a failing frame;
-  without them, flipscan only reports it
-- 4 KiB pages; with another page size (as on some arm64 and ppc64 kernels), flipscan stops at start
+  without them, dimmscrub only reports it
+- 4 KiB pages; with another page size (as on some arm64 and ppc64 kernels), dimmscrub stops at start
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
 - one NUMA node; on several, a claimed block's window often comes from another node (so the block
   isn't tested), each claim moves other programs' pages to another node, and a DMA32 block beside
@@ -73,23 +73,23 @@ flipscan exits with status 1 when a check at start fails: for pages that aren't 
 Optional:
 
 - resctrl memory bandwidth monitoring (`CONFIG_X86_CPU_RESCTRL`; AMD Zen 2 and later, Intel
-  Xeon) to judge idleness by DRAM traffic; without it, flipscan goes by CPU use
+  Xeon) to judge idleness by DRAM traffic; without it, dimmscrub goes by CPU use
 
 ## Running
 
     cargo build --release
-    install -m 755 target/release/flipscan /usr/local/bin/
-    install -m 644 docs/flipscan.service /etc/systemd/system/
-    systemctl enable --now flipscan
+    install -m 755 target/release/dimmscrub /usr/local/bin/
+    install -m 644 docs/dimmscrub.service /etc/systemd/system/
+    systemctl enable --now dimmscrub
 
-On NixOS, import `docs/flipscan.nix` instead. Or, on our nixpkgs fork, set
-`services.flipscan.enable = true;` without that import (both define the flipscan unit). The
+On NixOS, import `docs/dimmscrub.nix` instead. Or, on our nixpkgs fork, set
+`services.dimmscrub.enable = true;` without that import (both define the dimmscrub unit). The
 fork's module has an option for each flag below except `--passes` and `--inject`, named after
 the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
 
-    journalctl -u flipscan -p crit          # flips
-    journalctl -u flipscan -p info          # plus a coverage line per pass, and waits for memory
-    journalctl -u flipscan                  # plus a few lines per block
+    journalctl -u dimmscrub -p crit          # flips
+    journalctl -u dimmscrub -p info          # plus a coverage line per pass, and waits for memory
+    journalctl -u dimmscrub                  # plus a few lines per block
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -100,7 +100,7 @@ the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
 | `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
-| `--no-claim` | | don't claim blocks; test free frames only (at start, a claim that a killed flipscan left is still undone) |
+| `--no-claim` | | don't claim blocks; test free frames only (at start, a claim that a killed dimmscrub left is still undone) |
 | `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
 
 It sets its own `oom_score_adj` to 1000 and nice level to 19. It writes and compares a window
@@ -113,12 +113,12 @@ tenth during the wait.
 
 ## Watching
 
-    sudo flipscan watch      # what the running flipscan is doing, drawn anew every second; q quits
-    sudo flipscan status     # the same picture, printed once
+    sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
+    sudo dimmscrub status     # the same picture, printed once
 
 Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 54 s into a pass with `--hold 3 --within 0`:
 
-    flipscan on flipscan-vm
+    dimmscrub on dimmscrub-vm
     24 memory blocks of 128 MiB; each cell is 8 MiB of physical RAM
               0x0 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx▓████████████▓▓▓▓██████████████▓
        0x20000000 ▓██████████████▓▓▓█████████████▓▓▓█████████████▓xxxxxxxxxxxxxxxx
@@ -142,11 +142,11 @@ The map is physical RAM in address order, one memory block after another. Each r
 - `W`, `H`, `R`: the window that is in RAM now has frames in the cell, and is being written, held, or compared. The letter is in lower case where the window has under half of the cell's frames. A claimed block's window is the block itself, apart from a few frames that the kernel took from elsewhere (the `h` cells above). The window of a block that couldn't be claimed is scattered over whatever RAM was free.
 - `█`, `▓`, `▒`: this pass has tested all of the cell's frames, half of them or more, or fewer.
 - `:`: it is the turn of the cell's block.
-- `?`: the pass visited the cell's block before flipscan was restarted. A restart continues the pass, but forgets which frames the pass had tested.
+- `?`: the pass visited the cell's block before dimmscrub was restarted. A restart continues the pass, but forgets which frames the pass had tested.
 - `x`: the pass visited the cell's block and didn't test these frames. Mostly, these are blocks that couldn't be claimed.
 - `░`: the pass hasn't reached the cell's block yet.
 
-"Done" extrapolates from the blocks that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what flipscan measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
+"Done" extrapolates from the blocks that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
 
 ## When it finds something
 
@@ -155,28 +155,28 @@ from RAM. A second read that is right points at the path between RAM and the CPU
 at the frame.
 
 If the second read is wrong too, and the page didn't move to another frame during the scan,
-flipscan asks the kernel to retire the frame until reboot (soft-offlining, through
+dimmscrub asks the kernel to retire the frame until reboot (soft-offlining, through
 `/sys/devices/system/memory/soft_offline_page`), once the window is freed and its block is
 back in its zone. The line that says so also gives a `memmap=4K$0x...` kernel parameter that
 excludes the frame at boot (some bootloaders, such as GRUB, need the `$` escaped). When more
-than 16 frames of one window hold wrong values, flipscan retires none of them: that many
+than 16 frames of one window hold wrong values, dimmscrub retires none of them: that many
 point at unstable settings rather than at bad cells.
 
-After an offline, the kernel refuses to online a block with a retired frame, so flipscan
+After an offline, the kernel refuses to online a block with a retired frame, so dimmscrub
 doesn't claim such a block again.
 
 `--inject` takes this path too, so it retires one healthy frame until reboot.
 
 ## What it can't find
 
-flipscan finds a cell that is stuck, or that loses its value between refreshes, once the
+dimmscrub finds a cell that is stuck, or that loses its value between refreshes, once the
 cell's frame is in a window. Its test is gentle, so it misses much of what a memory stress
 test finds:
 
 - DDR5 chips correct one wrong bit in each 128-bit word inside the chip (on-die ECC), so a
   weak cell stays hidden until a second one in the same word fails too.
 - Errors that need heavy memory traffic or heat, such as those of XMP/EXPO timings that are
-  too tight, show up rarely: flipscan moves little data and leaves the DIMMs cool. Check such
+  too tight, show up rarely: dimmscrub moves little data and leaves the DIMMs cool. Check such
   settings with a stress test.
 - Frames that the kernel itself uses (slab, page tables, the kernel image) are never tested.
 - A frame that flips while it holds someone else's data goes unseen.
@@ -192,11 +192,11 @@ boot in N passes, each with another pattern, and reserve what fails.
 
 ECC here means the memory controller's, which needs ECC modules. The on-die ECC of DDR5 chips (see above) is something else, and every DDR5 module has it.
 
-Where ECC works, the controller corrects one wrong bit in a word while flipscan reads the word, so flipscan gets the right value and doesn't log a `FLIP` line. The kernel records the correction instead. Where it does so depends on the platform: look at the `ce_count` files under `/sys/devices/system/edac/mc/mc*/`, at the kernel log (`journalctl -k`), and at rasdaemon's records if it runs. On an Intel CPU, a kernel with `CONFIG_RAS_CEC` keeps each page's first corrected error out of the EDAC count, and retires the page at the second; the kernel parameter `ras=cec_disable` turns that off. flipscan doesn't read any of these records. Its part is to write patterns to the frames that it reaches and to read them back, which gives the controller a chance to meet a cell that is going bad.
+Where ECC works, the controller corrects one wrong bit in a word while dimmscrub reads the word, so dimmscrub gets the right value and doesn't log a `FLIP` line. The kernel records the correction instead. Where it does so depends on the platform: look at the `ce_count` files under `/sys/devices/system/edac/mc/mc*/`, at the kernel log (`journalctl -k`), and at rasdaemon's records if it runs. On an Intel CPU, a kernel with `CONFIG_RAS_CEC` keeps each page's first corrected error out of the EDAC count, and retires the page at the second; the kernel parameter `ras=cec_disable` turns that off. dimmscrub doesn't read any of these records. Its part is to write patterns to the frames that it reaches and to read them back, which gives the controller a chance to meet a cell that is going bad.
 
-A word with more wrong bits than ECC can correct doesn't produce a `FLIP` line either: the kernel kills flipscan with SIGBUS and retires the frame, or panics where the CPU can't recover from the error. The kernel log says which.
+A word with more wrong bits than ECC can correct doesn't produce a `FLIP` line either: the kernel kills dimmscrub with SIGBUS and retires the frame, or panics where the CPU can't recover from the error. The kernel log says which.
 
-A flip that flipscan itself reports, and that its second read confirms, is a reason to check whether ECC is on at all: some modules that claim ECC don't have it, and some motherboards don't turn it on. (`--inject` makes such a flip on any machine.)
+A flip that dimmscrub itself reports, and that its second read confirms, is a reason to check whether ECC is on at all: some modules that claim ECC don't have it, and some motherboards don't turn it on. (`--inject` makes such a flip on any machine.)
 
 ## Side effects
 
@@ -207,19 +207,19 @@ A flip that flipscan itself reports, and that its second read confirms, is a rea
   each retry of a scan that a shortage of memory cut short), and some of them may land in a
   block that is claimed later in the pass.
 - If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
-  next start, which reads `/run/flipscan.claim` and puts it back.
-- A block in which the kernel retires a frame while flipscan holds the claim (as the kernel does after an error that ECC couldn't correct) stays in ZONE_MOVABLE until reboot: after an offline, the kernel would refuse to online it.
-- If resctrl isn't mounted, flipscan mounts it on `/sys/fs/resctrl` wherever the kernel and
+  next start, which reads `/run/dimmscrub.claim` and puts it back.
+- A block in which the kernel retires a frame while dimmscrub holds the claim (as the kernel does after an error that ECC couldn't correct) stays in ZONE_MOVABLE until reboot: after an offline, the kernel would refuse to online it.
+- If resctrl isn't mounted, dimmscrub mounts it on `/sys/fs/resctrl` wherever the kernel and
   CPU support it, even without bandwidth counters, and leaves it mounted with the default
   options. Something that wants other options must then remount it.
-- Only one flipscan scans at a time: a second one exits, because the first one holds a lock on
-  `/run/flipscan.lock`.
-- For `flipscan watch`, flipscan keeps three files that only root may read: `/run/flipscan.status` (text, a line for each field; it has the physical addresses of flips), and `/run/flipscan.tested` and `/run/flipscan.window` (one bit for each 4 KiB frame of the physical address space, up to the highest frame marked: about 2 MiB each on a machine with 64 GiB).
+- Only one dimmscrub scans at a time: a second one exits, because the first one holds a lock on
+  `/run/dimmscrub.lock`.
+- For `dimmscrub watch`, dimmscrub keeps three files that only root may read: `/run/dimmscrub.status` (text, a line for each field; it has the physical addresses of flips), and `/run/dimmscrub.tested` and `/run/dimmscrub.window` (one bit for each 4 KiB frame of the physical address space, up to the highest frame marked: about 2 MiB each on a machine with 64 GiB).
 
 ## Testing
 
     cargo test         # unit tests
-    tests/vm/test      # runs flipscan as root in a NixOS VM; needs x86-64 NixOS with KVM
+    tests/vm/test      # runs dimmscrub as root in a NixOS VM; needs x86-64 NixOS with KVM
 
 `tests/vm/vm up` starts that VM in the background, and `tests/vm/vm ssh` gives a root shell
 in it.
