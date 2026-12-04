@@ -7,6 +7,9 @@ Restart=on-failure
 # flipscan exits with 1 when it gives up (its log says why), and with 2 for bad arguments.
 RestartPreventExitStatus=1 2
 RestartSec=5min
+# When stopped, flipscan may still have to finish putting a block back in its zone: up to three
+# changes of the block's state, each of which it gives 60 s.
+TimeoutStopSec=4min
 # Gives flipscan /var/lib/flipscan, to keep the current pass's progress across restarts.
 StateDirectory=flipscan
 # Needs root: reads frame numbers from /proc/self/pagemap, locks memory, offlines memory blocks.
