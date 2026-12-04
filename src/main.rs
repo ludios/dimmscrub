@@ -308,7 +308,8 @@ struct Flip {
     word: usize,
     pattern: Pattern,
     found: u64,
-    /// A second read taken right after `found`; equal to the pattern if only the read failed.
+    /// A second read, from RAM rather than from the CPU cache; equal to the pattern if RAM holds
+    /// the right value and only the first read went wrong.
     reread: u64,
 }
 
@@ -392,9 +393,12 @@ impl Window {
     fn compare(&self, pattern: Pattern) -> Vec<Flip> {
         let mut flips = Vec::new();
         for word in 0..self.words {
-            let found = unsafe { self.start.add(word).read_volatile() };
+            let pointer = unsafe { self.start.add(word) };
+            let found = unsafe { pointer.read_volatile() };
             if found != pattern.word(word) {
-                let reread = unsafe { self.start.add(word).read_volatile() };
+                // The first read left the line in the cache.
+                evict_from_cache(pointer.cast(), WORD);
+                let reread = unsafe { pointer.read_volatile() };
                 flips.push(Flip { word, pattern, found, reread });
             }
         }
