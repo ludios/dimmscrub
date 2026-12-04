@@ -411,13 +411,16 @@ impl Claim {
         if zone == "none" {
             return Err(invalid("block straddles zones".to_string()));
         }
-        // online_kernel returns a block to the lowest zone whose span still covers it. Offlining
-        // the last block of DMA32 (or DMA) shrinks that zone's span, so the block would come back
-        // as Normal.
+        // online_kernel returns a block to the lowest zone whose span intersects it, or else to
+        // Normal. Offlining the first or last block of DMA32 (or DMA) shrinks that zone's span,
+        // so the block would come back as Normal.
         if zone != "Normal" && zone != "Movable" {
-            let next = Block { index: block.index + 1 };
-            if !(next.state().is_ok_and(|state| state == "online") && next.zone().is_ok_and(|next_zone| next_zone == zone)) {
-                return Err(invalid(format!("block is the last one in zone {zone}, which online_kernel would not give it back to")));
+            let in_zone = |index| {
+                let neighbour = Block { index };
+                neighbour.state().is_ok_and(|state| state == "online") && neighbour.zone().is_ok_and(|other| other == zone)
+            };
+            if block.index == 0 || !in_zone(block.index - 1) || !in_zone(block.index + 1) {
+                return Err(invalid(format!("block is at an end of zone {zone}, which online_kernel would not give it back to")));
             }
         }
         if hugetlb_pages_free()? {
