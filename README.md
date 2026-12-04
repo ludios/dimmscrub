@@ -59,7 +59,7 @@ flipscan exits with status 1 when something that waiting won't fix keeps it from
 
 ## Requirements
 
-- root (frame numbers in pagemap, `mlock`, memory block state changes)
+- root (frame numbers in pagemap, `mlock` of a whole block, memory block state changes)
 - `CONFIG_MEMORY_HOTPLUG`, for `/sys/devices/system/memory`, which even `--no-claim` reads
 - `CONFIG_MEMORY_HOTREMOVE` to claim blocks; without it, only the unclaimed fallback works
 - `CONFIG_MEMORY_FAILURE`, and `vm.enable_soft_offline` left at 1, to retire a failing frame;

@@ -188,17 +188,29 @@ test_second_instance() {
     [[ $log == *exit=75 ]] || fail "the second flipscan didn't exit with status 75: $log"
 }
 
-# A block whose scan fails stops flipscan with status 75, and the progress file doesn't count the
-# block as done, so that a restart tries it again.
+# Without CAP_IPC_LOCK, flipscan gives up at start, with status 1, if it may not lock a whole block.
+test_memlock_limit() {
+    local log
+    log=$(guest "setpriv --bounding-set -ipc_lock prlimit --memlock=1048576 $flipscan --hold 0 2>&1; echo exit=\$?")
+    grep -q '^<2>flipscan: giving up: without CAP_IPC_LOCK, ' <<< "$log" && [[ $log == *exit=1 ]] || fail "flipscan didn't give up with status 1: $log"
+}
+
+# A claimed block whose scan fails (here because a limit on address space keeps the window from
+# being mapped) goes back where it was, and then flipscan exits with status 75. The progress file
+# doesn't count the block as done, so that a restart tries it again.
 test_failed_block() {
-    local block log
+    local before block log
     local state=/tmp/flipscan-test-state
-    guest "rm -rf $state; mkdir $state"
-    # Without CAP_IPC_LOCK, a limit of 1 MiB lets flipscan lock a page at start, but not a window.
-    log=$(guest "STATE_DIRECTORY=$state timeout 120 setpriv --bounding-set -ipc_lock prlimit --memlock=1048576 $flipscan --hold 0 2>&1; echo exit=\$?")
-    block=$(sed -nE 's/^<4>flipscan: stopping for now: block ([0-9]+): .*/\1/p' <<< "$log")
+    before=$(layout)
+    # Blocks 0 and 1 aren't claimed in this VM, so the pass begins at block 2.
+    guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) 2\" > $state/progress"
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $flipscan --hold 0 2>&1; echo exit=\$?")
+    block=$(sed -nE 's/^<4>flipscan: stopping for now: block ([0-9]+): Cannot allocate memory .*/\1/p' <<< "$log")
     [[ -n $block && $log == *exit=75 ]] || fail "a failed block didn't stop flipscan with status 75: $log"
+    ! grep -q "block $block: not claimed" <<< "$log" || fail "block $block wasn't claimed: $log"
     (($(guest "cut -d ' ' -f 2 $state/progress") <= block)) || fail "the progress file counts block $block as done: $(guest "cat $state/progress")"
+    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
+    guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
 }
 
 test_sigkill() {
@@ -359,7 +371,7 @@ test_status() {
     grep -q "isn't running" <<< "$picture" || fail "status didn't say that the scanner has gone: $picture"
 }
 
-all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance failed_block service hugetlb memory_short stuck_offline idle busy progress status)
+all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance memlock_limit failed_block service hugetlb memory_short stuck_offline idle busy progress status)
 
 main() {
     if [[ ${1:-} == test_* ]]; then

@@ -54,6 +54,8 @@ const MAX_RETIRED: usize = 16;
 const KPF_HUGE: u64 = 1 << 17;
 /// The /proc/kpageflags bit of a frame that the kernel has taken out of use.
 const KPF_HWPOISON: u64 = 1 << 19;
+/// The bit of CAP_IPC_LOCK in a capability set: it lets a process lock any amount of memory.
+const CAP_IPC_LOCK: u32 = 14;
 
 const DEBUG: u8 = 7;
 const INFO: u8 = 6;
@@ -1546,8 +1548,27 @@ fn progress_file() -> Option<PathBuf> {
     Some(Path::new(first).join("progress"))
 }
 
+/// Whether this process may lock `bytes` of memory: any amount with CAP_IPC_LOCK, otherwise as
+/// much as RLIMIT_MEMLOCK allows.
+fn may_lock(bytes: u64) -> io::Result<bool> {
+    let status = read_trimmed("/proc/self/status")?;
+    let effective = status.lines().find_map(|line| line.strip_prefix("CapEff:")).and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok());
+    let Some(effective) = effective else {
+        return Err(invalid("/proc/self/status doesn't give CapEff".to_string()));
+    };
+    if effective & 1 << CAP_IPC_LOCK != 0 {
+        return Ok(true);
+    }
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    let status = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) };
+    assert_eq!(status, 0, "getrlimit failed");
+    // RLIM_INFINITY is u64::MAX.
+    Ok(limit.rlim_cur >= bytes)
+}
+
 /// Check what flipscan needs from the kernel and from its privileges: 4 KiB pages, the memory
-/// blocks' sysfs, frame numbers in pagemap, and mlock. Returns the bytes per memory block.
+/// blocks' sysfs, frame numbers in pagemap, and the locking of a whole block's worth of memory.
+/// Returns the bytes per memory block.
 fn check() -> io::Result<u64> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page != PAGE as libc::c_long {
@@ -1556,6 +1577,10 @@ fn check() -> io::Result<u64> {
     let block_bytes = block_size()?;
     // If pagemap hides frame numbers, or mlock fails, find out before claiming a block.
     Window::new(PAGE)?.frames(0, 1)?;
+    if !may_lock(block_bytes)? {
+        let message = format!("without CAP_IPC_LOCK, RLIMIT_MEMLOCK must let flipscan lock a whole memory block ({} MiB)", block_bytes >> 20);
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    }
     Ok(block_bytes)
 }
 
