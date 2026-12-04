@@ -959,43 +959,38 @@ impl Window {
         self.words * WORD
     }
 
-    /// The physical frame number behind each of `count` pages starting at page `first`, from one
-    /// read of pagemap. A page has None while the kernel moves it to another frame (as compaction
-    /// may, even for locked pages), because pagemap shows it without a frame meanwhile.
-    fn frames_now(&self, first: usize, count: usize) -> io::Result<Vec<Option<u64>>> {
+    /// The physical frame number behind each of `count` pages starting at page `first`.
+    /// While the kernel moves a page to another frame (as compaction may, even for locked pages),
+    /// pagemap shows the page without a frame, so this reads pagemap up to 3 times, 10 ms apart,
+    /// and takes each page's frame from the first read that shows one. A page that none of the
+    /// reads showed with a frame has None.
+    fn frames(&self, first: usize, count: usize) -> io::Result<Vec<Option<u64>>> {
         assert!((first + count) * PAGE <= self.bytes(), "pages {first}+{count} outside window");
+        let mut frames = vec![None; count];
         let mut raw = vec![0u8; count * 8];
         let mut pagemap = fs::File::open("/proc/self/pagemap")?;
-        pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
-        pagemap.read_exact(&mut raw)?;
-        let mut frames = Vec::with_capacity(count);
-        for entry in raw.chunks_exact(8) {
-            let entry = u64::from_ne_bytes(entry.try_into().unwrap());
-            if entry >> 63 == 0 {
-                frames.push(None);
-                continue;
-            }
-            let frame = entry & ((1 << 55) - 1);
-            if frame == 0 {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pagemap hides frame numbers without CAP_SYS_ADMIN"));
-            }
-            frames.push(Some(frame));
-        }
-        Ok(frames)
-    }
-
-    /// Like `frames_now`, but while a page is without a frame, this looks again a few times, and
-    /// then fails.
-    fn frames(&self, first: usize, count: usize) -> io::Result<Vec<u64>> {
         for attempt in 1..=3 {
-            if let Some(frames) = self.frames_now(first, count)?.into_iter().collect::<Option<Vec<u64>>>() {
-                return Ok(frames);
-            }
-            if attempt < 3 {
+            if attempt > 1 {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
+            pagemap.read_exact(&mut raw)?;
+            for (frame, entry) in frames.iter_mut().zip(raw.chunks_exact(8)) {
+                let entry = u64::from_ne_bytes(entry.try_into().unwrap());
+                if frame.is_some() || entry >> 63 == 0 {
+                    continue;
+                }
+                let number = entry & ((1 << 55) - 1);
+                if number == 0 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pagemap hides frame numbers without CAP_SYS_ADMIN"));
+                }
+                *frame = Some(number);
+            }
+            if frames.iter().all(Option::is_some) {
+                break;
+            }
         }
-        Err(io::Error::other("pagemap kept showing a page of the window without a frame"))
+        Ok(frames)
     }
 
     /// Run `work` on each CHUNK bytes' worth of the window's word indices in turn, at PACE.
@@ -1091,21 +1086,22 @@ fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
             flip.reread,
             flip.pattern,
         );
-        match window.frames(page, 1) {
+        match window.frames(page, 1).map(|now| now[0]) {
             Err(error) => message += &format!("; could not look up the page's frame again: {error}"),
-            Ok(now) if now[0] != frame => {
-                message += &format!("; the page moved to physical 0x{:x} during the scan, and either frame may be at fault", now[0] as usize * PAGE)
+            Ok(None) => message += "; pagemap kept showing the page without a frame when it was looked up again",
+            Ok(Some(now)) if now != frame => {
+                message += &format!("; the page moved to physical 0x{:x} during the scan, and either frame may be at fault", now as usize * PAGE)
             }
-            Ok(_) if flip.reread == expected => message += "; RAM held the right value when reread, so the first read went wrong",
-            Ok(_) => {}
+            Ok(Some(_)) if flip.reread == expected => message += "; RAM held the right value when reread, so the first read went wrong",
+            Ok(Some(_)) => {}
         }
         log(CRITICAL, &message);
     }
 }
 
-/// The frames to retire after a scan, given the window's `bad_pages` and its frame numbers
-/// `before` and `after` the scan (as `Window::frames_now` gives them: None for a page that was
-/// moving). Logs why the frames of the other bad pages are left in use.
+/// The frames to retire after a scan, given the window's `bad_pages`, its frame numbers `before`
+/// the scan, and those `after` it as `Window::frames` gives them (None for a page that pagemap
+/// kept showing without a frame). Logs why the frames of the other bad pages are left in use.
 fn frames_to_retire(bad_pages: &BadPages, before: &[u64], after: &[Option<u64>]) -> Vec<u64> {
     if bad_pages.too_many() {
         log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so none are retired"));
@@ -1119,7 +1115,9 @@ fn frames_to_retire(bad_pages: &BadPages, before: &[u64], after: &[Option<u64>])
             Some(frame) => {
                 log(CRITICAL, &format!("physical 0x{address:x} isn't retired: its page moved to physical 0x{:x} during the scan, and either frame may be at fault", frame as usize * PAGE))
             }
-            None => log(CRITICAL, &format!("physical 0x{address:x} isn't retired: the kernel was moving its page to another frame when the scan ended")),
+            None => {
+                log(CRITICAL, &format!("physical 0x{address:x} isn't retired: after the scan, pagemap kept showing its page without a frame"))
+            }
         }
     }
     frames
@@ -1331,7 +1329,10 @@ impl Scanner<'_> {
         self.status.begin(Step::Preparing, None);
         let claim      = self.claim(block);
         let mut window = Window::new(self.block_bytes as usize)?;
-        let frames     = window.frames(0, self.block_bytes as usize / PAGE)?;
+        let frames     = window.frames(0, self.block_bytes as usize / PAGE)?.into_iter().collect::<Option<Vec<u64>>>();
+        let Some(frames) = frames else {
+            return Err(io::Error::other("pagemap kept showing a page of the window without a frame"));
+        };
         // An unclaimed window gets mostly the same free frames as the one before it.
         if claim.is_none() {
             let new = frames.iter().filter(|&&frame| !self.coverage.has(frame)).count();
@@ -1356,7 +1357,7 @@ impl Scanner<'_> {
         self.idle = scanned.waits == Waits::Idle;
         // The kernel may have moved some pages to other frames meanwhile, or be moving them now, as
         // far as a second lookup can tell.
-        let after = window.frames_now(0, frames.len())?;
+        let after = window.frames(0, frames.len())?;
         let doomed = frames_to_retire(&scanned.bad_pages, &frames, &after);
         let completed = scanned.waits != Waits::CutShort;
         if completed {

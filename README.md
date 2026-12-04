@@ -154,10 +154,10 @@ A `FLIP` line gives the physical address, the expected and found values, and a s
 from RAM. A second read that is right points at the path between RAM and the CPU rather than
 at the frame.
 
-If the second read is wrong too, and the page didn't move to another frame during the scan,
-dimmscrub asks the kernel to retire the frame until reboot (soft-offlining, through
-`/sys/devices/system/memory/soft_offline_page`), once the window is freed and its block is
-back in its zone. The line that says so also gives a `memmap=4K$0x...` kernel parameter that
+If the second read is wrong too, and a lookup after the scan finds the page in the frame it was
+in before the scan, dimmscrub asks the kernel to retire the frame until reboot (soft-offlining,
+through `/sys/devices/system/memory/soft_offline_page`), once the window is freed and its block
+is back in its zone. The line that says so also gives a `memmap=4K$0x...` kernel parameter that
 excludes the frame at boot (some bootloaders, such as GRUB, need the `$` escaped). When more
 than 16 frames of one window hold wrong values, dimmscrub retires none of them: that many
 point at unstable settings rather than at bad cells.
