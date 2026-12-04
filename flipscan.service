@@ -1,0 +1,13 @@
+[Unit]
+Description=Background RAM bit-flip scanner
+
+[Service]
+ExecStart=/usr/local/bin/flipscan
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=5min
+# Needs root: reads frame numbers from /proc/self/pagemap, locks memory, offlines memory blocks.
+# Do not set MemoryMax below the memory block size (cat /sys/devices/system/memory/block_size_bytes).
+
+[Install]
+WantedBy=multi-user.target

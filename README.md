@@ -1,0 +1,70 @@
+# flipscan
+
+Background scanner that walks physical RAM on a running Linux machine and reports bits that
+do not hold their value. Meant for machines without ECC.
+
+## How it reaches RAM it does not own
+
+For each memory block in `/sys/devices/system/memory`:
+
+1. `offline` the block: the kernel migrates every movable page out of it.
+2. `online_movable` it: the block becomes ZONE_MOVABLE, which anonymous allocations prefer.
+3. Allocate and lock one block's worth of memory (the window); read its frame numbers from
+   `/proc/self/pagemap`.
+4. For each of four patterns: write, `clflush`, wait `--hold` seconds, compare.
+5. Free the window, `offline` the block again, `online_kernel` it back into its old zone.
+
+Blocks holding kernel data cannot be offlined. For those, the window is allocated without a
+claim and tests whichever free frames the kernel hands out; on an idle machine these are
+mostly the same frames every time. Each pass logs how much of RAM was actually tested.
+
+Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
+(128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more).
+
+## Requirements
+
+- root (frame numbers in pagemap, `mlock`, memory block state changes)
+- `CONFIG_MEMORY_HOTPLUG` and `CONFIG_MEMORY_HOTREMOVE`; without them, or with `--no-claim`,
+  only the unclaimed fallback is available
+- x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
+- one NUMA node; on several, the window is not steered to the claimed block's node
+
+## Running
+
+    cargo build --release
+    install -m 755 target/release/flipscan /usr/local/bin/
+    install -m 644 flipscan.service /etc/systemd/system/
+    systemctl enable --now flipscan
+
+    journalctl -u flipscan -p crit          # flips
+    journalctl -u flipscan -p info          # one coverage line per pass
+    journalctl -u flipscan                  # plus one debug line per block
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
+| `--passes N` | 0 | exit after N passes; 0 runs forever |
+| `--max-pressure PERCENT` | 1.0 | back off while PSI memory `some avg10` is above this |
+| `--no-claim` | | never offline blocks; test free frames only |
+| `--inject` | | flip one bit in the first claimed window, to test the alert path |
+
+It sets its own `oom_score_adj` to 1000 and nice level to 19. It starts a window only when
+that leaves a tenth of RAM available, and drops the window if availability falls below a
+tenth or memory pressure rises during the wait.
+
+## When it finds something
+
+A `FLIP` line gives the physical address, the expected and found values, and a
+`memmap=4K$0x...` kernel parameter that excludes the frame at boot. If the flip was in a
+claimed block, the block is left offline until reboot (at most 4 blocks). To bring one back:
+
+    echo online_kernel > /sys/devices/system/memory/memoryN/state
+
+`--inject` takes this path too, so it costs one block until you run that command.
+
+## Side effects
+
+- About 6 kernel log lines per claimed block ("Built 1 zonelists ..."), plus udev events.
+- Other processes' pages in a block are migrated once per pass.
+- If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
+  next start, which reads `/run/flipscan.claim` and puts it back.

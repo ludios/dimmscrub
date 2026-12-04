@@ -1,0 +1,657 @@
+//! flipscan: walk physical RAM in the background and report bits that do not hold their value.
+//!
+//! RAM is visited one memory block (/sys/devices/system/memory/memoryN) at a time. Offlining a
+//! block makes the kernel migrate everyone else's pages out of it; re-onlining it as ZONE_MOVABLE
+//! makes it the first place our next anonymous allocation is served from. That allocation, the
+//! window, is filled with a pattern, evicted from the CPU caches, left alone, and compared.
+//! Blocks that cannot be offlined get an unclaimed window instead, which tests whichever free
+//! frames the kernel hands out.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const PAGE: usize = 4096;
+const WORD: usize = 8;
+const CACHE_LINE: usize = 64;
+const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
+/// Names the block we have claimed, so that a later run can undo a claim we died holding.
+const CLAIM_FILE: &str = "/run/flipscan.claim";
+/// Offlining may retry forever inside the kernel; a signal is the only way out.
+const STATE_TIMEOUT_SECS: u32 = 60;
+/// Blocks that showed flips stay offline, but a sick machine (or a bug here) must not be able
+/// to take all of RAM away that way.
+const MAX_OFFLINE_BLOCKS: usize = 4;
+const MAX_FLIPS_LOGGED: usize = 32;
+
+const DEBUG: u8 = 7;
+const INFO: u8 = 6;
+const WARNING: u8 = 4;
+const CRITICAL: u8 = 2;
+
+/// Set by SIGTERM and SIGINT: finish the current step, put everything back, exit.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// Set by SIGALRM: the memory block state change in progress has taken too long.
+static TIMED_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Run-time settings, from the command line.
+struct Config {
+    /// How long each pattern sits in RAM before it is compared.
+    hold: Duration,
+    /// Exit after this many passes over all blocks; 0 means never.
+    passes: u32,
+    /// Back off while the 10 s memory pressure average (PSI "some", in percent) exceeds this.
+    max_pressure: f64,
+    /// Offline and re-online memory blocks to reach their frames; false tests free frames only.
+    claim: bool,
+    /// Flip one bit in the first claimed window (the first window if `claim` is false), to
+    /// exercise everything that happens after a real flip.
+    inject: bool,
+}
+
+/// Print one line to stderr with a syslog priority prefix, which journald maps to a log level.
+fn log(priority: u8, message: &str) {
+    eprintln!("<{priority}>flipscan: {message}");
+}
+
+extern "C" fn on_signal(signal: libc::c_int) {
+    let flag = if signal == libc::SIGALRM { &TIMED_OUT } else { &STOP };
+    flag.store(true, Ordering::Relaxed);
+}
+
+/// Handle termination and alarm signals without SA_RESTART, so that a blocked write to a
+/// memory block's state file returns EINTR and `set_state` gets to decide whether to go on.
+fn install_signal_handlers() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGALRM] {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+        let status = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
+        assert_eq!(status, 0, "sigaction({signal}) failed");
+    }
+}
+
+/// Sleep for `duration` in short slices. Returns false if we were asked to stop meanwhile.
+fn pause(duration: Duration) -> bool {
+    let end = Instant::now() + duration;
+    while !STOP.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_secs(1)));
+    }
+    false
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// A small text file's contents; errors name the file.
+fn read_trimmed(path: impl Into<PathBuf>) -> io::Result<String> {
+    let path = path.into();
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text.trim().to_string()),
+        Err(error) => Err(io::Error::new(error.kind(), format!("{}: {error}", path.display()))),
+    }
+}
+
+/// A /proc/meminfo field such as "MemAvailable", in bytes.
+fn meminfo(field: &str) -> u64 {
+    let text = fs::read_to_string("/proc/meminfo").expect("cannot read /proc/meminfo");
+    let line = text
+        .lines()
+        .find(|line| line.split(':').next() == Some(field))
+        .unwrap_or_else(|| panic!("/proc/meminfo has no {field}"));
+    let kilobytes: u64 = line.split_whitespace().nth(1).and_then(|kb| kb.parse().ok()).expect("bad meminfo");
+    kilobytes * 1024
+}
+
+/// Percentage of the last 10 s in which some task stalled on memory; 0 if the kernel lacks PSI.
+fn memory_pressure() -> f64 {
+    let Ok(text) = fs::read_to_string("/proc/pressure/memory") else {
+        return 0.0;
+    };
+    let avg10 = text.split_whitespace().find_map(|field| field.strip_prefix("avg10="));
+    avg10.and_then(|percent| percent.parse().ok()).expect("bad /proc/pressure/memory")
+}
+
+/// True when taking `extra` more bytes would still leave the machine a tenth of its RAM
+/// available, and nothing is currently stalling on memory.
+fn calm(config: &Config, extra: u64) -> bool {
+    memory_pressure() <= config.max_pressure && meminfo("MemAvailable") >= extra + meminfo("MemTotal") / 10
+}
+
+/// One hot-pluggable unit of physical RAM: /sys/devices/system/memory/memory<index>.
+#[derive(Clone, Copy)]
+struct Block {
+    /// Physical start address divided by the block size.
+    index: u64,
+}
+
+impl Block {
+    fn path(self, file: &str) -> PathBuf {
+        PathBuf::from(format!("{MEMORY_SYSFS}/memory{}/{file}", self.index))
+    }
+
+    /// "online", "offline", or "going-offline".
+    fn state(self) -> io::Result<String> {
+        read_trimmed(self.path("state"))
+    }
+
+    /// The zone an online block belongs to ("Normal", "DMA32", "Movable"), or "none" when it
+    /// straddles zones.
+    fn zone(self) -> io::Result<String> {
+        let zones = read_trimmed(self.path("valid_zones"))?;
+        Ok(zones.split_whitespace().next().unwrap_or("none").to_string())
+    }
+
+    /// Ask the kernel for `state`: "offline", "online_movable" or "online_kernel".
+    /// Only the timeout abandons the attempt; a stop request must not leave a block half-moved.
+    fn set_state(self, state: &str) -> io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).open(self.path("state"))?;
+        TIMED_OUT.store(false, Ordering::Relaxed);
+        unsafe { libc::alarm(STATE_TIMEOUT_SECS) };
+        let mut result = file.write(state.as_bytes());
+        while matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) && !TIMED_OUT.load(Ordering::Relaxed) {
+            result = file.write(state.as_bytes());
+        }
+        unsafe { libc::alarm(0) };
+        result.map(|_| ())
+    }
+}
+
+/// Bytes per memory block.
+fn block_size() -> io::Result<u64> {
+    let hex = read_trimmed(format!("{MEMORY_SYSFS}/block_size_bytes"))?;
+    u64::from_str_radix(&hex, 16).map_err(|error| invalid(format!("block_size_bytes {hex:?}: {error}")))
+}
+
+/// All memory blocks currently in `state` ("online" or "offline"), in address order.
+fn blocks(state: &str) -> io::Result<Vec<Block>> {
+    let mut blocks = Vec::new();
+    for entry in fs::read_dir(MEMORY_SYSFS)? {
+        let name = entry?.file_name();
+        let index = name.to_str().and_then(|name| name.strip_prefix("memory")).and_then(|index| index.parse().ok());
+        let Some(index) = index else {
+            continue;
+        };
+        let block = Block { index };
+        if block.state()? == state {
+            blocks.push(block);
+        }
+    }
+    blocks.sort_by_key(|block| block.index);
+    Ok(blocks)
+}
+
+/// Return `block` to `zone` from whatever state a claim left it in, then forget the claim.
+fn unclaim(block: Block, zone: &str) -> io::Result<()> {
+    if block.state()? == "online" && block.zone()? != zone {
+        block.set_state("offline")?;
+    }
+    if block.state()? != "online" {
+        match block.set_state(if zone == "Movable" { "online_movable" } else { "online_kernel" }) {
+            // The kernel refuses to online a block containing frames it has marked as failed.
+            Err(error) if error.raw_os_error() == Some(libc::EHWPOISON) => {
+                log(CRITICAL, &format!("block {} stays offline: the kernel has poisoned frames in it", block.index));
+                return fs::remove_file(CLAIM_FILE);
+            }
+            result => result?,
+        }
+    }
+    let zone_now = block.zone()?;
+    if zone_now != zone {
+        log(WARNING, &format!("block {} was in zone {zone}, is now in {zone_now}", block.index));
+    }
+    fs::remove_file(CLAIM_FILE)
+}
+
+/// Undo a claim recorded in CLAIM_FILE that its owner could not release.
+fn recover() -> io::Result<()> {
+    let Ok(record) = fs::read_to_string(CLAIM_FILE) else {
+        return Ok(());
+    };
+    let fields = record.split_once(' ').and_then(|(index, zone)| Some((index.parse().ok()?, zone)));
+    let Some((index, zone)) = fields else {
+        return Err(invalid(format!("{CLAIM_FILE}: {record:?}")));
+    };
+    log(WARNING, &format!("returning block {index} to zone {zone} after an unreleased claim"));
+    unclaim(Block { index }, zone)
+}
+
+/// A block emptied of other users' pages and made the preferred source of movable pages.
+/// Invariant: CLAIM_FILE exists exactly while some block is not back where it came from, and
+/// names that block and its zone. Hence at most one Claim at a time.
+struct Claim {
+    block: Block,
+    /// The zone the block was in before we claimed it.
+    zone: String,
+    /// Leave the block offline when the claim ends, instead of returning it to `zone`.
+    condemned: bool,
+}
+
+impl Claim {
+    fn new(block: Block) -> io::Result<Claim> {
+        let zone = block.zone()?;
+        if zone == "none" {
+            return Err(invalid("block straddles zones".to_string()));
+        }
+        let mut record = fs::OpenOptions::new().write(true).create_new(true).open(CLAIM_FILE)?;
+        write!(record, "{} {zone}", block.index)?;
+        let claim = Claim { block, zone, condemned: false };
+        block.set_state("offline")?;
+        block.set_state("online_movable")?;
+        Ok(claim)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let result = if self.condemned {
+            self.block.set_state("offline").and_then(|()| fs::remove_file(CLAIM_FILE))
+        } else {
+            unclaim(self.block, &self.zone)
+        };
+        if let Err(error) = result {
+            log(WARNING, &format!("block {}: claim not released yet, will retry: {error}", self.block.index));
+        }
+    }
+}
+
+/// What a scan writes into each 64-bit word of a window.
+#[derive(Clone, Copy, Debug)]
+enum Pattern {
+    /// The same value everywhere; 0xAA.. and 0x55.. put opposite charge in adjacent bits.
+    Solid(u64),
+    /// A hash of the word's position, so that two addresses decoding to one cell disagree.
+    Hash { inverted: bool },
+}
+
+const PATTERNS: [Pattern; 4] = [
+    Pattern::Solid(0xAAAA_AAAA_AAAA_AAAA),
+    Pattern::Solid(0x5555_5555_5555_5555),
+    Pattern::Hash { inverted: false },
+    Pattern::Hash { inverted: true },
+];
+
+impl Pattern {
+    /// The value this pattern stores in word `index` of a window.
+    fn word(self, index: usize) -> u64 {
+        match self {
+            Pattern::Solid(value) => value,
+            Pattern::Hash { inverted } => {
+                // splitmix64 finalizer
+                let mut hash = (index as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                hash = (hash ^ (hash >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                hash = (hash ^ (hash >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                hash ^= hash >> 31;
+                if inverted { !hash } else { hash }
+            }
+        }
+    }
+}
+
+/// One word that read back differently from what was written.
+struct Flip {
+    /// Position of the word in its window.
+    word: usize,
+    pattern: Pattern,
+    found: u64,
+    /// A second read taken right after `found`; equal to the pattern if only the read failed.
+    reread: u64,
+}
+
+/// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM.
+#[cfg(target_arch = "x86_64")]
+fn evict_from_cache(start: *const u8, bytes: usize) {
+    for offset in (0..bytes).step_by(CACHE_LINE) {
+        unsafe { std::arch::x86_64::_mm_clflush(start.add(offset)) };
+    }
+    unsafe { std::arch::x86_64::_mm_mfence() };
+}
+
+/// No portable eviction here: on a quiet machine part of a window may be verified from cache.
+#[cfg(not(target_arch = "x86_64"))]
+fn evict_from_cache(_start: *const u8, _bytes: usize) {}
+
+/// Anonymous memory locked into RAM, addressed as 64-bit words.
+struct Window {
+    start: *mut u64,
+    words: usize,
+}
+
+impl Window {
+    /// Map and lock `bytes` (a multiple of the page size) of small pages.
+    fn new(bytes: usize) -> io::Result<Window> {
+        assert!(bytes > 0 && bytes % PAGE == 0, "window of {bytes} bytes");
+        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, protection, flags, -1, 0) };
+        if start == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let window = Window { start: start.cast(), words: bytes / WORD };
+        // Huge pages would drag compaction in; a kernel without them rejects the advice.
+        unsafe { libc::madvise(start, bytes, libc::MADV_NOHUGEPAGE) };
+        if unsafe { libc::mlock(start, bytes) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(window)
+    }
+
+    fn bytes(&self) -> usize {
+        self.words * WORD
+    }
+
+    /// The physical frame number behind each of `count` pages starting at page `first`.
+    fn frames(&self, first: usize, count: usize) -> io::Result<Vec<u64>> {
+        assert!((first + count) * PAGE <= self.bytes(), "pages {first}+{count} outside window");
+        let mut raw = vec![0u8; count * 8];
+        let mut pagemap = fs::File::open("/proc/self/pagemap")?;
+        pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
+        pagemap.read_exact(&mut raw)?;
+        let mut frames = Vec::with_capacity(count);
+        for entry in raw.chunks_exact(8) {
+            let entry = u64::from_ne_bytes(entry.try_into().unwrap());
+            let frame = entry & ((1 << 55) - 1);
+            assert!(entry >> 63 == 1, "locked page is not present");
+            if frame == 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pagemap hides frame numbers without CAP_SYS_ADMIN"));
+            }
+            frames.push(frame);
+        }
+        Ok(frames)
+    }
+
+    /// Store `pattern` in every word and make sure it reaches the DIMM.
+    fn fill(&mut self, pattern: Pattern) {
+        for index in 0..self.words {
+            unsafe { self.start.add(index).write(pattern.word(index)) };
+        }
+        evict_from_cache(self.start.cast(), self.bytes());
+    }
+
+    /// Invert bit `bit` of word `word`, as a failing cell would.
+    fn flip(&mut self, word: usize, bit: u32) {
+        assert!(word < self.words && bit < 64, "word {word} bit {bit} outside window");
+        unsafe { *self.start.add(word) ^= 1 << bit };
+    }
+
+    /// Every word that no longer holds what `fill(pattern)` stored.
+    fn compare(&self, pattern: Pattern) -> Vec<Flip> {
+        let mut flips = Vec::new();
+        for word in 0..self.words {
+            let found = unsafe { self.start.add(word).read_volatile() };
+            if found != pattern.word(word) {
+                let reread = unsafe { self.start.add(word).read_volatile() };
+                flips.push(Flip { word, pattern, found, reread });
+            }
+        }
+        flips
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let status = unsafe { libc::munmap(self.start.cast(), self.bytes()) };
+        assert_eq!(status, 0, "munmap failed");
+    }
+}
+
+/// Run every pattern through `window`, waiting `config.hold` between write and compare.
+/// Returns None if the wait was cut short by a stop request or by memory pressure.
+fn scan(window: &mut Window, config: &Config, inject: bool) -> Option<Vec<Flip>> {
+    let mut flips = Vec::new();
+    for (round, pattern) in PATTERNS.into_iter().enumerate() {
+        window.fill(pattern);
+        if inject && round == 0 {
+            window.flip(window.words / 2, 13);
+        }
+        let end = Instant::now() + config.hold;
+        while Instant::now() < end {
+            if !pause(Duration::from_secs(1).min(config.hold)) || !calm(config, 0) {
+                return None;
+            }
+        }
+        flips.extend(window.compare(pattern));
+    }
+    Some(flips)
+}
+
+/// Log each flip with its physical address.
+/// `frames` holds the window's frame numbers as they were before the scan.
+fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
+    for flip in flips.iter().take(MAX_FLIPS_LOGGED) {
+        let page = flip.word * WORD / PAGE;
+        let frame = frames[page];
+        let expected = flip.pattern.word(flip.word);
+        let mut message = format!(
+            "FLIP at physical 0x{:x}: wrote 0x{expected:016x}, read 0x{:016x} (bits 0x{:016x}), reread 0x{:016x}, {:x?}; \
+             to exclude the frame at boot: memmap=4K$0x{:x}",
+            frame as usize * PAGE + flip.word * WORD % PAGE,
+            flip.found,
+            flip.found ^ expected,
+            flip.reread,
+            flip.pattern,
+            frame as usize * PAGE,
+        );
+        match window.frames(page, 1) {
+            Ok(now) if now[0] != frame => message += &format!("; page migrated to frame 0x{:x} during the scan, either may be at fault", now[0]),
+            Ok(_) => {}
+            Err(error) => message += &format!("; could not recheck the frame: {error}"),
+        }
+        log(CRITICAL, &message);
+    }
+    if flips.len() > MAX_FLIPS_LOGGED {
+        log(CRITICAL, &format!("{} further flips in this window not listed", flips.len() - MAX_FLIPS_LOGGED));
+    }
+}
+
+/// Which physical frames have been through a complete scan.
+#[derive(Default)]
+struct Coverage {
+    /// One bit per frame number.
+    bits: Vec<u64>,
+}
+
+impl Coverage {
+    fn mark(&mut self, frame: u64) {
+        let slot = (frame / 64) as usize;
+        if slot >= self.bits.len() {
+            self.bits.resize(slot + 1, 0);
+        }
+        self.bits[slot] |= 1 << (frame % 64);
+    }
+
+    fn frames(&self) -> u64 {
+        self.bits.iter().map(|bits| u64::from(bits.count_ones())).sum()
+    }
+}
+
+/// The walk over all memory blocks, and what it has learned so far.
+struct Scanner<'a> {
+    config: &'a Config,
+    block_bytes: u64,
+    /// Frames scanned during the current pass.
+    coverage: Coverage,
+    /// Flips found since start.
+    flips: usize,
+    /// The injected flip has not been placed yet.
+    inject: bool,
+    /// Blocks whose offlining timed out; trying again would burn a minute of kernel time each.
+    stubborn: BTreeSet<u64>,
+}
+
+impl Scanner<'_> {
+    /// Empty `block` for our use if we may and can.
+    fn claim(&mut self, block: Block) -> Option<Claim> {
+        if !self.config.claim || self.stubborn.contains(&block.index) {
+            return None;
+        }
+        if let Err(error) = recover() {
+            log(WARNING, &format!("block {}: not claimed, an earlier claim is still stuck: {error}", block.index));
+            return None;
+        }
+        match Claim::new(block) {
+            Ok(claim) => Some(claim),
+            Err(error) => {
+                if error.kind() == io::ErrorKind::Interrupted {
+                    self.stubborn.insert(block.index);
+                }
+                log(DEBUG, &format!("block {}: not claimed: {error}", block.index));
+                None
+            }
+        }
+    }
+
+    /// Scan one window's worth of frames, taken from `block` when it can be claimed.
+    fn scan_block(&mut self, block: Block) -> io::Result<()> {
+        let mut claim = self.claim(block);
+        let mut window = Window::new(self.block_bytes as usize)?;
+        let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
+        let inject = self.inject && (claim.is_some() || !self.config.claim);
+        self.inject &= !inject;
+        let Some(flips) = scan(&mut window, self.config, inject) else {
+            log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
+            return Ok(());
+        };
+        report(&window, &frames, &flips);
+        self.flips += flips.len();
+        for &frame in &frames {
+            self.coverage.mark(frame);
+        }
+        let first = block.index * self.block_bytes / PAGE as u64;
+        let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
+        let how = if claim.is_some() { "claimed" } else { "unclaimed" };
+        log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {} flips", block.index, frames.len(), flips.len()));
+        if let Some(claim) = &mut claim {
+            claim.condemned = !flips.is_empty() && blocks("offline")?.len() < MAX_OFFLINE_BLOCKS;
+            if claim.condemned {
+                log(CRITICAL, &format!("block {} goes offline until reboot", block.index));
+            }
+        }
+        // `window` is dropped before `claim`: the block must be empty again to be offlined.
+        Ok(())
+    }
+
+    /// Make passes over all online blocks until stopped or `config.passes` is reached.
+    fn run(&mut self) -> io::Result<()> {
+        let mut pass = 0;
+        while pass != self.config.passes || self.config.passes == 0 {
+            pass += 1;
+            let started = Instant::now();
+            self.coverage = Coverage::default();
+            for block in blocks("online")? {
+                if !calm(self.config, self.block_bytes) {
+                    log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
+                }
+                while !calm(self.config, self.block_bytes) {
+                    if !pause(Duration::from_secs(10)) {
+                        return Ok(());
+                    }
+                }
+                if let Err(error) = self.scan_block(block) {
+                    log(WARNING, &format!("block {}: {error}", block.index));
+                }
+                if STOP.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+            let tested = self.coverage.frames() * PAGE as u64;
+            let total = meminfo("MemTotal");
+            log(
+                INFO,
+                &format!(
+                    "pass {pass}: tested {} of {} MiB ({}%) in {} s, {} flips since start",
+                    tested >> 20,
+                    total >> 20,
+                    tested * 100 / total,
+                    started.elapsed().as_secs(),
+                    self.flips
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn usage() -> ! {
+    eprintln!("usage: flipscan [--hold SECONDS] [--passes N] [--max-pressure PERCENT] [--no-claim] [--inject]");
+    std::process::exit(2);
+}
+
+fn parse_args() -> Config {
+    let mut config = Config { hold: Duration::from_secs(30), passes: 0, max_pressure: 1.0, claim: true, inject: false };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().unwrap_or_else(|| usage());
+        match arg.as_str() {
+            "--hold" => config.hold = Duration::from_secs_f64(value().parse().unwrap_or_else(|_| usage())),
+            "--passes" => config.passes = value().parse().unwrap_or_else(|_| usage()),
+            "--max-pressure" => config.max_pressure = value().parse().unwrap_or_else(|_| usage()),
+            "--no-claim" => config.claim = false,
+            "--inject" => config.inject = true,
+            _ => usage(),
+        }
+    }
+    config
+}
+
+fn main() {
+    let config = parse_args();
+    assert_eq!(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }, PAGE as libc::c_long, "only 4 KiB pages are supported");
+    install_signal_handlers();
+    // Be the first process the OOM killer picks, and the last the scheduler does.
+    fs::write("/proc/self/oom_score_adj", "1000").expect("cannot set oom_score_adj");
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+    let scanner = recover().and_then(|()| block_size()).map(|block_bytes| Scanner {
+        config: &config,
+        block_bytes,
+        coverage: Coverage::default(),
+        flips: 0,
+        inject: config.inject,
+        stubborn: BTreeSet::new(),
+    });
+    if let Err(error) = scanner.and_then(|mut scanner| scanner.run()) {
+        log(CRITICAL, &format!("giving up: {error}"));
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pattern_notices_one_flipped_bit() {
+        for pattern in PATTERNS {
+            let mut window = Window::new(4 * PAGE).unwrap();
+            window.fill(pattern);
+            assert!(window.compare(pattern).is_empty());
+            window.flip(700, 63);
+            let flips = window.compare(pattern);
+            assert_eq!(flips.len(), 1);
+            assert_eq!((flips[0].word, flips[0].found ^ pattern.word(700)), (700, 1 << 63));
+        }
+    }
+
+    #[test]
+    fn patterns_put_both_values_in_every_bit() {
+        for pair in PATTERNS.chunks(2) {
+            assert_eq!(pair[0].word(12345) ^ pair[1].word(12345), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn coverage_counts_each_frame_once() {
+        let mut coverage = Coverage::default();
+        for frame in [5, 5, 64, 1 << 24] {
+            coverage.mark(frame);
+        }
+        assert_eq!(coverage.frames(), 3);
+    }
+}
