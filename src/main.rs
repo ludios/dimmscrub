@@ -626,14 +626,21 @@ impl Window {
         Ok(frames)
     }
 
-    /// Run `work` on each CHUNK of the window's words in turn, at PACE.
+    /// Run `work` on each CHUNK bytes' worth of the window's word indices in turn, at PACE.
     fn paced(&self, mut work: impl FnMut(Range<usize>)) {
-        let started = Instant::now();
+        let mut due = Instant::now();
         for first in (0..self.words).step_by(CHUNK / WORD) {
             let words = first..self.words.min(first + CHUNK / WORD);
-            let due = started + Duration::from_secs_f64((words.end * WORD) as f64 / PACE);
+            due += Duration::from_secs_f64((words.len() * WORD) as f64 / PACE);
             work(words);
-            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            if now < due {
+                std::thread::sleep(due - now);
+            } else {
+                // A late chunk, as after being preempted, doesn't let the next ones catch up at
+                // full speed.
+                due = now;
+            }
         }
     }
 
