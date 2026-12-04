@@ -178,7 +178,7 @@ test_sigterm() {
     guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
 }
 
-# A second flipscan exits with status 75 (the first one will end), instead of taking the first one's claim for one that its owner died holding.
+# A second flipscan exits, instead of taking the first one's claim for one that its owner died holding. It exits with status 75, because a start after the first one has ended can succeed.
 test_second_instance() {
     local log
     start_flipscan '--hold 4'

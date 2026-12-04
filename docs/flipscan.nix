@@ -24,9 +24,8 @@ in
     serviceConfig = {
       ExecStart = "${flipscan}/bin/flipscan";
       Restart = "on-failure";
-      # flipscan exits with 1 when something that waiting won't fix keeps it from starting, with
-      # 2 for bad arguments, and with 75 after a failure that may go away by itself (its log
-      # says why).
+      # flipscan exits with 1 when a check at start fails, with 2 for bad arguments, and with 75
+      # after any other failure, which a later start may get past (its log says why).
       RestartPreventExitStatus = "1 2";
       RestartSec = "5min";
       # When stopped, flipscan may still have to finish putting a block back in its zone: up to

@@ -55,7 +55,7 @@ Under systemd, `StateDirectory=flipscan` (as in `docs/flipscan.service`) gives f
 pass where it stopped, or keeps waiting for the next pass, instead of starting a pass at once.
 A pass whose deadline went by while flipscan wasn't running gets a whole `--within` hours again.
 
-flipscan exits with status 1 when something that waiting won't fix keeps it from starting, such as pages that aren't 4 KiB, or missing privileges; and with status 75 after a failure that may go away by itself, such as another flipscan holding the lock, a block that a killed flipscan claimed and that can't be put back yet, or a block whose scan failed (the restart continues the pass at that block). The log says why. `docs/flipscan.service` restarts flipscan 5 minutes after status 75, but not after status 1.
+flipscan exits with status 1 when a check at start fails: for pages that aren't 4 KiB, for frame numbers that pagemap hides, or for a limit on locked memory that is below a block, for example. It exits with status 75 after any other failure, such as another flipscan holding the lock, a claim that a killed flipscan left and that can't be undone yet, or a block whose scan failed. The log says why. `docs/flipscan.service` restarts flipscan 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the block that failed.
 
 ## Requirements
 
