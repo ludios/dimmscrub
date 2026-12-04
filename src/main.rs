@@ -1001,6 +1001,7 @@ impl Scanner<'_> {
         // Whether the machine was idle before the rest says nothing about now.
         self.idle = false;
         let deadline = progress.started + self.config.within;
+        let continued_from = progress.next;
         let blocks: Vec<Block> = online_blocks()?.into_iter().filter(|block| block.index >= progress.next).collect();
         let mut previous = SystemTime::now();
         for (scanned, &block) in blocks.iter().enumerate() {
@@ -1047,6 +1048,9 @@ impl Scanner<'_> {
         if !self.config.within.is_zero() && hours(late) >= 0.1 {
             message += &format!("; {:.1} h past its deadline", hours(late));
         }
+        if continued_from > 0 {
+            message += &format!("; counted from block {continued_from} on, where a restart continued the pass");
+        }
         log(INFO, &message);
         Ok(true)
     }
@@ -1055,8 +1059,17 @@ impl Scanner<'_> {
     /// stopped or `config.passes` is reached.
     fn run(&mut self) -> io::Result<()> {
         let mut progress = Progress::load(self.progress_file.as_deref());
-        // A clock that has been set back must not stretch the rest.
-        progress.started = progress.started.min(SystemTime::now() + self.config.every);
+        let now = SystemTime::now();
+        // A clock that has been set back must not delay a pass in progress, nor stretch the wait
+        // for the next one.
+        progress.started = progress.started.min(if progress.next > 0 { now } else { now + self.config.every });
+        // A deadline that went by while flipscan wasn't running would make all the blocks left due
+        // at once, on a machine that has just started; they get a whole `config.within` instead.
+        if progress.started + self.config.within < now {
+            progress.started = now;
+        }
+        // Saved at once, so that a restart before the first block is done keeps the pass's start.
+        progress.save(self.progress_file.as_deref());
         if progress.next > 0 {
             log(INFO, &format!("continuing the current pass from block {}", progress.next));
         }
