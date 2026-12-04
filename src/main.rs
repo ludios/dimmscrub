@@ -403,6 +403,10 @@ struct Claim {
 
 impl Claim {
     fn new(block: Block) -> io::Result<Claim> {
+        // The list of online blocks may be old, and someone else may have offlined this one since.
+        if block.state()? != "online" {
+            return Err(invalid("block isn't online".to_string()));
+        }
         let zone = block.zone()?;
         if zone == "none" {
             return Err(invalid("block straddles zones".to_string()));
