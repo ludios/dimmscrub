@@ -1001,9 +1001,14 @@ impl Scanner<'_> {
                 if !self.wait_for_turn(block, due(previous, deadline, blocks.len() - scanned)) {
                     return Ok(false);
                 }
-                match self.scan_block(block) {
+                let result = self.scan_block(block);
+                // A stop request can cut a claim short and leave the block to an unclaimed window
+                // that is then skipped, so a block scanned while we are stopping counts for nothing.
+                if STOP.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                match result {
                     Ok(true) => break,
-                    Ok(false) if STOP.load(Ordering::Relaxed) => return Ok(false),
                     // Memory was wanted elsewhere: try again once there is some to spare.
                     Ok(false) => {}
                     Err(error) => {
