@@ -525,11 +525,15 @@ impl Scanner<'_> {
             self.coverage.mark(frame);
         }
         let first = block.index * self.block_bytes / PAGE as u64;
-        let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
+        let in_block = |frame: u64| frame >= first && frame < first + frames.len() as u64;
+        let inside = frames.iter().filter(|&&frame| in_block(frame)).count();
         let how = if claim.is_some() { "claimed" } else { "unclaimed" };
         log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {} flips", block.index, frames.len(), flips.len()));
         if let Some(claim) = &mut claim {
-            claim.condemned = !flips.is_empty() && blocks("offline")?.len() < MAX_OFFLINE_BLOCKS;
+            // Some of a claimed window's frames come from other blocks, and offlining this one
+            // retires none of those.
+            let flipped_inside = flips.iter().any(|flip| in_block(frames[flip.word * WORD / PAGE]));
+            claim.condemned = flipped_inside && blocks("offline")?.len() < MAX_OFFLINE_BLOCKS;
             if claim.condemned {
                 log(CRITICAL, &format!("block {} goes offline until reboot", block.index));
             }
