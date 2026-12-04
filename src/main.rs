@@ -276,6 +276,11 @@ impl Block {
     /// request if `stoppable` (with an error of kind Interrupted). An abandoned offline leaves
     /// the block online, minus the pages that the kernel has already moved out.
     fn set_state(self, state: &str, stoppable: bool) -> io::Result<()> {
+        let abandoned = || io::Error::new(io::ErrorKind::Interrupted, format!("{state} abandoned, because we are stopping"));
+        // A stop request that came before the write would go unnoticed by the kernel.
+        if stoppable && STOP.load(Ordering::Relaxed) {
+            return Err(abandoned());
+        }
         let mut file = fs::OpenOptions::new().write(true).open(self.path("state"))?;
         TIMED_OUT.store(false, Ordering::Relaxed);
         set_alarm(STATE_TIMEOUT_SECS);
@@ -291,7 +296,7 @@ impl Block {
         if TIMED_OUT.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{state} did not finish within {STATE_TIMEOUT_SECS} s")));
         }
-        Err(io::Error::new(io::ErrorKind::Interrupted, format!("{state} abandoned, because we are stopping")))
+        Err(abandoned())
     }
 }
 
