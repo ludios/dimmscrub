@@ -45,7 +45,8 @@ struct Config {
     hold: Duration,
     /// Exit after this many passes over all blocks; 0 means never.
     passes: u32,
-    /// Back off while the 10 s memory pressure average (PSI "some", in percent) exceeds this.
+    /// Start no window while the 10 s memory pressure average (PSI "some", in percent) exceeds
+    /// this.
     max_pressure: f64,
     /// Offline and re-online memory blocks to reach their frames; false tests free frames only.
     claim: bool,
@@ -134,9 +135,14 @@ fn memory_pressure() -> f64 {
 }
 
 /// True when taking `extra` more bytes would still leave the machine a tenth of its RAM
-/// available, and nothing is currently stalling on memory.
+/// available.
+fn memory_to_spare(extra: u64) -> bool {
+    meminfo("MemAvailable") >= extra + meminfo("MemTotal") / 10
+}
+
+/// True when `memory_to_spare(extra)`, and nothing is currently stalling on memory.
 fn calm(config: &Config, extra: u64) -> bool {
-    memory_pressure() <= config.max_pressure && meminfo("MemAvailable") >= extra + meminfo("MemTotal") / 10
+    memory_pressure() <= config.max_pressure && memory_to_spare(extra)
 }
 
 /// One hot-pluggable unit of physical RAM: /sys/devices/system/memory/memory<index>.
@@ -503,12 +509,13 @@ impl Drop for Window {
     }
 }
 
-/// Wait `config.hold`. Returns false if the wait was cut short by a stop request or by memory
-/// pressure.
+/// Wait `config.hold`. Returns false if the wait was cut short by a stop request or by a
+/// shortage of available memory. Memory pressure alone doesn't cut it short: stalls such as
+/// those of swap-ins go on whether or not the window is freed.
 fn hold(config: &Config) -> bool {
     let end = Instant::now() + config.hold;
     while Instant::now() < end {
-        if !pause(Duration::from_secs(1).min(config.hold)) || !calm(config, 0) {
+        if !pause(Duration::from_secs(1).min(config.hold)) || !memory_to_spare(0) {
             return false;
         }
     }

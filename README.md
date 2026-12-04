@@ -52,13 +52,13 @@ On NixOS, import `docs/flipscan.nix` instead.
 |---|---|---|
 | `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
-| `--max-pressure PERCENT` | 1.0 | back off while PSI memory `some avg10` is above this |
+| `--max-pressure PERCENT` | 1.0 | start no window while PSI memory `some avg10` is above this |
 | `--no-claim` | | never offline blocks; test free frames only |
 | `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
 
 It sets its own `oom_score_adj` to 1000 and nice level to 19. It starts a window only when
 that leaves a tenth of RAM available, and drops the window if availability falls below a
-tenth or memory pressure rises during the wait.
+tenth during the wait.
 
 ## When it finds something
 
