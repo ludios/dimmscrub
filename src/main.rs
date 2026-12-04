@@ -64,8 +64,8 @@ struct Config {
     /// Where DRAM traffic can't be counted: the machine is idle while less than this percentage
     /// of its CPU time is busy.
     idle_cpu: f64,
-    /// Start no window while the 10 s memory pressure average (PSI "some", in percent) exceeds
-    /// this.
+    /// Don't start a window while the 10 s memory pressure average (PSI "some", in percent) is
+    /// above this.
     max_pressure: f64,
     /// Offline and re-online memory blocks to reach their frames; false tests free frames only.
     claim: bool,
@@ -88,8 +88,8 @@ extern "C" fn on_signal(signal: libc::c_int) {
 
 /// Deliver SIGALRM after `seconds`, and then every second; 0 cancels.
 /// The repeats matter when a SIGALRM arrives just before a write that `set_state` retries, or
-/// while the kernel restarts the write on its own (see restart_syscall): the write would
-/// otherwise wait with no SIGALRM to come.
+/// while the kernel restarts the write on its own (see restart_syscall): otherwise, the write
+/// could wait forever.
 fn set_alarm(seconds: libc::time_t) {
     let mut timer: libc::itimerval = unsafe { std::mem::zeroed() };
     timer.it_value.tv_sec = seconds;
@@ -462,9 +462,9 @@ impl Drop for Claim {
 
 /// What a scan writes into each 64-bit word of a window: a hash of the word's position, so that
 /// two addresses decoding to one cell disagree, or the complement of that hash.
-/// Memory controllers scramble data on its way to the DIMM, so no pattern written here puts a
-/// known layout of charge in the cells. But scrambling XORs, so a pattern and its complement
-/// still put both values in every cell.
+/// Memory controllers scramble data on its way to the DIMM, so a pattern written here doesn't
+/// put a known layout of charge in the cells. But scrambling XORs, so a pattern and its
+/// complement still put both values in every cell.
 #[derive(Clone, Copy, Debug)]
 struct Pattern {
     /// Changes every word's hash, so that each cell and its neighbours hold new data.

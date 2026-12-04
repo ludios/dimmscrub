@@ -74,7 +74,7 @@ On NixOS, import `docs/flipscan.nix` instead.
 | `--within HOURS` | 72 | finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
 | `--idle-traffic MB/S` | 2000 | the machine is idle while DRAM traffic stays under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while CPU use stays under this |
-| `--max-pressure PERCENT` | 1.0 | start no window while PSI memory `some avg10` is above this |
+| `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
 | `--no-claim` | | never offline blocks; test free frames only |
 | `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
 
