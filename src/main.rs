@@ -1276,7 +1276,7 @@ struct Scanner<'a> {
     seed: u64,
     /// Where `Progress` is kept across restarts, if anywhere.
     progress_file: Option<PathBuf>,
-    /// The injected flip has not been placed yet.
+    /// `--inject` was given, and no window has been chosen for the flip yet.
     inject_pending: bool,
     /// Whether the machine was idle when last watched: while the last window sat in RAM, or
     /// while a block waited for its turn.
@@ -1327,8 +1327,8 @@ impl Scanner<'_> {
         // A temporary, so that the bitmap is freed before the scan rather than after it.
         publish(WINDOW_FILE, &frames.iter().copied().collect::<Coverage>().to_bytes());
         self.status.window_claimed = claim.is_some();
-        // Wait for a claimed window, whose retired frame also keeps its block from being claimed
-        // again; with claiming off, take the first window.
+        // Wait for a claimed window, so that the flip also tests retiring a frame after a claim is
+        // released; with claiming off, take the first window.
         let inject = self.inject_pending && (claim.is_some() || !self.config.claim);
         if inject {
             self.inject_pending = false;
