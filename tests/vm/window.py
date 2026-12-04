@@ -1,23 +1,34 @@
 """
-Wait until the running flipscan has its first pattern in a window, then print
-the guest physical address of a word in the window: in the middle of the
-window, or with --outside, in a frame that isn't in the block flipscan claimed.
-With --claimed (which --outside implies), wait for a window that flipscan took
-from a claimed block.
+Wait until the running flipscan has filled a window, then print the guest
+physical address of a word in it (800 bytes into one of its pages):
+
+    window.py             in the window's middle page
+    window.py --claimed   in a frame of the block that flipscan claimed for the window
+    window.py --outside   in a frame that the window took from another block than the claimed one
+
+With --claimed or --outside, it waits for a window that flipscan took for a claimed block.
 """
 
+import os
 import struct
 import subprocess
 import sys
 import time
 
 PAGE = 4096
+PRESENT = 1 << 63
+FRAME_MASK = (1 << 55) - 1
 MEMORY = "/sys/devices/system/memory"
 
-outside = "--outside" in sys.argv
-claimed = outside or "--claimed" in sys.argv
+mode = sys.argv[1] if len(sys.argv) > 1 else None
+if mode not in (None, "--claimed", "--outside"):
+    sys.exit(f"usage: {sys.argv[0]} [--claimed | --outside]")
 size = int(open(f"{MEMORY}/block_size_bytes").read(), 16)
+pages = size // PAGE
 pid = int(subprocess.check_output(["pgrep", "-x", "flipscan"]))
+# Read with pread, without a buffer that would give back what an earlier read saw.
+memory = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
+pagemap = os.open(f"/proc/{pid}/pagemap", os.O_RDONLY)
 
 
 def claimed_block():
@@ -39,32 +50,40 @@ def window_start():
     return None
 
 
-deadline = time.monotonic() + 120
-while True:
+def pick():
+    """The physical address to print, or None while there isn't a filled window to take it from."""
     block = claimed_block()
     start = window_start()
-    if start is not None and (not claimed or block is not None and claimed_block() == block):
-        break
+    if start is None or mode and block is None:
+        return None
+    # The first pattern is in place once Window::fill wrote the last word, which is 0 until then
+    # (a random pattern's word is 0 once in 2**64 times).
+    try:
+        last = os.pread(memory, 8, start + size - 8)
+        entries = os.pread(pagemap, pages * 8, start // PAGE * 8)
+    except OSError:
+        # The window went away.
+        return None
+    if last == bytes(8) or len(entries) != pages * 8:
+        return None
+    if window_start() != start or claimed_block() != block:
+        return None
+    entries = struct.unpack(f"<{pages}Q", entries)
+    if not all(entry & PRESENT for entry in entries):
+        sys.exit("a page of flipscan's locked window isn't present")
+    frames = [entry & FRAME_MASK for entry in entries]
+    if mode:
+        first = block * pages
+        inside = mode == "--claimed"
+        frames = [frame for frame in frames if (first <= frame < first + pages) == inside]
+        if not frames:
+            sys.exit(f"the window for block {block} doesn't have any frames {'inside' if inside else 'outside'} the block")
+    return frames[len(frames) // 2] * PAGE + 800
+
+
+deadline = time.monotonic() + 120
+while (address := pick()) is None:
     if time.monotonic() > deadline:
-        sys.exit("flipscan didn't map a window in time")
+        sys.exit("flipscan didn't fill a window in time")
     time.sleep(0.05)
-
-# The first pattern is in place once Window::fill wrote the last word, which is 0 until then
-# (a random pattern's word is 0 once in 2**64 times).
-with open(f"/proc/{pid}/mem", "rb") as memory:
-    while True:
-        memory.seek(start + size - 8)
-        if struct.unpack("<Q", memory.read(8))[0] != 0:
-            break
-        if time.monotonic() > deadline:
-            sys.exit("flipscan didn't fill its window with the first pattern in time")
-        time.sleep(0.05)
-
-with open(f"/proc/{pid}/pagemap", "rb") as pagemap:
-    pagemap.seek(start // PAGE * 8)
-    entries = struct.unpack(f"<{size // PAGE}Q", pagemap.read(size // PAGE * 8))
-frames = [entry & ((1 << 55) - 1) for entry in entries]
-if outside:
-    first = block * size // PAGE
-    frames = [frame for frame in frames if not first <= frame < first + size // PAGE]
-print(hex(frames[len(frames) // 2] * PAGE + 800))
+print(hex(address))
