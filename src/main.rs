@@ -1316,9 +1316,9 @@ impl Scanner<'_> {
     /// was abandoned, because memory is wanted elsewhere or we are stopping.
     fn scan_block(&mut self, block: Block) -> io::Result<bool> {
         self.status.begin(Step::Preparing, None);
-        let claim = self.claim(block);
+        let claim      = self.claim(block);
         let mut window = Window::new(self.block_bytes as usize)?;
-        let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
+        let frames     = window.frames(0, self.block_bytes as usize / PAGE)?;
         // An unclaimed window gets mostly the same free frames as the one before it.
         if claim.is_none() {
             let new = frames.iter().filter(|&&frame| !self.coverage.has(frame)).count();
@@ -1359,9 +1359,9 @@ impl Scanner<'_> {
                 }
             }
             publish(TESTED_FILE, &self.coverage.to_bytes());
-            let first = block.index * self.block_bytes / PAGE as u64;
+            let first  = block.index * self.block_bytes / PAGE as u64;
             let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
-            let how = if claim.is_some() { "claimed" } else { "unclaimed" };
+            let how    = if claim.is_some() { "claimed" } else { "unclaimed" };
             log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {} flips", block.index, frames.len(), scanned.flips));
         } else {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
@@ -1473,9 +1473,9 @@ impl Scanner<'_> {
         self.status.visited = blocks.len();
         self.status.begin(Step::Resting, None);
         let tested = self.coverage.frames() * PAGE as u64;
-        let total = meminfo("MemTotal");
-        let now = SystemTime::now();
-        let hours = |time: Duration| time.as_secs_f64() / 3600.0;
+        let total  = meminfo("MemTotal");
+        let now    = SystemTime::now();
+        let hours  = |time: Duration| time.as_secs_f64() / 3600.0;
         let mut message = format!(
             "pass {number}: tested {} of {} MiB ({}%) in {:.1} h, claimed {} of {} blocks, {} flips since start",
             tested >> 20,
