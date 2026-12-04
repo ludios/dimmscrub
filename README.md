@@ -63,7 +63,9 @@ A pass whose deadline went by while flipscan wasn't running gets a whole `--with
   without them, flipscan only reports it
 - 4 KiB pages; with another page size (as on some arm64 and ppc64 kernels), flipscan stops at start
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
-- one NUMA node; on several, the window is not steered to the claimed block's node
+- one NUMA node; on several, a claimed block's window often comes from another node (so the block
+  isn't tested), each claim moves other programs' pages to another node, and a DMA32 block beside
+  another node's DMA32 can end up in zone Normal until reboot; use `--no-claim` there
 
 Optional:
 
