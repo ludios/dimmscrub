@@ -24,7 +24,7 @@ const CLAIM_FILE: &str = "/run/flipscan.claim";
 /// Locked for as long as flipscan runs, so that only one flipscan runs at a time.
 const LOCK_FILE: &str = "/run/flipscan.lock";
 /// Offlining may retry forever inside the kernel; a signal is the only way out.
-const STATE_TIMEOUT_SECS: u32 = 60;
+const STATE_TIMEOUT_SECS: libc::time_t = 60;
 const MAX_FLIPS_LOGGED: usize = 32;
 /// The /proc/kpageflags bit of a frame that the kernel has taken out of use.
 const KPF_HWPOISON: u64 = 1 << 19;
@@ -34,7 +34,7 @@ const INFO: u8 = 6;
 const WARNING: u8 = 4;
 const CRITICAL: u8 = 2;
 
-/// Set by SIGTERM and SIGINT: finish the current step, put everything back, exit.
+/// Set by SIGTERM, SIGINT and SIGHUP: finish the current step, put everything back, exit.
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Set by SIGALRM: the memory block state change in progress has taken too long.
 static TIMED_OUT: AtomicBool = AtomicBool::new(false);
@@ -64,10 +64,22 @@ extern "C" fn on_signal(signal: libc::c_int) {
     flag.store(true, Ordering::Relaxed);
 }
 
+/// Deliver SIGALRM after `seconds`, and then every second; 0 cancels.
+/// The repeats matter when a SIGALRM arrives just before a write that `set_state` retries, or
+/// while the kernel restarts the write on its own (see restart_syscall): the write would
+/// otherwise wait with no SIGALRM to come.
+fn set_alarm(seconds: libc::time_t) {
+    let mut timer: libc::itimerval = unsafe { std::mem::zeroed() };
+    timer.it_value.tv_sec = seconds;
+    timer.it_interval.tv_sec = if seconds == 0 { 0 } else { 1 };
+    let status = unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) };
+    assert_eq!(status, 0, "setitimer failed");
+}
+
 /// Handle termination and alarm signals without SA_RESTART, so that a blocked write to a
 /// memory block's state file returns EINTR and `set_state` gets to decide whether to go on.
 fn install_signal_handlers() {
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGALRM] {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGALRM] {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
         let status = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
@@ -152,24 +164,26 @@ impl Block {
     }
 
     /// Ask the kernel for `state`: "offline", "online_movable" or "online_kernel".
-    /// Only the timeout abandons the attempt (with an error of kind TimedOut); a stop request
-    /// must not leave a block half-moved.
-    fn set_state(self, state: &str) -> io::Result<()> {
+    /// The timeout abandons the attempt (with an error of kind TimedOut), and so does a stop
+    /// request if `stoppable` (with an error of kind Interrupted). An abandoned offline leaves
+    /// the block online, minus the pages that the kernel has already moved out.
+    fn set_state(self, state: &str, stoppable: bool) -> io::Result<()> {
         let mut file = fs::OpenOptions::new().write(true).open(self.path("state"))?;
         TIMED_OUT.store(false, Ordering::Relaxed);
-        unsafe { libc::alarm(STATE_TIMEOUT_SECS) };
+        set_alarm(STATE_TIMEOUT_SECS);
         let mut result = file.write(state.as_bytes());
-        while matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) && !TIMED_OUT.load(Ordering::Relaxed) {
+        let interrupted = |result: &io::Result<usize>| matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted);
+        while interrupted(&result) && !TIMED_OUT.load(Ordering::Relaxed) && !(stoppable && STOP.load(Ordering::Relaxed)) {
             result = file.write(state.as_bytes());
         }
-        unsafe { libc::alarm(0) };
-        match result {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                Err(io::Error::new(io::ErrorKind::TimedOut, format!("{state} did not finish within {STATE_TIMEOUT_SECS} s")))
-            }
-            Err(error) => Err(error),
+        set_alarm(0);
+        if !interrupted(&result) {
+            return result.map(|_| ());
         }
+        if TIMED_OUT.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{state} did not finish within {STATE_TIMEOUT_SECS} s")));
+        }
+        Err(io::Error::new(io::ErrorKind::Interrupted, format!("{state} abandoned, because we are stopping")))
     }
 }
 
@@ -216,10 +230,10 @@ fn unclaim(block: Block, zone: &str) -> io::Result<()> {
             log(WARNING, &format!("block {} stays in zone Movable: it has a retired frame, which keeps the kernel from onlining it again after an offline", block.index));
             return fs::remove_file(CLAIM_FILE);
         }
-        block.set_state("offline")?;
+        block.set_state("offline", false)?;
     }
     if block.state()? != "online" {
-        match block.set_state(if zone == "Movable" { "online_movable" } else { "online_kernel" }) {
+        match block.set_state(if zone == "Movable" { "online_movable" } else { "online_kernel" }, false) {
             // The kernel refuses to online a block containing frames it has marked as failed.
             Err(error) if error.raw_os_error() == Some(libc::EHWPOISON) => {
                 log(CRITICAL, &format!("block {} stays offline: the kernel has poisoned frames in it", block.index));
@@ -273,8 +287,8 @@ impl Claim {
         fs::write(&temporary, format!("{} {zone}", block.index))?;
         fs::rename(&temporary, CLAIM_FILE)?;
         let claim = Claim { block, zone };
-        block.set_state("offline")?;
-        block.set_state("online_movable")?;
+        block.set_state("offline", true)?;
+        block.set_state("online_movable", false)?;
         Ok(claim)
     }
 }
