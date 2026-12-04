@@ -1514,6 +1514,20 @@ fn progress_file() -> Option<PathBuf> {
     Some(Path::new(first).join("progress"))
 }
 
+/// Make sure that pages are 4 KiB, and make this process the first one that the OOM killer
+/// picks, and the last one that the scheduler does.
+fn prepare() -> io::Result<()> {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page != PAGE as libc::c_long {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but flipscan supports only 4 KiB pages")));
+    }
+    if let Err(error) = fs::write("/proc/self/oom_score_adj", "1000") {
+        return Err(io::Error::new(error.kind(), format!("can't set oom_score_adj: {error}")));
+    }
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+    Ok(())
+}
+
 /// Undo any claim left behind, then scan until stopped or `config.passes` is reached.
 fn start(config: &Config) -> io::Result<()> {
     let _lock = lock()?;
@@ -1561,11 +1575,7 @@ fn main() {
         return;
     }
     let config = parse_args();
-    assert_eq!(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }, PAGE as libc::c_long, "only 4 KiB pages are supported");
-    // Be the first process the OOM killer picks, and the last the scheduler does.
-    fs::write("/proc/self/oom_score_adj", "1000").expect("cannot set oom_score_adj");
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
-    if let Err(error) = start(&config) {
+    if let Err(error) = prepare().and_then(|()| start(&config)) {
         log(CRITICAL, &format!("giving up: {error}"));
         std::process::exit(1);
     }
