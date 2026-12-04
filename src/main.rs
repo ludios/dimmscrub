@@ -1185,9 +1185,9 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         }
         status.begin(Step::Comparing, Some(SystemTime::now() + paced));
         // A wait that was cut short may still have been long enough for a word to flip.
-        let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages);
-        report(window, frames, &flips);
-        status.flip_addresses.extend(flips.iter().map(|flip| flip.address(frames)));
+        let (listed, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages);
+        report(window, frames, &listed);
+        status.flip_addresses.extend(listed.iter().map(|flip| flip.address(frames)));
         let excess = status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
         status.flip_addresses.drain(..excess);
         status.flips += all;
