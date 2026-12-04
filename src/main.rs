@@ -1532,7 +1532,10 @@ fn parse_args() -> Config {
 /// claim for a claim that its owner died holding, and undo it.
 /// Returns the file, which keeps the lock until it is closed.
 fn lock() -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(LOCK_FILE)?;
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(LOCK_FILE)?;
+    // Whoever can open the file can lock it, and so keep flipscan from starting; an earlier
+    // flipscan may have left the file open to everyone.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
         return Err(io::Error::new(error.kind(), format!("{LOCK_FILE}: {error}; is another flipscan running?")));
