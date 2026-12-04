@@ -1236,7 +1236,7 @@ struct Scanner<'a> {
     /// Where `Progress` is kept across restarts, if anywhere.
     progress_file: Option<PathBuf>,
     /// The injected flip has not been placed yet.
-    inject: bool,
+    inject_pending: bool,
     /// Whether the machine was idle when last watched: while the last window sat in RAM, or
     /// while a block waited for its turn.
     idle: bool,
@@ -1284,8 +1284,12 @@ impl Scanner<'_> {
         // A temporary, so that the bitmap is freed before the scan rather than after it.
         publish(WINDOW_FILE, &frames.iter().copied().collect::<Coverage>().to_bytes());
         self.status.window_claimed = claim.is_some();
-        let inject = self.inject && (claim.is_some() || !self.config.claim);
-        self.inject &= !inject;
+        // Wait for a claimed window, whose retired frame also keeps its block from being claimed
+        // again; with claiming off, take the first window.
+        let inject = self.inject_pending && (claim.is_some() || !self.config.claim);
+        if inject {
+            self.inject_pending = false;
+        }
         let (flips, idle, bad_pages) = scan(&mut window, &frames, self.config, self.seed, inject, &mut self.status);
         if flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
@@ -1613,7 +1617,7 @@ fn start(config: &Config, block_bytes: u64) -> io::Result<()> {
         status: Status::new(),
         seed: 0,
         progress_file: progress_file(),
-        inject: config.inject,
+        inject_pending: config.inject,
         idle: false,
         stubborn: BTreeSet::new(),
     };
