@@ -1,4 +1,4 @@
-//! flipscan: walk physical RAM in the background and report bits that do not hold their value.
+//! flipscan: test physical RAM in the background and report bits that unexpectedly flipped.
 //!
 //! RAM is visited one memory block (/sys/devices/system/memory/memoryN) at a time. Offlining a
 //! block makes the kernel migrate everyone else's pages out of it; re-onlining it as ZONE_MOVABLE
