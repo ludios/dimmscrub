@@ -2,13 +2,7 @@
 
 Background scanner that tests physical RAM on Loinux and reports bits that unexpectedly flipped. More important for machines without ECC, but intended to be run everywhere.
 
-(Where ECC works, the memory controller corrects a single wrong bit on its way to the CPU, so
-flipscan never sees that bit. The kernel logs the correction instead (see `dmesg`, and the
-`ce_count` files under `/sys/devices/system/edac/mc`), if it has an EDAC driver for the
-controller and the firmware passes corrections on. flipscan's part there is to write and read
-every frame that it can reach, so that a cell that is going bad gets noticed. A flip that
-flipscan itself reports on a machine with ECC modules suggests that the ECC isn't working:
-some modules that claim ECC don't have it, and some motherboards don't turn it on.)
+(Where ECC works, the memory controller corrects a wrong bit on its way to flipscan, so flipscan's own log rarely shows a flip; "On a machine with ECC" says where to look instead.)
 
 ## How it reaches RAM it does not own
 
@@ -144,6 +138,16 @@ doesn't fix.
 The kernel parameter `memtest=N` (with `CONFIG_MEMTEST`) makes the kernel test free memory at
 boot in N passes, each with another pattern, and reserve what fails.
 
+## On a machine with ECC
+
+ECC here means the memory controller's, which needs ECC modules. The on-die ECC of DDR5 chips (see above) is something else, and every DDR5 module has it.
+
+Where ECC works, the controller corrects one wrong bit in a word while flipscan reads the word, so flipscan gets the right value and doesn't log a `FLIP` line. The kernel records the correction instead. Where it does so depends on the platform: look at the `ce_count` files under `/sys/devices/system/edac/mc/mc*/`, at the kernel log (`journalctl -k`), and at rasdaemon's records if it runs. On an Intel CPU, a kernel with `CONFIG_RAS_CEC` keeps each page's first corrected error out of the EDAC count, and retires the page at the second; the kernel parameter `ras=cec_disable` turns that off. flipscan doesn't read any of these records. Its part is to write patterns to the frames that it reaches and to read them back, which gives the controller a chance to meet a cell that is going bad.
+
+A word with more wrong bits than ECC can correct doesn't produce a `FLIP` line either: the kernel kills flipscan with SIGBUS and retires the frame, or panics where the CPU can't recover from the error. The kernel log says which.
+
+A flip that flipscan itself reports, and that its second read confirms, is a reason to check whether ECC is on at all: some modules that claim ECC don't have it, and some motherboards don't turn it on. (`--inject` makes such a flip on any machine.)
+
 ## Side effects
 
 - About 6 kernel log lines per claimed block ("Built 1 zonelists ..."), plus udev events.
@@ -154,6 +158,7 @@ boot in N passes, each with another pattern, and reserve what fails.
   block that is claimed later in the pass.
 - If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
   next start, which reads `/run/flipscan.claim` and puts it back.
+- A block in which the kernel retires a frame while flipscan holds the claim (as the kernel does after an error that ECC couldn't correct) stays in ZONE_MOVABLE until reboot: after an offline, the kernel would refuse to online it.
 - If resctrl isn't mounted, flipscan mounts it on `/sys/fs/resctrl` wherever the kernel and
   CPU support it, even without bandwidth counters, and leaves it mounted with the default
   options. Something that wants other options must then remount it.
