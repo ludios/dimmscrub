@@ -246,10 +246,20 @@ fn group_traffic(group: &Path) -> Option<u64> {
     bytes
 }
 
-/// Bytes moved so far between DRAM and the L3 caches on behalf of all tasks, summed over all L3
-/// caches, as counted by resctrl mounted on `root`; None where resctrl isn't mounted there, the
-/// CPU can't count them, or a group's counter reads something other than a number.
-fn dram_traffic(root: &Path) -> Option<u64> {
+/// What resctrl counted of the traffic between DRAM and the L3 caches.
+#[derive(Debug, PartialEq)]
+struct Traffic {
+    /// Bytes moved so far on behalf of all tasks, summed over all L3 caches.
+    bytes: u64,
+    /// The directories of the groups whose counters were read. A group's count goes away with the
+    /// group, and also leaves the count of its control group.
+    groups: BTreeSet<PathBuf>,
+}
+
+/// What resctrl mounted on `root` counts of the traffic between DRAM and the L3 caches; None
+/// where resctrl isn't mounted there, the CPU can't count it, or a group's counter reads
+/// something other than a number.
+fn dram_traffic(root: &Path) -> Option<Traffic> {
     // The root and each directory in it, other than these three, is a control group, whose count
     // covers its monitoring groups (in its mon_groups) too, but silently leaves out any of them
     // whose counter can't be read; so each monitoring group is read as well, just to find out.
@@ -260,14 +270,17 @@ fn dram_traffic(root: &Path) -> Option<u64> {
             controls.push(entry.path());
         }
     }
-    let mut bytes = 0u64;
+    let mut traffic = Traffic { bytes: 0, groups: BTreeSet::new() };
     for control in controls {
-        bytes = bytes.checked_add(group_traffic(&control)?)?;
+        traffic.bytes = traffic.bytes.checked_add(group_traffic(&control)?)?;
         for monitor in fs::read_dir(control.join("mon_groups")).ok()? {
-            group_traffic(&monitor.ok()?.path())?;
+            let monitor = monitor.ok()?.path();
+            group_traffic(&monitor)?;
+            traffic.groups.insert(monitor);
         }
+        traffic.groups.insert(control);
     }
-    Some(bytes)
+    Some(traffic)
 }
 
 /// CPU time since boot in clock ticks, summed over all CPUs: (busy, total), where busy is
@@ -294,7 +307,7 @@ struct Load {
 struct Activity {
     at: Instant,
     /// From `dram_traffic`.
-    traffic: Option<u64>,
+    traffic: Option<Traffic>,
     /// From `cpu_ticks`.
     cpu: (u64, u64),
 }
@@ -305,17 +318,19 @@ impl Activity {
     }
 
     /// How busy the machine has been since this reading: by DRAM traffic where both readings
-    /// counted it and the count didn't go down, otherwise by CPU use. This means the other programs only if
-    /// we slept meanwhile. Less than a second after this reading, as after `--hold 0`, the machine
-    /// doesn't count as idle: so short a time says too little.
+    /// counted it, the second from every group of the first, and the count didn't go down;
+    /// otherwise by CPU use. This means the other programs only if we slept meanwhile. Less than a
+    /// second after this reading, as after `--hold 0`, the machine doesn't count as idle: so short
+    /// a time says too little.
     fn load_since(&self, config: &Config) -> Load {
         let now = Activity::now();
         let seconds = now.at.duration_since(self.at).as_secs_f64();
         if seconds < 1.0 {
             return Load { idle: false, text: "watched for less than a second, which says too little".to_string() };
         }
-        let traffic = match (self.traffic, now.traffic) {
-            (Some(before), Some(after)) => after.checked_sub(before),
+        let traffic = match (&self.traffic, &now.traffic) {
+            // A group made meanwhile started at 0.
+            (Some(before), Some(after)) if before.groups.is_subset(&after.groups) => after.bytes.checked_sub(before.bytes),
             _ => None,
         };
         if let Some(bytes) = traffic {
@@ -1690,7 +1705,8 @@ mod tests {
             count(group, "mon_L3_01", l3_1);
         }
         fs::create_dir_all(root.join("mon_data/mon_MB_00")).unwrap();
-        assert_eq!(dram_traffic(&root), Some(1420), "a control group's count covers its monitoring groups");
+        let groups = ["", "mon_groups/mon_data", "control"].map(|group| root.join(group)).into();
+        assert_eq!(dram_traffic(&root), Some(Traffic { bytes: 1420, groups }), "a control group's count covers its monitoring groups");
         count("mon_groups/mon_data", "mon_L3_01", "Unassigned");
         assert_eq!(dram_traffic(&root), None, "a control group's count may leave out a monitoring group");
         fs::remove_dir_all(&root).unwrap();
