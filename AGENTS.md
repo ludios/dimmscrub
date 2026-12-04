@@ -140,7 +140,7 @@ When there are multiple good ways to implement something, especially involving s
 
 # Project map
 
-flipscan is a background scanner that tests the physical RAM of a running Linux machine without ECC for bits that don't hold their value. README.md explains how it reaches RAM that it doesn't own, and is the user's documentation.
+flipscan is a background scanner that tests the physical RAM of a running Linux machine and reports bits that flip. It's more important for machines without ECC, but is intended to be run on all Linux machines. README.md explains how it reaches RAM that it doesn't own, and is the user's documentation.
 
 - `src/main.rs`: all of the program, with its unit tests at the end.
 - `docs/flipscan.service`: the systemd unit that README.md tells users to install.

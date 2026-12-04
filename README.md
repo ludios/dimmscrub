@@ -1,7 +1,8 @@
 # flipscan
 
-Background scanner that walks physical RAM on a running Linux machine and reports bits that
-do not hold their value. Meant for machines without ECC.
+Background scanner that tests the physical RAM of a running Linux machine and reports bits
+that flip. More important for machines without ECC, but intended to be run on all Linux
+machines.
 
 ## How it reaches RAM it does not own
 
