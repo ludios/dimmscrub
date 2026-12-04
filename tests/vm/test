@@ -57,6 +57,7 @@ clean_up() {
         pkill -f "/flipscan/tests/vm/[p]in.py"
         while pgrep -x flipscan > /dev/null; do sleep 0.1; done
         if mountpoint -q /mnt/fill; then umount /mnt/fill; fi
+        python3 /flipscan/tests/vm/poison.py --clear
         cd /sys/devices/system/memory
         for b in memory*; do
             if [ "$(cat $b/valid_zones)" = Movable ]; then echo offline > $b/state; fi
@@ -89,30 +90,34 @@ test_no_claim() {
     [[ $(layout) == "$before" ]] || fail "blocks changed: $(layout)"
 }
 
+# An injected flip's frame is retired, and its claimed block stays in Movable and isn't claimed again.
 test_inject() {
     local log address block
-    log=$(guest "$flipscan --passes 1 --hold 0 --inject 2>&1")
+    log=$(guest "$flipscan --passes 2 --hold 0 --inject 2>&1")
     (($(grep -c FLIP <<< "$log") == 1)) || fail "not exactly one FLIP: $log"
-    address=$(sed -nE 's/^<2>flipscan: FLIP at physical (0x[0-9a-f]+): .*\(bits 0x0000000000002000\).*/\1/p' <<< "$log")
-    block=$(sed -nE 's/^<2>flipscan: block ([0-9]+) goes offline until reboot$/\1/p' <<< "$log")
-    [[ -n $address && -n $block ]] || fail "no FLIP of bit 13, or no block taken offline: $log"
-    (($(block_of "$address") == block)) || fail "the FLIP at $address isn't in block $block"
-    [[ $(layout | grep ' offline ' | cut -d ' ' -f 1) == "memory$block" ]] || fail "not just block $block is offline: $(layout)"
+    address=$(sed -nE 's/^<2>flipscan: FLIP at physical (0x[0-9a-f]+): .*\(bits 0x0000000000002000\).*; frame retired until reboot$/\1/p' <<< "$log")
+    [[ -n $address ]] || fail "no FLIP of bit 13 whose frame was retired: $log"
+    guest "python3 /flipscan/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
+    block=$(block_of "$address")
+    grep -q "^<4>flipscan: block $block stays in zone Movable" <<< "$log" || fail "block $block wasn't left in Movable: $log"
+    grep -q "^<7>flipscan: block $block: not claimed: block has a retired frame" <<< "$log" || fail "block $block was claimed again: $log"
+    [[ $(layout | grep "^memory$block ") == "memory$block online Movable" ]] || fail "block $block isn't online in Movable: $(layout)"
 }
 
-# A bit flipped from outside the VM is reported at its physical address, and its claimed block goes offline.
+# A bit flipped from outside the VM is reported at its physical address, and its frame is retired.
 test_flip() {
     local address log
     start_flipscan '--hold 4 --passes 1'
     address=$(guest 'python3 /flipscan/tests/vm/window.py --claimed')
     "$vm" flip "$address" 0
-    await_log 'goes offline' 60
+    await_log 'frame retired' 60
     log=$(stop_flipscan)
-    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "no FLIP at $address: $log"
-    grep -q "block $(block_of "$address") goes offline" <<< "$log" || fail "the FLIP's block isn't the one taken offline: $log"
+    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\).*; frame retired until reboot$" <<< "$log" || fail "no FLIP at $address whose frame was retired: $log"
+    guest "python3 /flipscan/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
 }
 
-# A flip in a frame that a claimed window took from elsewhere leaves the claimed block online.
+# A flip in a frame that a claimed window took from another block retires that frame, and the
+# claimed block still goes back to its zone.
 test_flip_outside() {
     local address log
     start_flipscan '--hold 4 --passes 1'
@@ -120,8 +125,8 @@ test_flip_outside() {
     "$vm" flip "$address" 0
     await_log ': claimed, .* 1 flips' 60
     log=$(stop_flipscan)
-    grep -qE "FLIP at physical $address: " <<< "$log" || fail "no FLIP at $address: $log"
-    ! grep -q 'goes offline' <<< "$log" || fail "a block was taken offline: $log"
+    grep -qE "FLIP at physical $address: .*; frame retired until reboot$" <<< "$log" || fail "no FLIP at $address whose frame was retired: $log"
+    ! grep -q 'stays in zone Movable' <<< "$log" || fail "a block was left in Movable: $log"
 }
 
 test_sigterm() {

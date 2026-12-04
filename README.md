@@ -26,6 +26,7 @@ Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_
 - root (frame numbers in pagemap, `mlock`, memory block state changes)
 - `CONFIG_MEMORY_HOTPLUG` and `CONFIG_MEMORY_HOTREMOVE`; without them, or with `--no-claim`,
   only the unclaimed fallback is available
+- `CONFIG_MEMORY_FAILURE` to retire a failing frame; without it, flipscan only reports it
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
 - one NUMA node; on several, the window is not steered to the claimed block's node
 
@@ -48,7 +49,7 @@ On NixOS, import `docs/flipscan.nix` instead.
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
 | `--max-pressure PERCENT` | 1.0 | back off while PSI memory `some avg10` is above this |
 | `--no-claim` | | never offline blocks; test free frames only |
-| `--inject` | | flip one bit in the first claimed window, to test the alert path |
+| `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
 
 It sets its own `oom_score_adj` to 1000 and nice level to 19. It starts a window only when
 that leaves a tenth of RAM available, and drops the window if availability falls below a
@@ -56,13 +57,18 @@ tenth or memory pressure rises during the wait.
 
 ## When it finds something
 
-A `FLIP` line gives the physical address, the expected and found values, and a
-`memmap=4K$0x...` kernel parameter that excludes the frame at boot. If the flip was in a
-claimed block, the block is left offline until reboot (at most 4 blocks). To bring one back:
+A `FLIP` line gives the physical address, the expected and found values, a second read from
+RAM, and a `memmap=4K$0x...` kernel parameter that excludes the frame at boot (some
+bootloaders, such as GRUB, need the `$` escaped). If the second read is wrong too, and the
+page didn't move to another frame during the scan, the kernel retires the frame until reboot
+(`MADV_SOFT_OFFLINE`). A second read that is right points at the path between RAM and the
+CPU rather than at the frame.
 
-    echo online_kernel > /sys/devices/system/memory/memoryN/state
+After an offline, the kernel refuses to online a block with a retired frame, so flipscan
+leaves such a block where it is (in ZONE_MOVABLE if it was claimed), and doesn't claim it
+again.
 
-`--inject` takes this path too, so it costs one block until you run that command.
+`--inject` takes this path too, so it retires one healthy frame until reboot.
 
 ## Side effects
 

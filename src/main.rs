@@ -22,10 +22,9 @@ const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
 const CLAIM_FILE: &str = "/run/flipscan.claim";
 /// Offlining may retry forever inside the kernel; a signal is the only way out.
 const STATE_TIMEOUT_SECS: u32 = 60;
-/// Blocks that showed flips stay offline, but a sick machine (or a bug here) must not be able
-/// to take all of RAM away that way.
-const MAX_OFFLINE_BLOCKS: usize = 4;
 const MAX_FLIPS_LOGGED: usize = 32;
+/// The /proc/kpageflags bit of a frame that the kernel has taken out of use.
+const KPF_HWPOISON: u64 = 1 << 19;
 
 const DEBUG: u8 = 7;
 const INFO: u8 = 6;
@@ -177,8 +176,8 @@ fn block_size() -> io::Result<u64> {
     u64::from_str_radix(&hex, 16).map_err(|error| invalid(format!("block_size_bytes {hex:?}: {error}")))
 }
 
-/// All memory blocks currently in `state` ("online" or "offline"), in address order.
-fn blocks(state: &str) -> io::Result<Vec<Block>> {
+/// All memory blocks that are online, in address order.
+fn online_blocks() -> io::Result<Vec<Block>> {
     let mut blocks = Vec::new();
     for entry in fs::read_dir(MEMORY_SYSFS)? {
         let name = entry?.file_name();
@@ -187,7 +186,7 @@ fn blocks(state: &str) -> io::Result<Vec<Block>> {
             continue;
         };
         let block = Block { index };
-        if block.state()? == state {
+        if block.state()? == "online" {
             blocks.push(block);
         }
     }
@@ -195,9 +194,25 @@ fn blocks(state: &str) -> io::Result<Vec<Block>> {
     Ok(blocks)
 }
 
+/// Whether the kernel has retired any frame of `block` (KPF_HWPOISON in /proc/kpageflags).
+/// The kernel can offline such a block, but then refuses to online it again.
+fn poisoned(block: Block) -> io::Result<bool> {
+    let frames = block_size()? / PAGE as u64;
+    let mut kpageflags = fs::File::open("/proc/kpageflags")?;
+    kpageflags.seek(SeekFrom::Start(block.index * frames * 8))?;
+    // The read stops early at the last frame of RAM, which a block may extend beyond.
+    let mut raw = Vec::new();
+    kpageflags.take(frames * 8).read_to_end(&mut raw)?;
+    Ok(raw.chunks_exact(8).any(|entry| u64::from_ne_bytes(entry.try_into().unwrap()) & KPF_HWPOISON != 0))
+}
+
 /// Return `block` to `zone` from whatever state a claim left it in, then forget the claim.
 fn unclaim(block: Block, zone: &str) -> io::Result<()> {
     if block.state()? == "online" && block.zone()? != zone {
+        if poisoned(block)? {
+            log(WARNING, &format!("block {} stays in zone Movable: it has a retired frame, which keeps the kernel from onlining it again after an offline", block.index));
+            return fs::remove_file(CLAIM_FILE);
+        }
         block.set_state("offline")?;
     }
     if block.state()? != "online" {
@@ -237,8 +252,6 @@ struct Claim {
     block: Block,
     /// The zone the block was in before we claimed it.
     zone: String,
-    /// Leave the block offline when the claim ends, instead of returning it to `zone`.
-    condemned: bool,
 }
 
 impl Claim {
@@ -247,9 +260,12 @@ impl Claim {
         if zone == "none" {
             return Err(invalid("block straddles zones".to_string()));
         }
+        if poisoned(block)? {
+            return Err(invalid("block has a retired frame, which keeps the kernel from onlining it again after an offline".to_string()));
+        }
         let mut record = fs::OpenOptions::new().write(true).create_new(true).open(CLAIM_FILE)?;
         write!(record, "{} {zone}", block.index)?;
-        let claim = Claim { block, zone, condemned: false };
+        let claim = Claim { block, zone };
         block.set_state("offline")?;
         block.set_state("online_movable")?;
         Ok(claim)
@@ -258,12 +274,7 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let result = if self.condemned {
-            self.block.set_state("offline").and_then(|()| fs::remove_file(CLAIM_FILE))
-        } else {
-            unclaim(self.block, &self.zone)
-        };
-        if let Err(error) = result {
+        if let Err(error) = unclaim(self.block, &self.zone) {
             log(WARNING, &format!("block {}: claim not released yet, will retry: {error}", self.block.index));
         }
     }
@@ -383,6 +394,17 @@ impl Window {
         evict_from_cache(self.start.cast(), self.bytes());
     }
 
+    /// Ask the kernel to move page `page` to another frame, and never to use its current frame
+    /// again until reboot.
+    fn retire(&self, page: usize) -> io::Result<()> {
+        assert!(page < self.bytes() / PAGE, "page {page} outside window");
+        let address = unsafe { self.start.cast::<u8>().add(page * PAGE) };
+        if unsafe { libc::madvise(address.cast(), PAGE, libc::MADV_SOFT_OFFLINE) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Invert bit `bit` of word `word`, as a failing cell would.
     fn flip(&mut self, word: usize, bit: u32) {
         assert!(word < self.words && bit < 64, "word {word} bit {bit} outside window");
@@ -433,9 +455,10 @@ fn scan(window: &mut Window, config: &Config, inject: bool) -> Option<Vec<Flip>>
     Some(flips)
 }
 
-/// Log each flip with its physical address.
+/// Log each flip with its physical address, and retire each frame that still holds a wrong value.
 /// `frames` holds the window's frame numbers as they were before the scan.
 fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
+    let mut retired = None;
     for flip in flips.iter().take(MAX_FLIPS_LOGGED) {
         let page = flip.word * WORD / PAGE;
         let frame = frames[page];
@@ -450,10 +473,22 @@ fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
             flip.pattern,
             frame as usize * PAGE,
         );
-        match window.frames(page, 1) {
-            Ok(now) if now[0] != frame => message += &format!("; page migrated to frame 0x{:x} during the scan, either may be at fault", now[0]),
-            Ok(_) => {}
-            Err(error) => message += &format!("; could not recheck the frame: {error}"),
+        // Once retired, the page is in another frame, so retire it only once.
+        if retired == Some(page) {
+            message += "; frame already retired";
+        } else {
+            message += &match window.frames(page, 1) {
+                Err(error) => format!("; could not recheck the frame: {error}"),
+                Ok(now) if now[0] != frame => format!("; page migrated to frame 0x{:x} during the scan, either may be at fault", now[0]),
+                Ok(_) if flip.reread == expected => "; the reread was right, so the frame itself holds the right value".to_string(),
+                Ok(_) => {
+                    retired = Some(page);
+                    match window.retire(page) {
+                        Ok(()) => "; frame retired until reboot".to_string(),
+                        Err(error) => format!("; could not retire the frame: {error}"),
+                    }
+                }
+            };
         }
         log(CRITICAL, &message);
     }
@@ -521,7 +556,7 @@ impl Scanner<'_> {
 
     /// Scan one window's worth of frames, taken from `block` when it can be claimed.
     fn scan_block(&mut self, block: Block) -> io::Result<()> {
-        let mut claim = self.claim(block);
+        let claim = self.claim(block);
         let mut window = Window::new(self.block_bytes as usize)?;
         let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
         let inject = self.inject && (claim.is_some() || !self.config.claim);
@@ -536,19 +571,9 @@ impl Scanner<'_> {
             self.coverage.mark(frame);
         }
         let first = block.index * self.block_bytes / PAGE as u64;
-        let in_block = |frame: u64| frame >= first && frame < first + frames.len() as u64;
-        let inside = frames.iter().filter(|&&frame| in_block(frame)).count();
+        let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
         let how = if claim.is_some() { "claimed" } else { "unclaimed" };
         log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {} flips", block.index, frames.len(), flips.len()));
-        if let Some(claim) = &mut claim {
-            // Some of a claimed window's frames come from other blocks, and offlining this one
-            // retires none of those.
-            let flipped_inside = flips.iter().any(|flip| in_block(frames[flip.word * WORD / PAGE]));
-            claim.condemned = flipped_inside && blocks("offline")?.len() < MAX_OFFLINE_BLOCKS;
-            if claim.condemned {
-                log(CRITICAL, &format!("block {} goes offline until reboot", block.index));
-            }
-        }
         // `window` is dropped before `claim`: the block must be empty again to be offlined.
         Ok(())
     }
@@ -560,7 +585,7 @@ impl Scanner<'_> {
             pass += 1;
             let started = Instant::now();
             self.coverage = Coverage::default();
-            for block in blocks("online")? {
+            for block in online_blocks()? {
                 if !calm(self.config, self.block_bytes) {
                     log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
                 }
