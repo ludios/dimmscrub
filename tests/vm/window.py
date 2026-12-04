@@ -51,7 +51,8 @@ def window_start():
 
 
 def pick():
-    """The physical address to print, or None while there isn't a filled window to take it from."""
+    """The physical address to print, or None while there isn't a filled window to take it from,
+    or while the kernel moves one of its pages (as compaction may, even for locked pages)."""
     block = claimed_block()
     start = window_start()
     if start is None or mode and block is None:
@@ -70,7 +71,7 @@ def pick():
         return None
     entries = struct.unpack(f"<{pages}Q", entries)
     if not all(entry & PRESENT for entry in entries):
-        sys.exit("a page of dimmscrub's locked window isn't present")
+        return None
     frames = [entry & FRAME_MASK for entry in entries]
     if mode:
         first = block * pages
