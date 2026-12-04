@@ -47,7 +47,8 @@ during each window's holds, and for a minute at a time while a block waits.
 - root (frame numbers in pagemap, `mlock`, memory block state changes)
 - `CONFIG_MEMORY_HOTPLUG`, for `/sys/devices/system/memory`, which even `--no-claim` reads
 - `CONFIG_MEMORY_HOTREMOVE` to claim blocks; without it, only the unclaimed fallback works
-- `CONFIG_MEMORY_FAILURE` to retire a failing frame; without it, flipscan only reports it
+- `CONFIG_MEMORY_FAILURE`, and `vm.enable_soft_offline` left at 1, to retire a failing frame;
+  without them, flipscan only reports it
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
 - one NUMA node; on several, the window is not steered to the claimed block's node
 - resctrl memory bandwidth monitoring (`CONFIG_X86_CPU_RESCTRL`; AMD Zen 2 and later, Intel
@@ -75,7 +76,7 @@ On NixOS, import `docs/flipscan.nix` instead.
 | `--idle-traffic MB/S` | 2000 | the machine is idle while DRAM traffic stays under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while CPU use stays under this |
 | `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
-| `--no-claim` | | never offline blocks; test free frames only |
+| `--no-claim` | | don't claim blocks; test free frames only (at start, a claim that a killed flipscan left is still undone) |
 | `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
 
 It sets its own `oom_score_adj` to 1000 and nice level to 19. It writes and compares a window
@@ -117,9 +118,8 @@ Flips that recur at one address point at a bad cell. Single flips scattered over
 addresses point at unstable settings (timings, voltage, temperature), which retiring frames
 doesn't fix.
 
-Two kernel parameters help: `memtest=N` (with `CONFIG_MEMTEST`) tests free memory with N
-patterns at boot and reserves what fails, and `movablecore=SIZE` puts SIZE of RAM in
-ZONE_MOVABLE, which holds no kernel data, so its blocks can be claimed in every pass.
+The kernel parameter `memtest=N` (with `CONFIG_MEMTEST`) makes the kernel test free memory at
+boot in N passes, each with another pattern, and reserve what fails.
 
 ## Side effects
 
