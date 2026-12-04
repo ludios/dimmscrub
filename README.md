@@ -1,6 +1,6 @@
 # flipscan
 
-Background scanner that tests physical RAM on Loinux and reports bits that unexpectedly flipped. More important for machines without ECC, but intended to be run everywhere.
+Background scanner that tests physical RAM on Linux and reports bits that unexpectedly flipped. More important for machines without ECC, but intended to be run everywhere.
 
 (Where ECC works, the memory controller corrects a wrong bit on its way to flipscan, so flipscan's own log rarely shows a flip; "On a machine with ECC" says where to look instead.)
 
