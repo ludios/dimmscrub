@@ -97,8 +97,15 @@ fn set_alarm(seconds: libc::time_t) {
 
 /// Handle termination and alarm signals without SA_RESTART, so that a blocked write to a
 /// memory block's state file returns EINTR and `set_state` gets to decide whether to go on.
+/// A termination signal that our parent made us ignore (as nohup does with SIGHUP) stays ignored.
 fn install_signal_handlers() {
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGALRM] {
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        let status = unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) };
+        assert_eq!(status, 0, "sigaction({signal}) failed");
+        if signal != libc::SIGALRM && old.sa_sigaction == libc::SIG_IGN {
+            continue;
+        }
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
         let status = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
