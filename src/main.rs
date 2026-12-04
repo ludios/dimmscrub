@@ -545,6 +545,9 @@ struct Flip {
 /// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM.
 #[cfg(target_arch = "x86_64")]
 fn evict_from_cache(start: *const u8, bytes: usize) {
+    // A non-temporal store isn't ordered before a later clflush of its line without a fence, and
+    // a store that went to a cached line could otherwise stay in the cache.
+    unsafe { std::arch::x86_64::_mm_mfence() };
     for offset in (0..bytes).step_by(CACHE_LINE) {
         unsafe { std::arch::x86_64::_mm_clflush(start.add(offset)) };
     }
@@ -556,7 +559,8 @@ fn evict_from_cache(start: *const u8, bytes: usize) {
 fn evict_from_cache(_start: *const u8, _bytes: usize) {}
 
 /// Store `value` in `word` without first reading the word's cache line from DRAM, as a normal
-/// store would. `evict_from_cache` makes sure that the value has reached the DIMM.
+/// store to a line that isn't cached would. `evict_from_cache` makes sure that the value has
+/// reached the DIMM. `word` must be valid for writes and aligned to 8 bytes.
 #[cfg(target_arch = "x86_64")]
 unsafe fn store(word: *mut u64, value: u64) {
     unsafe { std::arch::x86_64::_mm_stream_si64(word.cast(), value as i64) };
