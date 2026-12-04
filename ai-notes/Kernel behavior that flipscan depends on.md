@@ -5,7 +5,7 @@ Checked against Linux 6.18 source on 2026-12-04 (with reviews by GPT-6 Pro, Astr
 - Soft-offlining moves whatever a frame holds elsewhere (or takes a free frame off the free lists) and poisons the frame until reboot. flipscan uses `/sys/devices/system/memory/soft_offline_page`, which takes a physical byte address, after it has freed the window and undone the claim; `madvise(MADV_SOFT_OFFLINE)` would look the page up again itself, and may find a new frame if compaction moved the page. Either needs CAP_SYS_ADMIN and `CONFIG_MEMORY_FAILURE` (without it, the sysfs file is missing), and fails with EOPNOTSUPP when `vm.enable_soft_offline` is 0 (6.11+).
 - `unpoison_memory()` (debugfs `hwpoison/unpoison-pfn`, module hwpoison_inject) undoes soft-offlining, unless a real hardware memory failure has happened since boot. tests/vm/poison.py uses it.
 - `offline_pages()` checks `signal_pending()`, returns EINTR, and puts the block back online (the pages it moved stay moved). `lock_device_hotplug_sysfs()` calls `restart_syscall()`, which restarts the write regardless of SA_RESTART, so one SIGALRM can be swallowed; hence the repeating timer.
-- `online_kernel` puts a block in the lowest zone whose span intersects it, or else in Normal (`default_kernel_zone_for_pfn()`); offlining the first or last block of DMA32 shrinks DMA32's span (`shrink_zone_span()`).
+- `online_kernel` puts a block in the lowest zone of the block's own node whose span intersects it, or else in Normal (`default_kernel_zone_for_pfn()`); offlining the first or last block of DMA32 shrinks DMA32's span (`shrink_zone_span()`).
 - A claim steers the window only while the claimed block is ZONE_MOVABLE's only free memory: online_movable frees the block's pages to the tail of the free lists (`__free_pages_core()` with FPI_TO_TAIL), so other free Movable frames are handed out first. So flipscan must not leave blocks in Movable, and `movablecore=` doesn't help it.
 - Offlining dissolves free hugetlb pages in the block and lowers the pool size (`dissolve_free_hugetlb_folio()`: `max_huge_pages--`).
 - A failed offline makes `set_migratetype_isolate()` dump the unmovable page (about 6 kernel log lines).
@@ -21,4 +21,4 @@ Ideas from those reviews that aren't done:
 - backing off from blocks that fail to be claimed, instead of retrying (and dumping a page) every pass;
 - an exit status that tells systemd's RestartPreventExitStatus a permanent error from a transient one;
 - DIMM temperature (spd5118 hwmon) in FLIP and pass lines;
-- `mbind()` to steer the window to the claimed block's NUMA node.
+- support for several NUMA nodes: see "What a two-node VM showed.md", which also says what `mbind()` can't fix.
