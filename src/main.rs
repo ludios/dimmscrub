@@ -426,10 +426,12 @@ impl Claim {
         if poisoned(block)? {
             return Err(invalid("block has a retired frame, which keeps the kernel from onlining it again after an offline".to_string()));
         }
-        // A crash must not leave half a record, so write all of it before it gets its name.
+        // A crash must not leave half a record, so write all of it before it gets its name. Unlike
+        // rename, link fails if a record exists already (another claim that isn't undone yet).
         let temporary = format!("{CLAIM_FILE}.new");
         fs::write(&temporary, format!("{} {zone}", block.index))?;
-        fs::rename(&temporary, CLAIM_FILE)?;
+        fs::hard_link(&temporary, CLAIM_FILE)?;
+        fs::remove_file(&temporary)?;
         let claim = Claim { block, zone };
         block.set_state("offline", true)?;
         block.set_state("online_movable", false)?;
