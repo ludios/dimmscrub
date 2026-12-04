@@ -210,12 +210,20 @@ fn calm(config: &Config, extra: u64) -> bool {
 }
 
 /// Mount resctrl unless it is mounted already, so that `dram_traffic` can read the CPU's memory
-/// bandwidth counters. Where the kernel or CPU has no resctrl at all, the mount fails and nothing
-/// changes; where the CPU has resctrl without those counters, it stays mounted all the same.
-fn mount_resctrl() {
-    if !Path::new(RESCTRL).join("info").exists() {
-        unsafe { libc::mount(c"resctrl".as_ptr(), c"/sys/fs/resctrl".as_ptr(), c"resctrl".as_ptr(), 0, std::ptr::null()) };
+/// bandwidth counters. Where the kernel or CPU has no resctrl at all, nothing changes; where the
+/// CPU has resctrl without those counters, it stays mounted all the same. Returns an error if
+/// the mount failed.
+fn mount_resctrl() -> io::Result<()> {
+    let root = Path::new(RESCTRL);
+    // The kernel makes the mount point only where both it and the CPU have resctrl.
+    if !root.exists() || root.join("info").exists() {
+        return Ok(());
     }
+    let status = unsafe { libc::mount(c"resctrl".as_ptr(), c"/sys/fs/resctrl".as_ptr(), c"resctrl".as_ptr(), 0, std::ptr::null()) };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Bytes moved so far between DRAM and the L3 caches on behalf of the tasks in resctrl's default
@@ -1476,7 +1484,9 @@ fn start(config: &Config) -> io::Result<()> {
     recover()?;
     // If pagemap hides frame numbers, or mlock fails, find out before moving anyone's pages.
     Window::new(PAGE)?.frames(0, 1)?;
-    mount_resctrl();
+    if let Err(error) = mount_resctrl() {
+        log(WARNING, &format!("could not mount resctrl on {RESCTRL}: {error}"));
+    }
     if dram_traffic().is_some() {
         log(INFO, &format!("the machine counts as idle while DRAM traffic stays under {} MB/s", config.idle_traffic / 1e6));
     } else {
