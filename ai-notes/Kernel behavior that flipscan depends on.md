@@ -1,11 +1,12 @@
 Checked against Linux 6.18 source on 2026-12-04 (with reviews by GPT-6 Pro, Astra 6.2 and Fable 5.2).
 
-- mlock doesn't pin a page to its frame: compaction moves mlocked pages while `vm.compact_unevictable_allowed` is 1, the default (`isolate_migratepages()`, mm/compaction.c). While a page moves, pagemap shows it without the present bit (`pte_to_pagemap_entry()`).
+- mlock doesn't pin a page to its frame: compaction moves mlocked pages while `vm.compact_unevictable_allowed` is 1, the default except on PREEMPT_RT (`isolate_migratepages()`, mm/compaction.c). While a page moves, pagemap shows it without the present bit (`pte_to_pagemap_entry()`).
 - A block with a poisoned (retired) frame can be offlined, but `memory_block_online()` (drivers/base/memory.c) then refuses to online it with EHWPOISON, since 6.2. So flipscan never claims such a block, and leaves a claimed one where it is.
 - `madvise(MADV_SOFT_OFFLINE)` needs CAP_SYS_ADMIN; it's EINVAL without `CONFIG_MEMORY_FAILURE`, and EOPNOTSUPP when `vm.enable_soft_offline` is 0 (6.11+). It migrates the page and poisons the old frame until reboot.
 - `unpoison_memory()` (debugfs `hwpoison/unpoison-pfn`, module hwpoison_inject) undoes soft-offlining, unless a real hardware memory failure has happened since boot. tests/vm/poison.py uses it.
 - `offline_pages()` checks `signal_pending()`, returns EINTR, and puts the block back online (the pages it moved stay moved). `lock_device_hotplug_sysfs()` calls `restart_syscall()`, which restarts the write regardless of SA_RESTART, so one SIGALRM can be swallowed; hence the repeating timer.
-- `online_kernel` puts a block in the lowest zone whose span covers it (`default_kernel_zone_for_pfn()`); offlining the last block of DMA32 shrinks DMA32's span.
+- `online_kernel` puts a block in the lowest zone whose span intersects it, or else in Normal (`default_kernel_zone_for_pfn()`); offlining the first or last block of DMA32 shrinks DMA32's span (`shrink_zone_span()`).
+- A claim steers the window only while the claimed block is ZONE_MOVABLE's only free memory: online_movable frees the block's pages to the tail of the free lists (`__free_pages_core()` with FPI_TO_TAIL), so other free Movable frames are handed out first. So flipscan must not leave blocks in Movable, and `movablecore=` doesn't help it.
 - Offlining dissolves free hugetlb pages in the block and lowers the pool size (`dissolve_free_hugetlb_folio()`: `max_huge_pages--`).
 - A failed offline makes `set_migratetype_isolate()` dump the unmovable page (about 6 kernel log lines).
 - Memory controllers XOR data with an address-dependent keystream, so 0xAA/0x55 don't make a checkerboard of charge; a pattern and its complement still put both values in every cell.
