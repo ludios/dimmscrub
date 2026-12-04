@@ -18,8 +18,9 @@ Blocks holding kernel data cannot be offlined. The last block of zone DMA32 (or 
 claimed, because `online_kernel` would return it to zone Normal instead. No block is claimed
 while a hugetlb pool has free huge pages, because an offline would dissolve the ones in the
 block and shrink the pool. For those blocks, the window is allocated without a claim and
-tests whichever free frames the kernel hands out; on an idle machine these are mostly the
-same frames every time. Each pass logs how much of RAM was actually tested.
+tests whichever free frames the kernel hands out. These are mostly the same frames every
+time, so a window is freed without a test when fewer than half of its frames are new in this
+pass. Each pass logs how much of RAM was actually tested.
 
 Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
 (128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more).

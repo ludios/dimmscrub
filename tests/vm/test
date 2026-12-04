@@ -88,6 +88,8 @@ test_no_claim() {
     log=$(guest "dmesg -C; $flipscan --passes 1 --hold 0 --no-claim 2>&1; dmesg")
     grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "no coverage line in: $log"
     ! grep -qE ': claimed, |not claimed|zonelists' <<< "$log" || fail "a block was claimed: $log"
+    # Each unclaimed window gets mostly the frames that the one before it freed.
+    grep -q ': unclaimed, skipped: ' <<< "$log" || fail "no unclaimed window was skipped: $log"
     [[ $(layout) == "$before" ]] || fail "blocks changed: $(layout)"
 }
 

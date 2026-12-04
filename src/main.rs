@@ -589,6 +589,10 @@ impl Coverage {
         self.bits[slot] |= 1 << (frame % 64);
     }
 
+    fn has(&self, frame: u64) -> bool {
+        self.bits.get((frame / 64) as usize).is_some_and(|bits| bits & 1 << (frame % 64) != 0)
+    }
+
     fn frames(&self) -> u64 {
         self.bits.iter().map(|bits| u64::from(bits.count_ones())).sum()
     }
@@ -635,6 +639,14 @@ impl Scanner<'_> {
         let claim = self.claim(block);
         let mut window = Window::new(self.block_bytes as usize)?;
         let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
+        // An unclaimed window gets mostly the same free frames as the one before it.
+        if claim.is_none() {
+            let new = frames.iter().filter(|&&frame| !self.coverage.has(frame)).count();
+            if new < frames.len() / 2 {
+                log(DEBUG, &format!("block {}: unclaimed, skipped: only {new}/{} frames are new in this pass", block.index, frames.len()));
+                return Ok(());
+            }
+        }
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
         let (flips, held) = scan(&mut window, &frames, self.config, inject);
@@ -811,5 +823,6 @@ mod tests {
             coverage.mark(frame);
         }
         assert_eq!(coverage.frames(), 3);
+        assert!(coverage.has(64) && !coverage.has(65) && !coverage.has(1 << 30));
     }
 }
