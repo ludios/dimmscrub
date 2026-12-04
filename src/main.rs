@@ -281,7 +281,8 @@ struct Progress {
 }
 
 impl Progress {
-    /// What `save` last stored in `file`; or, without that, a pass that starts now.
+    /// What `save` last stored in `file`; without that (no `file`, no such file, or a damaged
+    /// one), a pass that starts now.
     fn load(file: Option<&Path>) -> Progress {
         let fresh = Progress { started: SystemTime::now(), next: 0 };
         let Some(file) = file else {
@@ -295,12 +296,15 @@ impl Progress {
                 return fresh;
             }
         };
-        let fields = text.trim().split_once(' ').and_then(|(started, next)| Some((started.parse().ok()?, next.parse().ok()?)));
-        let Some((started, next)) = fields else {
-            log(WARNING, &format!("{}: {text:?}; starting a new pass", file.display()));
-            return fresh;
+        let fields: Option<Vec<u64>> = text.split_whitespace().map(|field| field.parse().ok()).collect();
+        let progress = match fields.as_deref() {
+            Some(&[started, next]) => UNIX_EPOCH.checked_add(Duration::from_secs(started)).map(|started| Progress { started, next }),
+            _ => None,
         };
-        Progress { started: UNIX_EPOCH + Duration::from_secs(started), next }
+        progress.unwrap_or_else(|| {
+            log(WARNING, &format!("{}: {text:?} isn't a start time and a block; starting a new pass", file.display()));
+            fresh
+        })
     }
 
     /// Store this in `file`, if there is one, as the start time in seconds since 1970 and `next`.
@@ -309,8 +313,11 @@ impl Progress {
             return;
         };
         let started = self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        if let Err(error) = fs::write(file, format!("{started} {}\n", self.next)) {
-            log(WARNING, &format!("{}: {error}", file.display()));
+        // A crash must not leave half a file, so write all of it before it gets its name.
+        let temporary = file.with_extension("new");
+        let result = fs::write(&temporary, format!("{started} {}\n", self.next)).and_then(|()| fs::rename(&temporary, file));
+        if let Err(error) = result {
+            log(WARNING, &format!("{}: progress not saved: {error}", file.display()));
         }
     }
 }
@@ -1132,6 +1139,14 @@ fn lock() -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Where to keep `Progress`: in the first of the directories that systemd's StateDirectory= gives
+/// us (it joins them with ':'), if any.
+fn progress_file() -> Option<PathBuf> {
+    let directories = std::env::var("STATE_DIRECTORY").ok()?;
+    let first = directories.split(':').next().filter(|first| !first.is_empty())?;
+    Some(Path::new(first).join("progress"))
+}
+
 /// Undo any claim left behind, then scan until stopped or `config.passes` is reached.
 fn start(config: &Config) -> io::Result<()> {
     let _lock = lock()?;
@@ -1151,8 +1166,7 @@ fn start(config: &Config) -> io::Result<()> {
         claimed: 0,
         flips: 0,
         seed: 0,
-        // systemd's StateDirectory= sets this.
-        progress_file: std::env::var_os("STATE_DIRECTORY").map(|directory| PathBuf::from(directory).join("progress")),
+        progress_file: progress_file(),
         inject: config.inject,
         idle: false,
         stubborn: BTreeSet::new(),
@@ -1248,8 +1262,10 @@ mod tests {
         let progress = Progress { started: UNIX_EPOCH + Duration::from_secs(1_800_000_000), next: 17 };
         progress.save(Some(&file));
         assert_eq!(Progress::load(Some(&file)), progress);
-        fs::write(&file, "17").unwrap();
-        assert_eq!(Progress::load(Some(&file)).next, 0, "a damaged file starts a new pass");
+        for damaged in ["17", "1 2 3", "1 x", "18446744073709551615 17"] {
+            fs::write(&file, damaged).unwrap();
+            assert_eq!(Progress::load(Some(&file)).next, 0, "{damaged:?} starts a new pass");
+        }
         fs::remove_file(&file).unwrap();
         assert_eq!(Progress::load(Some(&file)).next, 0);
     }
