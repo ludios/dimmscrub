@@ -56,7 +56,9 @@ On NixOS, import `docs/flipscan.nix` instead.
 | `--no-claim` | | never offline blocks; test free frames only |
 | `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
 
-It sets its own `oom_score_adj` to 1000 and nice level to 19. It starts a window only when
+It sets its own `oom_score_adj` to 1000 and nice level to 19. It writes and compares a window
+at 512 MiB/s, so that other programs keep nearly all of the memory bandwidth; a 2 GiB block
+thus takes 16 s of this on top of its holds. It starts a window only when
 that leaves a tenth of RAM available, and drops the window if availability falls below a
 tenth during the wait.
 

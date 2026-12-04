@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,11 @@ use std::time::{Duration, Instant};
 const PAGE: usize = 4096;
 const WORD: usize = 8;
 const CACHE_LINE: usize = 64;
+/// The most bytes per second that filling or comparing a window may go through, so that other
+/// programs keep nearly all of the memory bandwidth.
+const PACE: f64 = 512.0 * 1024.0 * 1024.0;
+/// Bytes of a window filled or compared between pauses that keep to PACE.
+const CHUNK: usize = 256 * 1024;
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
 /// Names the block we have claimed, so that a later run can undo a claim we died holding.
 const CLAIM_FILE: &str = "/run/flipscan.claim";
@@ -454,12 +460,26 @@ impl Window {
         Ok(frames)
     }
 
+    /// Run `work` on each CHUNK of the window's words in turn, at PACE.
+    fn paced(&self, mut work: impl FnMut(Range<usize>)) {
+        let started = Instant::now();
+        for first in (0..self.words).step_by(CHUNK / WORD) {
+            let words = first..self.words.min(first + CHUNK / WORD);
+            let due = started + Duration::from_secs_f64((words.end * WORD) as f64 / PACE);
+            work(words);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+    }
+
     /// Store `pattern` in every word and make sure it reaches the DIMM.
     fn fill(&mut self, pattern: Pattern) {
-        for index in 0..self.words {
-            unsafe { self.start.add(index).write(pattern.word(index)) };
-        }
-        evict_from_cache(self.start.cast(), self.bytes());
+        let start = self.start;
+        self.paced(|words| {
+            for index in words.clone() {
+                unsafe { start.add(index).write(pattern.word(index)) };
+            }
+            evict_from_cache(unsafe { start.add(words.start) }.cast(), words.len() * WORD);
+        });
     }
 
     /// Ask the kernel to move page `page` to another frame, and never to use its current frame
@@ -484,20 +504,24 @@ impl Window {
     fn compare(&self, pattern: Pattern, limit: usize) -> (Vec<Flip>, usize) {
         let mut flips = Vec::new();
         let mut count = 0;
-        for word in 0..self.words {
-            let pointer = unsafe { self.start.add(word) };
-            let found = unsafe { pointer.read_volatile() };
-            if found == pattern.word(word) {
-                continue;
+        // Flushing what has been compared would cost as much DRAM bandwidth again, while at PACE
+        // the window pushes almost nothing that other programs use out of the caches.
+        self.paced(|words| {
+            for word in words {
+                let pointer = unsafe { self.start.add(word) };
+                let found = unsafe { pointer.read_volatile() };
+                if found == pattern.word(word) {
+                    continue;
+                }
+                count += 1;
+                if flips.len() < limit {
+                    // The first read left the line in the cache.
+                    evict_from_cache(pointer.cast(), WORD);
+                    let reread = unsafe { pointer.read_volatile() };
+                    flips.push(Flip { word, pattern, found, reread });
+                }
             }
-            count += 1;
-            if flips.len() < limit {
-                // The first read left the line in the cache.
-                evict_from_cache(pointer.cast(), WORD);
-                let reread = unsafe { pointer.read_volatile() };
-                flips.push(Flip { word, pattern, found, reread });
-            }
-        }
+        });
         (flips, count)
     }
 }
@@ -849,6 +873,16 @@ mod tests {
     fn seeds_change_every_word() {
         let [one, two] = [1, 2].map(|seed| Pattern::pair(seed)[0]);
         assert!((0..1000).all(|index| one.word(index) != two.word(index)));
+    }
+
+    #[test]
+    fn filling_and_comparing_keep_to_the_pace() {
+        let mut window = Window::new(1 << 20).unwrap();
+        let pattern = Pattern::pair(12345)[0];
+        let started = Instant::now();
+        window.fill(pattern);
+        assert_eq!(window.compare(pattern, 1).1, 0);
+        assert!(started.elapsed().as_secs_f64() >= 2.0 * window.bytes() as f64 / PACE);
     }
 
     #[test]
