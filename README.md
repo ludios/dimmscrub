@@ -25,7 +25,8 @@ time, so a window is freed without a test when fewer than half of its frames are
 pass. Each pass logs how much of RAM was actually tested.
 
 Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
-(128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more).
+(128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more). The files
+for `flipscan watch` take a few MiB more (see Side effects).
 
 ## When it scans
 
@@ -110,7 +111,7 @@ tenth during the wait.
     flipscan watch      # what the running flipscan is doing, drawn anew every second; q quits
     flipscan status     # the same picture, printed once
 
-Neither needs root. This is the test VM, 54 s into a pass with `--hold 3`:
+Neither needs root. This is the test VM, 54 s into a pass with `--hold 3 --within 0`:
 
     flipscan on flipscan-vm
     24 memory blocks of 128 MiB; each cell is 8 MiB of physical RAM
@@ -120,15 +121,15 @@ Neither needs root. This is the test VM, 54 s into a pass with `--hold 3`:
        0x60000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
       0x100000000 ░░░░░░░░░░░░░░░░hhh░▒░▒hhhhhh░▒░░░░▒▒hhh█████████████h░░░░░░░░░░
       0x120000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░▒░░░░░▒
-    █ ▓ ▒ tested: all of the cell, half or more, less   W being written   H held
-    R being compared   w h r the same, in under half of the cell
-    : the block in turn   ░ not reached yet   x not tested   B flip
     Now      block 9 at 0x48000000: holding pattern 1 of 2 in its frames; 1 s left
     Pass     1, started Fri 13:58 (54 s ago); 9 of 24 blocks visited, 6 claimed
     Tested   884 MiB of 2.8 GiB (30%), at 58.0 GiB/h
     Done     about Fri 14:00 (in 89 s) at this pass's pace so far
     Machine  idle when last watched: 0.0% of CPU time busy (idle below 5%)
     Flips    none since the scanner started
+    █ ▓ ▒ tested: all of the cell, half or more, less   W being written   H held
+    R being compared   w h r the same, in under half of the cell
+    : the block in turn   ░ not reached yet   x not tested   B flip
 
 The map is physical RAM in address order, one memory block after another. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
 
@@ -140,7 +141,7 @@ The map is physical RAM in address order, one memory block after another. Each r
 - `x`: the pass visited the cell's block and didn't test these frames. Mostly, these are blocks that couldn't be claimed.
 - `░`: the pass hasn't reached the cell's block yet.
 
-"Done" extrapolates from the blocks that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; the deadline is `--within` after the pass's start. "Machine" is what flipscan measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
+"Done" extrapolates from the blocks that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what flipscan measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
 
 ## When it finds something
 
@@ -206,9 +207,9 @@ A flip that flipscan itself reports, and that its second read confirms, is a rea
 - If resctrl isn't mounted, flipscan mounts it on `/sys/fs/resctrl` wherever the kernel and
   CPU support it, even without bandwidth counters, and leaves it mounted with the default
   options. Something that wants other options must then remount it.
-- Only one flipscan runs at a time: a second one exits, because the first one holds a lock on
+- Only one flipscan scans at a time: a second one exits, because the first one holds a lock on
   `/run/flipscan.lock`.
-- For `flipscan watch`, flipscan keeps three files that everyone may read: `/run/flipscan.status` (text, a line for each field), and `/run/flipscan.tested` and `/run/flipscan.window` (one bit for each 4 KiB frame of the physical address space, so 2 MiB each on a machine with 64 GiB).
+- For `flipscan watch`, flipscan keeps three files that everyone may read: `/run/flipscan.status` (text, a line for each field; it has the physical addresses of flips), and `/run/flipscan.tested` and `/run/flipscan.window` (one bit for each 4 KiB frame of the physical address space, up to the highest frame marked: about 2 MiB each on a machine with 64 GiB).
 
 ## Testing
 

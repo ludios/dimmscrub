@@ -40,6 +40,8 @@ struct Row {
 }
 
 impl Row {
+    /// An empty line with room for `width` characters; `terminal` says whether it goes to a
+    /// terminal.
     fn new(width: usize, terminal: bool) -> Row {
         Row { text: String::new(), room: width, terminal, style: PLAIN }
     }
@@ -64,7 +66,7 @@ impl Row {
         if self.style != PLAIN {
             self.text += "\x1b[m";
         }
-        // A full line needs no clearing, and a terminal may take it for clearing the last column.
+        // A full line doesn't need clearing, and after one, a terminal may clear its last column.
         if self.terminal && self.room > 0 {
             self.text += "\x1b[K";
         }
@@ -147,6 +149,8 @@ struct Seen {
     /// What the scanner last published; None if that is nothing, or nothing that this version
     /// of flipscan can read.
     status: Option<Status>,
+    /// Whether the scanner has published a status that this version of flipscan can't read.
+    foreign: bool,
     /// Whether the scanner that published `status` is still running.
     running: bool,
     /// The frames tested so far in the pass that `status` tells of.
@@ -156,12 +160,16 @@ struct Seen {
 }
 
 impl Seen {
+    /// What the scanner has published, and the machine's memory blocks. Fails only where the
+    /// kernel doesn't tell of memory blocks, or of its host name; whatever the scanner hasn't
+    /// published is taken as empty.
     fn read() -> io::Result<Seen> {
         // Read before the frames, which the scanner writes first: frames older than the status
         // could show a window in the step of the next one.
-        let status = fs::read_to_string(STATUS_FILE).ok().and_then(|text| Status::parse(&text));
+        let text = fs::read_to_string(STATUS_FILE).ok();
+        let status = text.as_deref().and_then(Status::parse);
         // Not by a try at LOCK_FILE: a scanner that starts just then would find it locked, and exit.
-        let running = status.as_ref().is_some_and(|status| alive(status.pid));
+        let running = status.as_ref().is_some_and(|status| status.step != Step::Stopped && alive(status.pid));
         let frames = |file: &str| Coverage::from_bytes(&fs::read(file).unwrap_or_default());
         Ok(Seen {
             host: read_trimmed("/proc/sys/kernel/hostname")?,
@@ -169,6 +177,7 @@ impl Seen {
             block_frames: block_size()? / PAGE as u64,
             blocks: all_blocks()?.iter().map(|block| block.index).collect(),
             total: meminfo("MemTotal"),
+            foreign: text.is_some() && status.is_none(),
             status,
             running,
             tested: frames(TESTED_FILE),
@@ -204,7 +213,9 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
     let Some(status) = &seen.status else {
         return ('░', DIM);
     };
+    // A scanner that has gone has left what it tested, and nothing in RAM.
     let scanning = match status.step {
+        _ if !seen.running => None,
         Step::Writing => Some(('W', 'w', YELLOW)),
         Step::Holding => Some(('H', 'h', CYAN)),
         Step::Comparing => Some(('R', 'r', MAGENTA)),
@@ -230,7 +241,7 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
             in_window += seen.window.count(first..end);
         }
         flipped |= status.flip_addresses.iter().any(|address| (first..end).contains(&(address / PAGE as u64)));
-        in_turn |= block == status.next && status.step != Step::Resting;
+        in_turn |= block == status.next && status.step != Step::Resting && seen.running;
     }
     if flipped {
         return ('B', ALARM);
@@ -264,6 +275,8 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     let ahead = |time: SystemTime| time.duration_since(now).ok().filter(|left| !left.is_zero());
     let ago = |time: SystemTime| span(now.duration_since(time).unwrap_or_default());
     let resting = status.step == Step::Resting;
+    // The scanner isn't at the pass any more, or not for now; then `status.since` says since when.
+    let halted = resting || status.step == Step::Stopped;
     let mut facts = Vec::new();
 
     let block = format!("block {} at {:#x}", status.next, status.next * seen.block_frames * PAGE as u64);
@@ -276,16 +289,18 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         Step::Writing => format!("{block}: writing pattern {} of 2 to {window}", status.pattern),
         Step::Holding => format!("{block}: holding pattern {} of 2 in {window}", status.pattern),
         Step::Comparing => format!("{block}: comparing {window} with pattern {} of 2", status.pattern),
-        Step::Releasing => format!("{block}: freeing the window and giving the block back"),
+        Step::Releasing => format!("{block}: freeing the window{}", if status.window_claimed { " and giving the block back" } else { "" }),
+        Step::Stopped => "stopped".to_string(),
     };
-    if let Some(until) = status.until {
-        if let Some(left) = ahead(until) {
-            doing += &match status.step {
-                Step::Resting => format!("; the next pass starts {} (in {})", clock(until), span(left)),
-                Step::AwaitingIdle => format!("; it is scanned {} (in {}) even if the machine stays busy", clock(until), span(left)),
-                _ => format!("; {} left", span(left)),
-            };
-        }
+    if !seen.running {
+        // Whatever step a scanner was at when it was killed, it isn't at it now.
+        doing = "the scanner isn't running".to_string();
+    } else if let Some((until, left)) = status.until.and_then(|until| Some((until, ahead(until)?))) {
+        doing += &match status.step {
+            Step::Resting => format!("; the next pass starts {} (in {})", clock(until), span(left)),
+            Step::AwaitingIdle => format!("; it stops waiting for that {} (in {})", clock(until), span(left)),
+            _ => format!("; {} left", span(left)),
+        };
     }
     facts.push(("Now", PLAIN, doing));
 
@@ -304,14 +319,14 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
 
     let bytes = seen.tested.frames() * PAGE as u64;
     let mut tested = format!("{} of {} ({}%)", size(bytes), size(seen.total), bytes * 100 / seen.total.max(1));
-    // How long this scanner has been at the pass.
-    let counted = if resting { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
-    if bytes > 0 && counted >= Duration::from_secs(1) {
+    // How long this scanner has been at the pass, which a scanner that was killed leaves unknown.
+    let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
+    if bytes > 0 && counted >= Duration::from_secs(1) && (halted || seen.running) {
         tested += &format!(", at {}/h", size((bytes as f64 * 3600.0 / counted.as_secs_f64()) as u64));
     }
     facts.push(("Tested", PLAIN, tested));
 
-    if status.pass > 0 && !resting {
+    if status.pass > 0 && !halted && seen.running {
         let mut done = "not known before the first block is visited".to_string();
         if status.visited > 0 {
             let left = counted.mul_f64(status.blocks.saturating_sub(status.visited) as f64 / status.visited as f64);
@@ -350,23 +365,16 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
     let mut title = row();
     title.put(BOLD, "flipscan");
     title.put(PLAIN, &format!(" on {}", seen.host));
-    if seen.status.is_none() {
+    if seen.foreign {
+        title.put(RED, "  can't read what the scanner published: is it another version?");
+    } else if seen.status.is_none() {
         title.put(RED, "  hasn't published anything: is the scanner running?");
     } else if !seen.running {
         title.put(RED, "  isn't running: this is what the scanner last published");
     }
 
-    let mut below = vec![row()];
-    for (characters, style, meaning) in legend(seen.status.as_ref().is_some_and(|status| status.first > 0)) {
-        let meaning = format!(" {meaning}   ");
-        let length = characters.chars().count() + meaning.chars().count();
-        if below.last().is_some_and(|last| last.room < length && last.room < width) {
-            below.push(row());
-        }
-        let last = below.last_mut().expect("starts with a row");
-        last.put(style, characters);
-        last.put(PLAIN, &meaning);
-    }
+    // The legend comes last: on a terminal too short for everything, it is what gets cut off.
+    let mut below = Vec::new();
     for (label, style, text) in facts(seen, now) {
         for (number, line) in wrap(&text, width.saturating_sub(LABEL)).iter().enumerate() {
             let mut fact = row();
@@ -374,6 +382,20 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
             fact.put(style, line);
             below.push(fact);
         }
+    }
+    below.push(row());
+    for (characters, style, meaning) in legend(seen.status.as_ref().is_some_and(|status| status.first > 0)) {
+        let length = characters.chars().count() + 1 + meaning.chars().count();
+        // An entry that doesn't fit after the row's other entries begins a row.
+        if below.last().is_some_and(|last| last.room < width && last.room < 3 + length) {
+            below.push(row());
+        }
+        let last = below.last_mut().expect("the legend's first row is there");
+        if last.room < width {
+            last.put(PLAIN, "   ");
+        }
+        last.put(style, characters);
+        last.put(PLAIN, &format!(" {meaning}"));
     }
 
     // The map gets the rows that the title, its own caption and the lines below it leave. Each
@@ -408,7 +430,8 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
     lines
 }
 
-/// The terminal's width and height in characters, if standard output is a terminal.
+/// The terminal's width and height in characters, if standard output is a terminal that knows
+/// its size (one behind a serial line may not).
 fn terminal_size() -> Option<(usize, usize)> {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut size) } != 0 || size.ws_col == 0 || size.ws_row == 0 {
@@ -425,7 +448,11 @@ pub fn status() -> io::Result<()> {
     let lines = draw(&Seen::read()?, width, height - 1, size.is_some(), SystemTime::now());
     let mut stdout = io::stdout().lock();
     for line in lines {
-        writeln!(stdout, "{line}")?;
+        match writeln!(stdout, "{line}") {
+            // The reader, such as `head`, has all that it wanted.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+            result => result?,
+        }
     }
     Ok(())
 }
@@ -437,9 +464,10 @@ struct Terminal {
 }
 
 impl Terminal {
+    /// Fails unless standard input and standard output are terminals.
     fn take() -> io::Result<Terminal> {
         let mut settings: libc::termios = unsafe { std::mem::zeroed() };
-        if terminal_size().is_none() || unsafe { libc::tcgetattr(0, &mut settings) } != 0 {
+        if unsafe { libc::isatty(1) } != 1 || unsafe { libc::tcgetattr(0, &mut settings) } != 0 {
             return Err(io::Error::other("watch needs a terminal; `flipscan status` prints the same picture once"));
         }
         let mut quiet = settings;
@@ -483,7 +511,8 @@ pub fn watch() -> io::Result<()> {
         let mut keys = Row::new(width, true);
         keys.put(DIM, "q quits");
         lines.push(keys.finish());
-        // Between the two ?2026 sequences, a terminal that knows them shows nothing half-drawn.
+        // Between the two ?2026 sequences, a terminal that knows them doesn't show a picture
+        // that is half drawn.
         let picture = format!("\x1b[?2026h\x1b[H{}\x1b[J\x1b[?2026l", lines.join("\r\n"));
         let mut stdout = io::stdout().lock();
         stdout.write_all(picture.as_bytes())?;
@@ -526,7 +555,7 @@ mod tests {
         for frame in [9, 16, 17, 18] {
             window.mark(frame);
         }
-        Seen { host: "host".to_string(), block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), running: true, tested, window }
+        Seen { host: "host".to_string(), block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, tested, window }
     }
 
     /// The map that `draw` makes of `seen` where `columns` by `rows` cells fit, its rows joined
@@ -559,6 +588,10 @@ mod tests {
         status.step = Step::Holding;
         assert_eq!(map(&seen, 4, 2), "██hx|H:▒░");
         assert_eq!(map(&seen, 2, 1), "hh");
+        // A scanner that has gone doesn't have a window, nor a block in turn.
+        seen.running = false;
+        assert_eq!(map(&seen, 4, 2), "██▓x|░░▒░");
+        seen.running = true;
         // Between scans, the last window doesn't show.
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingIdle;
@@ -587,6 +620,10 @@ mod tests {
         assert!(text("Done").starts_with("about ") && text("Done").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Done"));
         assert_eq!(text("Machine"), "not watched yet");
         assert_eq!(text("Flips"), "1 since the scanner started, the latest at 0x21008; see journalctl -u flipscan -p crit");
+        seen.running = false;
+        let facts = super::facts(&seen, now);
+        assert_eq!(facts[0], ("Now", PLAIN, "the scanner isn't running".to_string()));
+        assert!(facts.iter().all(|fact| fact.0 != "Done"));
     }
 
     #[test]

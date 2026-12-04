@@ -415,10 +415,12 @@ enum Step {
     Comparing,
     /// Freeing the window and undoing the claim.
     Releasing,
+    /// The scanner has ended, or is about to.
+    Stopped,
 }
 
 impl Step {
-    const ALL: [Step; 8] = [Step::Resting, Step::AwaitingIdle, Step::AwaitingMemory, Step::Preparing, Step::Writing, Step::Holding, Step::Comparing, Step::Releasing];
+    const ALL: [Step; 9] = [Step::Resting, Step::AwaitingIdle, Step::AwaitingMemory, Step::Preparing, Step::Writing, Step::Holding, Step::Comparing, Step::Releasing, Step::Stopped];
 }
 
 /// The value of the field called `name` in `fields`; None if the field is missing or isn't a `T`.
@@ -429,7 +431,8 @@ fn field<T: std::str::FromStr>(fields: &BTreeMap<&str, &str>, name: &str) -> Opt
 /// What the scanner tells viewers through STATUS_FILE.
 #[derive(Clone, Debug, PartialEq)]
 struct Status {
-    /// The scanner's process; once it's gone, the rest is old news.
+    /// The scanner's process; once it's gone, the rest is old news. A scanner that is killed
+    /// can't publish `Step::Stopped`.
     pid: u32,
     /// The pass in progress, or the last one while resting, counted from 1 since the scanner
     /// started; 0 before its first pass.
@@ -1536,7 +1539,9 @@ fn start(config: &Config) -> io::Result<()> {
         idle: false,
         stubborn: BTreeSet::new(),
     };
-    scanner.run()
+    let result = scanner.run();
+    scanner.status.begin(Step::Stopped, None);
+    result
 }
 
 fn main() {

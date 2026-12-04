@@ -1,4 +1,4 @@
-`flipscan watch` and `flipscan status` (src/watch.rs) only read `/run/flipscan.status`, `.tested` and `.window`, `/sys/devices/system/memory`, `/proc/meminfo` and `/proc/PID`, so they run safely on any machine, without root.
+`flipscan watch` and `flipscan status` (src/watch.rs) only read `/run/flipscan.status`, `.tested` and `.window`, `/sys/devices/system/memory`, `/proc/meminfo` and `/proc/sys/kernel/hostname`, and ask with `kill(PID, 0)` whether the scanner's process exists. So they run safely, without root, on this machine too (unlike the scanner).
 
 - With a real scanner: in the VM, `tests/vm/vm ssh` then `flipscan status` (docs/flipscan.nix puts the module's package on the PATH), or `/flipscan/target/debug/flipscan status` for what cargo built. Hold `target/vm/test.lock` (`flock -n target/vm/test.lock sh -c '...'`) while a scanner that you started by hand runs.
 - Without a scanner, on this machine's own memory layout: fabricate the three files, then run the viewer in a user and mount namespace with a tmpfs on /run. On NixOS that hides /run/current-system, so resolve the tools first:
@@ -6,8 +6,8 @@
 		cu=$(realpath $(command -v cp))
 		unshare -r -m sh -c "mount -t tmpfs none /run && $cu --coreutils-prog=cp /tmp/fake/* /run/ && target/debug/flipscan status"
 
-  The status file is `Status::to_text`'s lines; a bitmap is one bit per frame number (frame `8 * n + b` is bit `b` of byte `n`). A `pid` that isn't running gives the "isn't running" title.
-- `watch` needs a terminal with a size. `script -qec 'stty cols 100 rows 40; flipscan watch' /dev/null`, with `(sleep 2; printf q) |` in front, gives it one and ends it; tests/vm/test does this in `test_status`.
+  The status file is `Status::to_text`'s lines; a bitmap is one bit per frame number (frame `8 * n + b` is bit `b` of byte `n`). A bitmap's length is a multiple of 8 bytes. A `pid` that isn't running gives the "isn't running" title.
+- `watch` needs a terminal. `script -qec 'stty cols 100 rows 40; flipscan watch' /dev/null` (without the `stty`, the terminal doesn't know its size, and watch takes it for 80 by 24), with `(sleep 2; printf q) |` in front, gives it one and ends it; tests/vm/test does this in `test_status`.
 
 What a real pass in the VM showed (2026-12-04): a claimed block's first and last cells are `▓`, not `█`, because the window gets 97-99% of the block; the rest of the window shows as scattered `h` cells in other blocks. The frames that the unclaimed windows of blocks 0 and 1 tested show as `█` cells above 4 GiB.
 
