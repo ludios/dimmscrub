@@ -941,6 +941,8 @@ impl Scanner<'_> {
         self.coverage = Coverage::default();
         self.claimed = 0;
         self.seed = random();
+        // Whether the machine was idle before the rest says nothing about now.
+        self.idle = false;
         let deadline = progress.started + self.config.within;
         let blocks: Vec<Block> = online_blocks()?.into_iter().filter(|block| block.index >= progress.next).collect();
         let mut previous = SystemTime::now();
