@@ -43,7 +43,10 @@ missing or unavailable for any L3 cache or group (as for one of the two L3 cache
 9955HX in our testing), it goes by CPU time instead: the machine counts as idle while less than
 `--idle-cpu` percent of it is busy (neither idle nor waiting for IO). flipscan measures only
 while it sleeps itself, so that its own work doesn't count: over each window's holds, and over
-each minute (or less, until the block is due) that a block waits.
+each minute (or less, until the block is due) that a block waits. A hold shorter than a second
+is too short to tell whether the machine is idle, so with `--hold` under 1, each block waits
+while the machine is watched for a minute (or less, until the block is due), even if the machine
+is idle.
 
 Under systemd, `StateDirectory=flipscan` (as in `docs/flipscan.service`) gives flipscan
 `/var/lib/flipscan`, where it keeps the current pass's progress. A restart then continues the
