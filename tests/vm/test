@@ -75,7 +75,7 @@ clean_up() {
                 "online Movable" | offline*) echo "$b is still $(cat $b/state) $(cat $b/valid_zones)"; exit 1 ;;
             esac
         done
-        rm -f /run/flipscan.claim
+        rm -f /run/flipscan.claim /var/lib/flipscan/progress
     ' || fail "couldn't put the VM back the way it booted"
 }
 
@@ -299,14 +299,17 @@ test_busy() {
 # A restart continues the pass where it stopped, and after a pass, a restart keeps resting.
 test_progress() {
     local next log
-    guest 'rm -rf /tmp/state; mkdir /tmp/state'
-    guest "STATE_DIRECTORY=/tmp/state timeout 10 $flipscan --hold 1 > /dev/null 2>&1; true"
-    next=$(guest 'cut -d " " -f 2 /tmp/state/progress')
+    local state=/tmp/flipscan-test-state
+    guest "rm -rf $state; mkdir $state"
+    guest "STATE_DIRECTORY=$state timeout 10 $flipscan --hold 1 > /dev/null 2>&1; true"
+    next=$(guest "cut -d ' ' -f 2 $state/progress")
     ((next > 0)) || fail "flipscan didn't scan a block in 10 s"
-    log=$(guest "STATE_DIRECTORY=/tmp/state timeout 120 $flipscan --hold 0 --passes 1 --every 24 2>&1")
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 $flipscan --hold 0 --passes 1 --every 24 2>&1")
     grep -q "^<6>flipscan: continuing the current pass from block $next\$" <<< "$log" || fail "the pass didn't continue from block $next: $log"
+    [[ $(sed -nE 's/^<7>flipscan: block ([0-9]+): .*/\1/p' <<< "$log" | head -n 1) == "$next" ]] || fail "block $next wasn't the first one scanned: $log"
     (($(sed -nE 's/^<7>flipscan: block ([0-9]+): .*/\1/p' <<< "$log" | sort -n | head -n 1) >= next)) || fail "a block below $next was scanned again: $log"
-    log=$(guest "STATE_DIRECTORY=/tmp/state timeout 3 $flipscan --every 24 2>&1; true")
+    grep -q "counted from block $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
+    log=$(guest "STATE_DIRECTORY=$state timeout 3 $flipscan --every 24 2>&1; true")
     grep -qE '^<6>flipscan: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
 }
 
