@@ -29,8 +29,8 @@ Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_
 ## Requirements
 
 - root (frame numbers in pagemap, `mlock`, memory block state changes)
-- `CONFIG_MEMORY_HOTPLUG` and `CONFIG_MEMORY_HOTREMOVE`; without them, or with `--no-claim`,
-  only the unclaimed fallback is available
+- `CONFIG_MEMORY_HOTPLUG`, for `/sys/devices/system/memory`, which even `--no-claim` reads
+- `CONFIG_MEMORY_HOTREMOVE` to claim blocks; without it, only the unclaimed fallback works
 - `CONFIG_MEMORY_FAILURE` to retire a failing frame; without it, flipscan only reports it
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
 - one NUMA node; on several, the window is not steered to the claimed block's node
@@ -75,12 +75,35 @@ again.
 
 `--inject` takes this path too, so it retires one healthy frame until reboot.
 
+## What it can't find
+
+flipscan finds a cell that is stuck, or that loses its value between refreshes, once the
+cell's frame is in a window. Its test is gentle, so it misses much of what a memory stress
+test finds:
+
+- DDR5 chips correct one wrong bit in each 128-bit word inside the chip (on-die ECC), so a
+  weak cell stays hidden until a second one in the same word fails too.
+- Errors that need heavy memory traffic or heat, such as those of XMP/EXPO timings that are
+  too tight, show up rarely: flipscan moves little data and leaves the DIMMs cool. Check such
+  settings with a stress test.
+- Frames that the kernel itself uses (slab, page tables, the kernel image) are never tested.
+- A frame that flips while it holds someone else's data goes unseen.
+
+Flips that recur at one address point at a bad cell. Single flips scattered over many
+addresses point at unstable settings (timings, voltage, temperature), which retiring frames
+doesn't fix.
+
+Two kernel parameters help: `memtest=N` (with `CONFIG_MEMTEST`) tests free memory with N
+patterns at boot and reserves what fails, and `movablecore=SIZE` puts SIZE of RAM in
+ZONE_MOVABLE, which holds no kernel data, so its blocks can be claimed in every pass.
+
 ## Side effects
 
 - About 6 kernel log lines per claimed block ("Built 1 zonelists ..."), plus udev events.
   Each block that cannot be offlined because of a page the kernel cannot move adds a dump of
   that page ("page dumped because: unmovable page"), about 6 more lines, once per pass.
-- Other processes' pages in a block are migrated once per pass.
+- Other processes' pages in a claimed block are migrated out of it once per pass, and some
+  of them may land in a block that is claimed later in the pass.
 - If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
   next start, which reads `/run/flipscan.claim` and puts it back.
 - Only one flipscan runs at a time: a second one exits, because the first one holds a lock on
