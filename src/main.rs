@@ -878,6 +878,29 @@ impl Flip {
     }
 }
 
+/// The pages of a window that have a word which still read wrong from RAM. More than MAX_RETIRED
+/// of them point at unstable memory settings rather than at bad cells, so the pages beyond that
+/// many aren't noted.
+#[derive(Default)]
+struct BadPages {
+    /// Each page's position in the window; MAX_RETIRED + 1 of them at most.
+    pages: BTreeSet<usize>,
+}
+
+impl BadPages {
+    /// Whether there are more than MAX_RETIRED.
+    fn too_many(&self) -> bool {
+        self.pages.len() > MAX_RETIRED
+    }
+
+    /// Note the page at position `page` in the window, unless there are `too_many` already.
+    fn note(&mut self, page: usize) {
+        if !self.too_many() {
+            self.pages.insert(page);
+        }
+    }
+}
+
 /// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM.
 #[cfg(target_arch = "x86_64")]
 fn evict_from_cache(start: *const u8, bytes: usize) {
@@ -1002,9 +1025,9 @@ impl Window {
     }
 
     /// The words that no longer hold what `fill(pattern)` stored: the first `limit` of them,
-    /// and how many there are in all. Adds to `bad_pages` the index of each page with a word that
-    /// still reads wrong from RAM, until `bad_pages` holds more than MAX_RETIRED.
-    fn compare(&self, pattern: Pattern, limit: usize, bad_pages: &mut BTreeSet<usize>) -> (Vec<Flip>, usize) {
+    /// and how many there are in all. Notes in `bad_pages` each page with a word that still reads
+    /// wrong from RAM.
+    fn compare(&self, pattern: Pattern, limit: usize, bad_pages: &mut BadPages) -> (Vec<Flip>, usize) {
         let mut flips = Vec::new();
         let mut count = 0;
         // Flushing what has been compared would cost as much DRAM bandwidth again, while at PACE
@@ -1017,15 +1040,15 @@ impl Window {
                     continue;
                 }
                 count += 1;
-                let full = bad_pages.len() > MAX_RETIRED;
-                if flips.len() == limit && full {
+                // The second read is for the list of flips and for `bad_pages`.
+                if flips.len() == limit && bad_pages.too_many() {
                     continue;
                 }
                 // The first read left the line in the cache.
                 evict_from_cache(pointer.cast(), WORD);
                 let reread = unsafe { pointer.read_volatile() };
-                if reread != pattern.word(word) && !full {
-                    bad_pages.insert(word * WORD / PAGE);
+                if reread != pattern.word(word) {
+                    bad_pages.note(word * WORD / PAGE);
                 }
                 if flips.len() < limit {
                     flips.push(Flip { word, pattern, found, reread });
@@ -1070,16 +1093,15 @@ fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
     }
 }
 
-/// The frames to retire after a scan, given `bad_pages` (the pages of the window with a word that
-/// still read wrong from RAM) and the window's frame numbers `before` and `after` the scan.
-/// Logs why the frames of the other bad pages are left in use.
-fn frames_to_retire(bad_pages: &BTreeSet<usize>, before: &[u64], after: &[u64]) -> Vec<u64> {
-    if bad_pages.len() > MAX_RETIRED {
+/// The frames to retire after a scan, given the window's `bad_pages` and its frame numbers
+/// `before` and `after` the scan. Logs why the frames of the other bad pages are left in use.
+fn frames_to_retire(bad_pages: &BadPages, before: &[u64], after: &[u64]) -> Vec<u64> {
+    if bad_pages.too_many() {
         log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so none are retired"));
         return Vec::new();
     }
     let mut frames = Vec::new();
-    for &page in bad_pages {
+    for &page in &bad_pages.pages {
         if before[page] == after[page] {
             frames.push(before[page]);
         } else {
@@ -1131,9 +1153,7 @@ enum Waits {
 struct Scanned {
     /// How many words read back wrong.
     flips: usize,
-    /// The window's pages with a word that still read wrong from RAM (more than MAX_RETIRED of
-    /// them stands for at least that many).
-    bad_pages: BTreeSet<usize>,
+    bad_pages: BadPages,
     waits: Waits,
 }
 
@@ -1145,7 +1165,7 @@ struct Scanned {
 /// each wait that wasn't cut short.
 fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
     // Idle until a wait says otherwise.
-    let mut scanned = Scanned { flips: 0, bad_pages: BTreeSet::new(), waits: Waits::Idle };
+    let mut scanned = Scanned { flips: 0, bad_pages: BadPages::default(), waits: Waits::Idle };
     // How long a fill or a comparison takes at PACE.
     let paced = Duration::from_secs_f64(window.bytes() as f64 / PACE);
     for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
@@ -1701,7 +1721,7 @@ mod tests {
     fn every_pattern_notices_one_flipped_bit() {
         for pattern in Pattern::pair(12345) {
             let mut window = Window::new(4 * PAGE).unwrap();
-            let mut bad_pages = BTreeSet::new();
+            let mut bad_pages = BadPages::default();
             window.fill(pattern);
             assert_eq!(window.compare(pattern, 1, &mut bad_pages).1, 0);
             window.flip(700, 63);
@@ -1709,7 +1729,7 @@ mod tests {
             assert_eq!(count, 1);
             assert_eq!((flips[0].word, flips[0].found ^ pattern.word(700)), (700, 1 << 63));
             assert_eq!(flips[0].reread, flips[0].found);
-            assert_eq!(bad_pages, BTreeSet::from([700 * WORD / PAGE]));
+            assert_eq!(bad_pages.pages, BTreeSet::from([700 * WORD / PAGE]));
         }
     }
 
@@ -1717,7 +1737,7 @@ mod tests {
     fn compare_lists_at_most_limit_flips_but_counts_all_and_finds_their_pages() {
         let mut window = Window::new(4 * PAGE).unwrap();
         let pattern = Pattern::pair(12345)[0];
-        let mut bad_pages = BTreeSet::new();
+        let mut bad_pages = BadPages::default();
         window.fill(pattern);
         for word in [3, 400, 2000] {
             window.flip(word, 0);
@@ -1725,14 +1745,14 @@ mod tests {
         let (flips, count) = window.compare(pattern, 2, &mut bad_pages);
         assert_eq!(flips.iter().map(|flip| flip.word).collect::<Vec<_>>(), [3, 400]);
         assert_eq!(count, 3);
-        assert_eq!(bad_pages, BTreeSet::from([0, 3]));
+        assert_eq!(bad_pages.pages, BTreeSet::from([0, 3]));
     }
 
     #[test]
     fn only_frames_that_kept_their_page_are_retired() {
-        let bad_pages = BTreeSet::from([1, 3]);
+        let bad_pages = BadPages { pages: BTreeSet::from([1, 3]) };
         assert_eq!(frames_to_retire(&bad_pages, &[10, 11, 12, 13], &[10, 11, 12, 99]), [11]);
-        let too_many = (0..=MAX_RETIRED).collect();
+        let too_many = BadPages { pages: (0..=MAX_RETIRED).collect() };
         let frames: Vec<u64> = (0..=MAX_RETIRED as u64).collect();
         assert!(frames_to_retire(&too_many, &frames, &frames).is_empty());
     }
@@ -1822,7 +1842,7 @@ mod tests {
         let pattern = Pattern::pair(12345)[0];
         let started = Instant::now();
         window.fill(pattern);
-        assert_eq!(window.compare(pattern, 1, &mut BTreeSet::new()).1, 0);
+        assert_eq!(window.compare(pattern, 1, &mut BadPages::default()).1, 0);
         assert!(started.elapsed().as_secs_f64() >= 2.0 * window.bytes() as f64 / PACE);
     }
 
