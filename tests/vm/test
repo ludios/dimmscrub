@@ -4,11 +4,12 @@
 #     tests/vm/test           run every test
 #     tests/vm/test NAME...   run only these, e.g. `tests/vm/test inject flip`
 #
-# Each test starts from, and leaves behind, a VM whose memory blocks are all
-# online in the zones they booted in.  Every test takes from a few seconds to
-# two minutes.
+# Each test starts from a VM whose memory blocks are all online in the zones
+# they booted in: before each test, this puts them back, and checks.  Most tests
+# take under a minute; stuck_offline takes about two.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+self=$(realpath "$0")
+cd "$(dirname "$self")/../.."
 
 vm=tests/vm/vm
 # Scans every block without waiting for the VM to be idle, and starts each pass right after the last.
@@ -36,7 +37,9 @@ block_of() {
 
 # Start flipscan in the background with arguments $1, logging to /tmp/flipscan.log.
 start_flipscan() {
-    guest "setsid -f sh -c 'exec $flipscan $1 < /dev/null > /tmp/flipscan.log 2>&1'; while ! pgrep -x flipscan > /dev/null; do sleep 0.05; done"
+    guest "setsid -f sh -c 'exec $flipscan $1 < /dev/null > /tmp/flipscan.log 2>&1'
+        for i in \$(seq 100); do pgrep -x flipscan > /dev/null && exit; sleep 0.1; done
+        cat /tmp/flipscan.log; exit 1" || fail "flipscan didn't start"
 }
 
 # Wait up to $2 seconds for a line matching the extended regex $1 in /tmp/flipscan.log.
@@ -47,7 +50,9 @@ await_log() {
 
 # Stop flipscan and give its log.
 stop_flipscan() {
-    guest 'pkill -x flipscan; while pgrep -x flipscan > /dev/null; do sleep 0.1; done; cat /tmp/flipscan.log'
+    guest 'pkill -x flipscan; for i in $(seq 1200); do pgrep -x flipscan > /dev/null || exit 0; sleep 0.1; done; exit 1' ||
+        fail "flipscan didn't stop within 120 s"
+    guest 'cat /tmp/flipscan.log'
 }
 
 # Undo whatever a test (perhaps a failing one) left behind.
@@ -56,7 +61,7 @@ clean_up() {
         systemctl stop flipscan
         pkill -x flipscan
         pkill -f "/flipscan/tests/vm/[p]in.py"
-        while pgrep -x flipscan > /dev/null; do sleep 0.1; done
+        for i in $(seq 1200); do pgrep -x flipscan > /dev/null || break; sleep 0.1; done
         if mountpoint -q /mnt/fill; then umount /mnt/fill; fi
         echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
         python3 /flipscan/tests/vm/poison.py --clear
@@ -65,17 +70,26 @@ clean_up() {
             if [ "$(cat $b/valid_zones)" = Movable ]; then echo offline > $b/state; fi
             if [ "$(cat $b/state)" = offline ]; then echo online_kernel > $b/state; fi
         done
+        for b in memory*; do
+            case "$(cat $b/state) $(cat $b/valid_zones)" in
+                "online Movable" | offline*) echo "$b is still $(cat $b/state) $(cat $b/valid_zones)"; exit 1 ;;
+            esac
+        done
         rm -f /run/flipscan.claim
-    '
+    ' || fail "couldn't put the VM back the way it booted"
 }
 
+# A pass claims most blocks, tests most of RAM, and puts every block back where it was.
 test_pass() {
-    local before log
+    local before log percent claimed blocks
     before=$(layout)
-    log=$(guest "$flipscan --passes 1 --hold 0 2>&1")
-    grep -qE '^<6>flipscan: pass 1: tested [0-9]+ of [0-9]+ MiB' <<< "$log" || fail "no coverage line in: $log"
-    (($(grep -c ': claimed, ' <<< "$log") >= 10)) || fail "fewer than 10 blocks claimed: $log"
+    log=$(guest "$flipscan --passes 1 --hold 0 2>&1; echo exit=\$?")
+    [[ $log == *exit=0 ]] || fail "flipscan failed: $log"
+    read -r percent claimed blocks < <(sed -nE 's/^<6>flipscan: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).* claimed ([0-9]+) of ([0-9]+) blocks.*/\1 \2 \3/p' <<< "$log") || true
+    [[ -n $percent ]] || fail "flipscan didn't log its coverage: $log"
+    ((percent >= 50 && claimed * 2 > blocks)) || fail "tested $percent% of RAM, and claimed $claimed of $blocks blocks: $log"
     # A claimed block's window comes almost entirely from the block.
+    (($(grep -c ': claimed, ' <<< "$log") == claimed)) || fail "the log doesn't have a line for each of the $claimed claimed blocks: $log"
     sed -nE 's/.*: claimed, ([0-9]+)\/([0-9]+) frames inside.*/\1 \2/p' <<< "$log" | while read -r inside total; do
         ((inside * 10 >= total * 9)) || fail "only $inside of $total frames inside a claimed block"
     done
@@ -83,12 +97,18 @@ test_pass() {
     guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
 }
 
+# --no-claim doesn't change any block.
 test_no_claim() {
     local before log
     before=$(layout)
-    log=$(guest "dmesg -C; $flipscan --passes 1 --hold 0 --no-claim 2>&1; dmesg")
-    grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "no coverage line in: $log"
-    ! grep -qE ': claimed, |not claimed|zonelists' <<< "$log" || fail "a block was claimed: $log"
+    # The kernel logs "Built 1 zonelists" when a block's change empties or fills a zone.
+    log=$(guest "zonelists=\$(dmesg | grep -c zonelists)
+        $flipscan --passes 1 --hold 0 --no-claim 2>&1; echo exit=\$?
+        echo zonelists=\$((\$(dmesg | grep -c zonelists) - zonelists))")
+    grep -q '^exit=0$' <<< "$log" || fail "flipscan failed: $log"
+    grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "flipscan didn't log its coverage: $log"
+    ! grep -qE ': claimed, |not claimed' <<< "$log" || fail "a block was claimed: $log"
+    grep -q '^zonelists=0$' <<< "$log" || fail "the kernel rebuilt its zonelists: $log"
     # Each unclaimed window gets mostly the frames that the one before it freed.
     grep -q ': unclaimed, skipped: ' <<< "$log" || fail "no unclaimed window was skipped: $log"
     [[ $(layout) == "$before" ]] || fail "blocks changed: $(layout)"
@@ -100,7 +120,7 @@ test_inject() {
     log=$(guest "$flipscan --passes 2 --hold 0 --inject 2>&1")
     (($(grep -c FLIP <<< "$log") == 1)) || fail "not exactly one FLIP: $log"
     address=$(sed -nE 's/^<2>flipscan: FLIP at physical (0x[0-9a-f]+): .*\(bits 0x0000000000002000\).*; frame retired until reboot$/\1/p' <<< "$log")
-    [[ -n $address ]] || fail "no FLIP of bit 13 whose frame was retired: $log"
+    [[ -n $address ]] || fail "flipscan didn't log a FLIP of bit 13 whose frame was retired: $log"
     guest "python3 /flipscan/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
     block=$(block_of "$address")
     grep -q "^<4>flipscan: block $block stays in zone Movable" <<< "$log" || fail "block $block wasn't left in Movable: $log"
@@ -116,28 +136,37 @@ test_flip() {
     "$vm" flip "$address" 0
     await_log 'frame retired' 60
     log=$(stop_flipscan)
-    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\).*; frame retired until reboot$" <<< "$log" || fail "no FLIP at $address whose frame was retired: $log"
+    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\).*; frame retired until reboot$" <<< "$log" ||
+        fail "flipscan didn't log a FLIP at $address whose frame was retired: $log"
     guest "python3 /flipscan/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
 }
 
 # A flip in a frame that a claimed window took from another block retires that frame, and the
 # claimed block still goes back to its zone.
 test_flip_outside() {
-    local address log
+    local before address log
+    before=$(layout)
     start_flipscan '--hold 4 --passes 1'
     address=$(guest 'python3 /flipscan/tests/vm/window.py --outside')
     "$vm" flip "$address" 0
     await_log ': claimed, .* 1 flips' 60
     log=$(stop_flipscan)
-    grep -qE "FLIP at physical $address: .*; frame retired until reboot$" <<< "$log" || fail "no FLIP at $address whose frame was retired: $log"
+    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\).*; frame retired until reboot$" <<< "$log" ||
+        fail "flipscan didn't log a FLIP at $address whose frame was retired: $log"
     ! grep -q 'stays in zone Movable' <<< "$log" || fail "a block was left in Movable: $log"
+    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
+# SIGTERM during a claimed block's scan puts the block back, and flipscan exits with status 0.
 test_sigterm() {
-    local before log
+    local before log block
     before=$(layout)
-    log=$(guest "$flipscan --hold 4 2>&1 & pid=\$!; python3 /flipscan/tests/vm/window.py --claimed > /dev/null; kill \$pid; wait \$pid; echo exit=\$?")
-    grep -q 'scan abandoned' <<< "$log" || fail "no abandoned scan: $log"
+    log=$(guest "$flipscan --hold 4 2>&1 & pid=\$!
+        python3 /flipscan/tests/vm/window.py --claimed > /dev/null || { kill -KILL \$pid; exit 1; }
+        echo claimed=\$(cut -d ' ' -f 1 /run/flipscan.claim)
+        kill \$pid; wait \$pid; echo exit=\$?") || fail "window.py failed: $log"
+    block=$(sed -n 's/^claimed=//p' <<< "$log")
+    grep -q "block $block: scan abandoned" <<< "$log" || fail "flipscan didn't abandon block $block's scan: $log"
     [[ $log == *exit=0 ]] || fail "flipscan failed: $log"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
     guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
@@ -156,26 +185,33 @@ test_second_instance() {
 test_sigkill() {
     local before claim log
     before=$(layout)
-    claim=$(guest "$flipscan --hold 4 > /dev/null 2>&1 & pid=\$!; python3 /flipscan/tests/vm/window.py --claimed > /dev/null; kill -KILL \$pid; wait \$pid; cat /run/flipscan.claim")
+    claim=$(guest "$flipscan --hold 4 > /dev/null 2>&1 & pid=\$!
+        python3 /flipscan/tests/vm/window.py --claimed > /dev/null; status=\$?
+        kill -KILL \$pid; wait \$pid
+        [ \$status = 0 ] && cat /run/flipscan.claim") || fail "window.py failed"
     [[ $(layout) != "$before" ]] || fail "the claimed block ($claim) is back already"
     log=$(guest "timeout 5 $flipscan --hold 4 2>&1; true")
-    grep -q "^<4>flipscan: returning block ${claim% *} to zone ${claim#* } after an unreleased claim" <<< "$log" || fail "no recovery of $claim: $log"
+    grep -q "^<4>flipscan: returning block ${claim% *} to zone ${claim#* } after an unreleased claim" <<< "$log" ||
+        fail "flipscan didn't return the block of claim \"$claim\": $log"
     [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
+    guest '! test -e /run/flipscan.claim' || fail "the claim file is left"
 }
 
 # The unit that docs/flipscan.nix installs runs flipscan, which logs to the journal at debug level, and stops cleanly.
 test_service() {
-    local result
+    local before result
+    before=$(layout)
     result=$(guest '
         systemctl start flipscan
         id=$(systemctl show -P InvocationID flipscan)
         sleep 3
         systemctl stop flipscan
-        systemctl show -P Result flipscan
+        echo "$(systemctl show -P Result flipscan) $(systemctl show -P ExecMainStatus flipscan)"
         journalctl -o cat -p 7..7 _SYSTEMD_INVOCATION_ID=$id
     ')
-    [[ $(head -n 1 <<< "$result") == success ]] || fail "the service failed: $result"
-    grep -q '^flipscan: block 0: ' <<< "$result" || fail "no debug-level line in the journal: $result"
+    [[ $(head -n 1 <<< "$result") == "success 0" ]] || fail "the service failed: $result"
+    grep -q '^flipscan: block 0: ' <<< "$result" || fail "the journal doesn't have a debug-level line from flipscan: $result"
+    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
 # No block is claimed while a hugetlb pool has free huge pages, which an offline would take away.
@@ -219,9 +255,11 @@ test_stuck_offline() {
         done
     ')
     [[ -n $block ]] || fail "couldn't offline any block"
-    address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /flipscan/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"; while [ ! -s /tmp/pin.out ]; do sleep 0.1; done; cat /tmp/pin.out')
+    address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /flipscan/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"
+        for i in $(seq 100); do [ -s /tmp/pin.out ] && break; sleep 0.1; done; cat /tmp/pin.out')
+    [[ $address == 0x* ]] || fail "pin.py didn't give an address: $address"
     (($(block_of "$address") == block)) || fail "the pinned page at $address isn't in block $block"
-    log=$(guest "$flipscan --passes 2 --hold 0 2>&1")
+    log=$(guest "timeout 600 $flipscan --passes 2 --hold 0 2>&1; true")
     [[ $(grep "block $block: not claimed" <<< "$log") == "<7>flipscan: block $block: not claimed: offline did not finish within 60 s" ]] ||
         fail "block $block wasn't given up on exactly once: $log"
     (($(grep -c "block $block: unclaimed" <<< "$log") == 2)) || fail "block $block wasn't scanned unclaimed in both passes: $log"
@@ -251,40 +289,45 @@ test_busy() {
 
 all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service hugetlb memory_short stuck_offline idle busy)
 
-if [[ ${1:-} == test_* ]]; then
-    set -E
-    trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
-    "$1"
-    exit
-fi
-
-tests=("${@:-${all_tests[@]}}")
-for name in "${tests[@]}"; do
-    [[ " ${all_tests[*]} " == *" $name "* ]] || { echo "there's no test called $name" >&2; exit 2; }
-done
-# Runs in this checkout share one VM, so they take turns.
-mkdir -p target/vm
-exec 8> target/vm/test.lock
-if ! flock -n 8; then
-    echo "waiting for another run of tests/vm/test to finish" >&2
-    flock 8
-fi
-cargo build
-"$vm" up 8>&-
-clean_up
-failed=()
-for name in "${tests[@]}"; do
-    echo "=== $name" >&2
-    started=$SECONDS
-    if "$0" "test_$name"; then
-        echo "ok $name ($((SECONDS - started)) s)" >&2
-    else
-        failed+=("$name")
+main() {
+    if [[ ${1:-} == test_* ]]; then
+        set -E
+        trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
+        "$1"
+        exit
     fi
+
+    tests=("${@:-${all_tests[@]}}")
+    for name in "${tests[@]}"; do
+        [[ " ${all_tests[*]} " == *" $name "* ]] || { echo "there isn't a test called $name" >&2; exit 2; }
+    done
+    # Runs in this checkout share one VM, so they take turns.
+    mkdir -p target/vm
+    exec 8> target/vm/test.lock
+    if ! flock -n 8; then
+        echo "waiting for another run of tests/vm/test to finish" >&2
+        flock 8
+    fi
+    cargo build 8>&-
+    FLIPSCAN_VM_TEST=1 "$vm" up 8>&-
     clean_up
-done
-if ((${#failed[@]})); then
-    echo "${#failed[@]} of ${#tests[@]} failed: ${failed[*]}" >&2
-    exit 1
-fi
-echo "all ${#tests[@]} passed" >&2
+    failed=()
+    for name in "${tests[@]}"; do
+        echo "=== $name" >&2
+        started=$SECONDS
+        if "$self" "test_$name"; then
+            echo "ok $name ($((SECONDS - started)) s)" >&2
+        else
+            failed+=("$name")
+        fi
+        clean_up
+    done
+    if ((${#failed[@]})); then
+        echo "${#failed[@]} of ${#tests[@]} failed: ${failed[*]}" >&2
+        exit 1
+    fi
+    echo "all ${#tests[@]} passed" >&2
+}
+
+# On one line, so that bash has read all of it before an edit of this file can change what it reads.
+main "$@"; exit
