@@ -1755,9 +1755,24 @@ mod tests {
     fn only_frames_that_kept_their_page_are_retired() {
         let bad_pages = BadPages { pages: BTreeSet::from([1, 3]) };
         assert_eq!(frames_to_retire(&bad_pages, &[10, 11, 12, 13], &[10, 11, 12, 99]), [11]);
-        let too_many = BadPages { pages: (0..=MAX_RETIRED).collect() };
-        let frames: Vec<u64> = (0..=MAX_RETIRED as u64).collect();
-        assert!(frames_to_retire(&too_many, &frames, &frames).is_empty());
+    }
+
+    #[test]
+    fn bad_pages_beyond_the_limit_are_not_noted_and_then_no_frame_is_retired() {
+        let frames: Vec<u64> = (100..140).collect();
+        let mut bad_pages = BadPages::default();
+        for page in 0..MAX_RETIRED {
+            bad_pages.note(page);
+            bad_pages.note(page);
+        }
+        assert!(!bad_pages.too_many());
+        assert_eq!(frames_to_retire(&bad_pages, &frames, &frames), frames[..MAX_RETIRED]);
+        for page in MAX_RETIRED..frames.len() {
+            bad_pages.note(page);
+        }
+        assert!(bad_pages.too_many());
+        assert_eq!(bad_pages.pages.len(), MAX_RETIRED + 1);
+        assert!(frames_to_retire(&bad_pages, &frames, &frames).is_empty());
     }
 
     #[test]
