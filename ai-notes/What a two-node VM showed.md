@@ -11,7 +11,7 @@ virtiofs still works. Node 0 gets blocks 0-11 (DMA, DMA32); node 1 gets blocks 1
 
 `tests/vm/vm flip` doesn't work in this VM as it is. qemu has two memfds with the same name, and `flip` takes the last one that its glob gives (in text order, so fd 10 comes before fd 9) for all of guest RAM. Node 0's memfd is the first 1536 MiB of guest RAM and node 1's is the rest, so `flip` must work out the offset from the sum of their sizes, and then write to the memfd that holds the offset, at the offset less the sizes of the memfds before it. In the one boot looked at, node 0's memfd had the lower fd number (qemu makes the objects in the order of its options); nothing promises that, so two different sizes would tell the memfds apart more surely.
 
-What dimmscrub at 47006f2a1e5e does there, in one pass (`--passes 1 --hold 0 --every 0 --within 0`) run with `taskset -c 0` (node 0's CPU), each run after a fresh boot:
+What dimmscrub at 47006f2a1e5e (then named flipscan) does there, in one pass (`--passes 1 --hold 0 --every 0 --within 0`) run with `taskset -c 0` (node 0's CPU), each run after a fresh boot:
 
 - A window comes from the node of the CPU that dimmscrub runs on, while that node has room. Each claimed block on node 1 got 0 of 32768 window frames inside. The pass tested 46% of MemTotal; with the prototype below it tested 73%, and the one-node VM gets about 75%.
 - Block 12, the first block of node 1's DMA32, was claimed and came back in Normal until reboot. `default_kernel_zone_for_pfn()` looks only at the zones of the block's own node, but `Claim::new` takes block 11 for a neighbour in the same zone, although block 11's DMA32 is node 0's. Block 11, the last block of node 0's DMA32, passes the check the same way (its offline failed with EBUSY in that run).

@@ -1,4 +1,4 @@
-Observations from running dimmscrub in tests/vm (3 GiB, 128 MiB blocks, kernel 6.18), 2026-12-04.
+Observations from running dimmscrub (then named flipscan) in tests/vm (3 GiB, 128 MiB blocks, kernel 6.18), 2026-12-04.
 
 - 24 blocks. Block 0 straddles DMA and DMA32. Block 15 has a hole at the top of the RAM below 4 GiB, so offlining it fails with EINVAL. About 5 more fail with EBUSY (unmovable kernel pages, and which ones changes over time). About 17 get claimed; one pass covers about 75% of MemTotal.
 - A claimed window gets 97-99% of its frames from the block. In the 8 windows measured, the others were the window's last 270-590 pages: the allocator moved on to other zones once the Movable zone got down to its low watermark (about 226 pages free), and other processes took some of the block while it was claimed. So `--inject`'s middle word was always in the block, but nothing guarantees that; window.py --claimed picks a frame by its block, not by its place in the window.
