@@ -113,8 +113,8 @@ tenth during the wait.
 
 ## Watching
 
-    flipscan watch      # what the running flipscan is doing, drawn anew every second; q quits
-    flipscan status     # the same picture, printed once
+    sudo flipscan watch      # what the running flipscan is doing, drawn anew every second; q quits
+    sudo flipscan status     # the same picture, printed once
 
 Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 54 s into a pass with `--hold 3 --within 0`:
 

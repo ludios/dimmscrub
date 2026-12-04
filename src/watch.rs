@@ -160,21 +160,17 @@ struct Seen {
 }
 
 impl Seen {
-    /// What the scanner has published, and the machine's memory blocks. Fails if we may not
-    /// read the scanner's status (only root may), or where the kernel doesn't tell of memory
-    /// blocks or of its host name; whatever the scanner hasn't published is taken as empty.
+    /// What the scanner has published, and the machine's memory blocks. Fails only where the
+    /// kernel doesn't tell of memory blocks, or of its host name. Whatever the scanner hasn't
+    /// published is taken as empty, and a status that can't be read as one that can't be parsed.
     fn read() -> io::Result<Seen> {
         // Read before the frames, which the scanner writes first: frames older than the status
         // could show a window in the step of the next one.
-        let mut text = None;
-        match read_trimmed(STATUS_FILE) {
-            Ok(status) => text = Some(status),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(io::Error::new(error.kind(), format!("{error}; only root may see what the scanner is doing")));
-            }
-            Err(error) => return Err(error),
-        }
+        let text = match fs::read_to_string(STATUS_FILE) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => Some(String::new()),
+        };
         let status = text.as_deref().and_then(Status::parse);
         // Not by a try at LOCK_FILE: a scanner that starts just then would find it locked, and exit.
         let running = status.as_ref().is_some_and(|status| status.step != Step::Stopped && alive(status.pid));
@@ -448,8 +444,17 @@ fn terminal_size() -> Option<(usize, usize)> {
     Some((usize::from(size.ws_col), usize::from(size.ws_row)))
 }
 
-/// Print the picture once.
+/// Fails unless we are root, who alone may read what the scanner publishes.
+fn require_root() -> io::Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "only root may see what the scanner is doing: it tells physical frame numbers"));
+    }
+    Ok(())
+}
+
+/// Print the picture once. Fails unless we are root.
 pub fn status() -> io::Result<()> {
+    require_root()?;
     let size = terminal_size();
     let (width, height) = size.unwrap_or((80, 24));
     // On a terminal, the last line is left to the shell's prompt.
@@ -505,8 +510,9 @@ impl Drop for Terminal {
 extern "C" fn on_resize(_signal: libc::c_int) {}
 
 /// Show the picture on the terminal, drawn anew every second, until q is pressed or a signal
-/// asks us to stop.
+/// asks us to stop. Fails unless we are root and have a terminal.
 pub fn watch() -> io::Result<()> {
+    require_root()?;
     let _terminal = Terminal::take()?;
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = on_resize as extern "C" fn(libc::c_int) as usize;

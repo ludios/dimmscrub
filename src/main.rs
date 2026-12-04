@@ -154,20 +154,24 @@ fn invalid(message: String) -> io::Error {
 /// Give `file` the contents `bytes` all at once, by way of `file` with ".new" after its name: a
 /// reader can't get half of them, and if we die halfway, `file` keeps what it had. (A power cut
 /// can still lose them: nothing is synced to disk.) We must be the only writer of `file`.
-/// Only the file's owner (we, as root) may read or write it, whatever our umask: some of these
-/// files tell physical frame numbers, which the kernel keeps from other users.
+/// Only the file's owner may read or write it, whatever our umask.
 fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
-    let mut staged = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temporary)?;
-    // `mode` doesn't apply to a temporary file that an earlier flipscan left behind.
-    staged.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // A temporary file that an earlier flipscan left behind may be open elsewhere, or be readable
+    // by others, so it isn't used again.
+    match fs::remove_file(&temporary) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut staged = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
     staged.write_all(bytes)?;
     fs::rename(&temporary, file)
 }
 
-/// Give `file`, which viewers read, the contents `bytes`. A failure leaves viewers with old news
-/// and nothing worse, so it is only logged.
+/// Give `file`, which viewers read, the contents `bytes`. Only root may read it (see `replace`),
+/// because the kernel keeps physical frame numbers, which some of these files tell, from other
+/// users. A failure leaves viewers with old news and nothing worse, so it is only logged.
 fn publish(file: &str, bytes: &[u8]) {
     if let Err(error) = replace(Path::new(file), bytes) {
         log(DEBUG, &format!("{file}: not written: {error}"));
@@ -1728,8 +1732,14 @@ mod tests {
     fn progress_survives_a_restart() {
         let file = std::env::temp_dir().join(format!("flipscan-progress-{}", std::process::id()));
         let progress = Progress { started: UNIX_EPOCH + Duration::from_secs(1_800_000_000), next: 17 };
+        // A temporary file that was left behind, open to everyone, doesn't become the saved file.
+        let left_behind = file.with_extension("new");
+        fs::write(&left_behind, "old").unwrap();
+        fs::set_permissions(&left_behind, fs::Permissions::from_mode(0o644)).unwrap();
         progress.save(Some(&file));
         assert_eq!(Progress::load(Some(&file)), progress);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!left_behind.exists());
         for damaged in ["17", "1 2 3", "1 x", "18446744073709551615 17"] {
             fs::write(&file, damaged).unwrap();
             assert_eq!(Progress::load(Some(&file)).next, 0, "{damaged:?} starts a new pass");
