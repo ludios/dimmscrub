@@ -145,7 +145,7 @@ flipscan is a background scanner that tests the physical RAM of a running Linux 
 - `src/main.rs`: all of the program, with its unit tests at the end.
 - `docs/flipscan.service`: the systemd unit that README.md tells users to install.
 - `docs/flipscan.nix`: a NixOS module that builds the package and runs it as a service.
-- `tests/vm/`: a NixOS VM where flipscan runs as root (`tests/vm/vm`).
+- `tests/vm/`: a NixOS VM where flipscan runs as root (`tests/vm/vm`), and the tests that run it there (`tests/vm/test`).
 
 When changing the flags or the requirements, update README.md, and also `docs/flipscan.service` and `docs/flipscan.nix` if they are affected.
 
@@ -165,9 +165,13 @@ At the workspace root:
 	cargo clippy
 	cargo test
 
-If you changed `docs/flipscan.nix`, `Cargo.toml`, or `Cargo.lock`, also build the module's package:
+If you changed what flipscan does, or anything in tests/vm, also run the VM tests (about 8 minutes):
 
-	nix-build --no-out-link -E 'let pkgs = import <nixpkgs> {}; m = import ./docs/flipscan.nix { inherit pkgs; lib = pkgs.lib; }; in pkgs.runCommand "flipscan-check" {} "${m.systemd.services.flipscan.serviceConfig.ExecStart} --help > $out 2>&1 || true"'
+	rejoin tests/vm/test
+
+`tests/vm/test NAME...` runs only the tests named. If you changed `docs/flipscan.nix`, `Cargo.toml`, or `Cargo.lock`, at least run `tests/vm/test service`, which builds the module's package into the VM and runs its unit.
+
+The VM is shared by every session in this checkout: runs of `tests/vm/test` take turns, but they don't wait for whatever you run with `tests/vm/vm ssh`, so ask other sessions before you claim memory blocks in it by hand.
 
 # Using git safely
 

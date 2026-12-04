@@ -70,3 +70,10 @@ claimed block, the block is left offline until reboot (at most 4 blocks). To bri
 - Other processes' pages in a block are migrated once per pass.
 - If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
   next start, which reads `/run/flipscan.claim` and puts it back.
+
+## Testing
+
+    cargo test         # unit tests
+    tests/vm/test      # runs flipscan as root in a NixOS VM; needs Nix and KVM
+
+`tests/vm/vm` runs that VM in the background and gives a root shell in it.
