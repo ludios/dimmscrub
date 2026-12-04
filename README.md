@@ -14,9 +14,11 @@ For each memory block in `/sys/devices/system/memory`:
 4. For each of four patterns: write, `clflush`, wait `--hold` seconds, compare.
 5. Free the window, `offline` the block again, `online_kernel` it back into its old zone.
 
-Blocks holding kernel data cannot be offlined. For those, the window is allocated without a
-claim and tests whichever free frames the kernel hands out; on an idle machine these are
-mostly the same frames every time. Each pass logs how much of RAM was actually tested.
+Blocks holding kernel data cannot be offlined. The last block of zone DMA32 (or DMA) is not
+claimed, because `online_kernel` would return it to zone Normal instead. For those blocks,
+the window is allocated without a claim and tests whichever free frames the kernel hands
+out; on an idle machine these are mostly the same frames every time. Each pass logs how much
+of RAM was actually tested.
 
 Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
 (128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more).

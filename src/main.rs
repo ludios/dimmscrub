@@ -279,6 +279,15 @@ impl Claim {
         if zone == "none" {
             return Err(invalid("block straddles zones".to_string()));
         }
+        // online_kernel returns a block to the lowest zone whose span still covers it. Offlining
+        // the last block of DMA32 (or DMA) shrinks that zone's span, so the block would come back
+        // as Normal.
+        if zone != "Normal" && zone != "Movable" {
+            let next = Block { index: block.index + 1 };
+            if !(next.state().is_ok_and(|state| state == "online") && next.zone().is_ok_and(|next_zone| next_zone == zone)) {
+                return Err(invalid(format!("block is the last one in zone {zone}, which online_kernel would not give it back to")));
+            }
+        }
         if poisoned(block)? {
             return Err(invalid("block has a retired frame, which keeps the kernel from onlining it again after an offline".to_string()));
         }
