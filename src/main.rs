@@ -1115,19 +1115,37 @@ fn hold(config: &Config) -> Option<Load> {
     Some(activity.load_since(config))
 }
 
+/// How the waits of a scan went; there is one after each pattern is written.
+#[derive(PartialEq)]
+enum Waits {
+    /// Each lasted `Config::hold`, and the machine was idle during all of them.
+    Idle,
+    /// Each lasted `Config::hold`, and the machine was busy during at least one.
+    Busy,
+    /// A stop request or a shortage of available memory cut one short, and the scan ended with
+    /// the comparison after it.
+    CutShort,
+}
+
+/// What a scan of one window found.
+struct Scanned {
+    /// How many words read back wrong.
+    flips: usize,
+    /// The window's pages with a word that still read wrong from RAM (more than MAX_RETIRED of
+    /// them stands for at least that many).
+    bad_pages: BTreeSet<usize>,
+    waits: Waits,
+}
+
 /// Run both patterns for `seed` through `window`, waiting `config.hold` between write and
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
 /// `frames` holds the window's frame numbers as they were before the scan. If `inject`, one bit
 /// is flipped after the first pattern is written, as a failing cell would. `status` is told each
 /// step, the flips with the addresses of the reported ones, and how busy the machine was during
 /// each wait that wasn't cut short.
-/// Returns how many words read back wrong; None if a wait was cut short, otherwise whether the
-/// machine was idle during both waits; and the window's pages with a word that still read wrong
-/// from RAM (more than MAX_RETIRED of them stands for at least that many).
-fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool, status: &mut Status) -> (usize, Option<bool>, BTreeSet<usize>) {
-    let mut count = 0;
-    let mut idle = true;
-    let mut bad_pages = BTreeSet::new();
+fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
+    // Idle until a wait says otherwise.
+    let mut scanned = Scanned { flips: 0, bad_pages: BTreeSet::new(), waits: Waits::Idle };
     // How long a fill or a comparison takes at PACE.
     let paced = Duration::from_secs_f64(window.bytes() as f64 / PACE);
     for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
@@ -1144,19 +1162,22 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         }
         status.begin(Step::Comparing, Some(SystemTime::now() + paced));
         // A wait that was cut short may still have been long enough for a word to flip.
-        let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(count), &mut bad_pages);
+        let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages);
         report(window, frames, &flips);
         status.flip_addresses.extend(flips.iter().map(|flip| flip.address(frames)));
         let excess = status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
         status.flip_addresses.drain(..excess);
         status.flips += all;
-        count += all;
+        scanned.flips += all;
         let Some(load) = held else {
-            return (count, None, bad_pages);
+            scanned.waits = Waits::CutShort;
+            return scanned;
         };
-        idle &= load.idle;
+        if !load.idle {
+            scanned.waits = Waits::Busy;
+        }
     }
-    (count, Some(idle), bad_pages)
+    scanned
 }
 
 /// Which physical frames have been through a complete scan.
@@ -1267,7 +1288,9 @@ impl Scanner<'_> {
     }
 
     /// Scan one window's worth of frames, taken from `block` when it can be claimed.
-    /// Returns false if the scan was abandoned: memory is wanted elsewhere, or we are stopping.
+    /// Returns whether the block has had its turn: true if the scan was completed, or skipped
+    /// because an unclaimed window had too few frames that are new in this pass; false if the scan
+    /// was abandoned (memory is wanted elsewhere, or we are stopping) and is to be tried again.
     fn scan_block(&mut self, block: Block) -> io::Result<bool> {
         self.status.begin(Step::Preparing, None);
         let claim = self.claim(block);
@@ -1290,18 +1313,17 @@ impl Scanner<'_> {
         if inject {
             self.inject_pending = false;
         }
-        let (flips, idle, bad_pages) = scan(&mut window, &frames, self.config, self.seed, inject, &mut self.status);
-        if flips > MAX_FLIPS_LOGGED {
-            log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
+        let scanned = scan(&mut window, &frames, self.config, self.seed, inject, &mut self.status);
+        if scanned.flips > MAX_FLIPS_LOGGED {
+            log(CRITICAL, &format!("{} further flips in this window not listed", scanned.flips - MAX_FLIPS_LOGGED));
         }
-        self.idle = idle == Some(true);
+        self.idle = scanned.waits == Waits::Idle;
         // The kernel may have moved some pages to other frames meanwhile, as far as a second
         // lookup can tell.
         let after = window.frames(0, frames.len())?;
-        let doomed = frames_to_retire(&bad_pages, &frames, &after);
-        if idle.is_none() {
-            log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
-        } else {
+        let doomed = frames_to_retire(&scanned.bad_pages, &frames, &after);
+        let completed = scanned.waits != Waits::CutShort;
+        if completed {
             // Here, and not at each attempt, so that a block whose scan was retried counts once.
             self.status.claimed += usize::from(claim.is_some());
             // Credit only the frames that kept their page through the scan.
@@ -1317,7 +1339,9 @@ impl Scanner<'_> {
             let first = block.index * self.block_bytes / PAGE as u64;
             let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
             let how = if claim.is_some() { "claimed" } else { "unclaimed" };
-            log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {flips} flips", block.index, frames.len()));
+            log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {} flips", block.index, frames.len(), scanned.flips));
+        } else {
+            log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
         }
         // The block must be empty again to be offlined, so `window` goes before `claim`. Frames are
         // retired only after that: the kernel won't online a block with a retired frame again, and
@@ -1328,7 +1352,7 @@ impl Scanner<'_> {
         for frame in doomed {
             retire(frame);
         }
-        Ok(idle.is_some())
+        Ok(completed)
     }
 
     /// Wait until the machine is idle or `due` has come, and has memory to spare for a window.
