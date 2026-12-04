@@ -401,6 +401,18 @@ fn evict_from_cache(start: *const u8, bytes: usize) {
 #[cfg(not(target_arch = "x86_64"))]
 fn evict_from_cache(_start: *const u8, _bytes: usize) {}
 
+/// Store `value` in `word` without first reading the word's cache line from DRAM, as a normal
+/// store would. `evict_from_cache` makes sure that the value has reached the DIMM.
+#[cfg(target_arch = "x86_64")]
+unsafe fn store(word: *mut u64, value: u64) {
+    unsafe { std::arch::x86_64::_mm_stream_si64(word.cast(), value as i64) };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn store(word: *mut u64, value: u64) {
+    unsafe { word.write(value) };
+}
+
 /// Anonymous memory locked into RAM, addressed as 64-bit words.
 struct Window {
     start: *mut u64,
@@ -476,7 +488,7 @@ impl Window {
         let start = self.start;
         self.paced(|words| {
             for index in words.clone() {
-                unsafe { start.add(index).write(pattern.word(index)) };
+                unsafe { store(start.add(index), pattern.word(index)) };
             }
             evict_from_cache(unsafe { start.add(words.start) }.cast(), words.len() * WORD);
         });
