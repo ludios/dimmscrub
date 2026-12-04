@@ -12,9 +12,9 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const PAGE: usize = 4096;
 const WORD: usize = 8;
@@ -24,7 +24,10 @@ const CACHE_LINE: usize = 64;
 const PACE: f64 = 512.0 * 1024.0 * 1024.0;
 /// Bytes of a window filled or compared between pauses that keep to PACE.
 const CHUNK: usize = 256 * 1024;
+/// How long the machine is watched at a time while a block waits for it to be idle.
+const IDLE_SAMPLE: Duration = Duration::from_secs(60);
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
+const RESCTRL: &str = "/sys/fs/resctrl";
 /// Names the block we have claimed, so that a later run can undo a claim we died holding.
 const CLAIM_FILE: &str = "/run/flipscan.claim";
 /// Locked for as long as flipscan runs, so that only one flipscan runs at a time.
@@ -51,6 +54,15 @@ struct Config {
     hold: Duration,
     /// Exit after this many passes over all blocks; 0 means never.
     passes: u32,
+    /// Start a pass at most this often.
+    every: Duration,
+    /// Finish each pass this long after its start, scanning while the machine is busy if need be.
+    within: Duration,
+    /// The machine is idle while DRAM traffic stays below this many bytes per second.
+    idle_traffic: f64,
+    /// Where DRAM traffic can't be counted: the machine is idle while less than this percentage
+    /// of its CPU time is busy.
+    idle_cpu: f64,
     /// Start no window while the 10 s memory pressure average (PSI "some", in percent) exceeds
     /// this.
     max_pressure: f64,
@@ -149,6 +161,90 @@ fn memory_to_spare(extra: u64) -> bool {
 /// True when `memory_to_spare(extra)`, and nothing is currently stalling on memory.
 fn calm(config: &Config, extra: u64) -> bool {
     memory_pressure() <= config.max_pressure && memory_to_spare(extra)
+}
+
+/// Mount resctrl unless it is mounted already, so that `dram_traffic` can read the CPU's memory
+/// bandwidth counters. On kernels and CPUs without them, the mount fails and nothing changes.
+fn mount_resctrl() {
+    if !Path::new(RESCTRL).join("info").exists() {
+        unsafe { libc::mount(c"resctrl".as_ptr(), c"/sys/fs/resctrl".as_ptr(), c"resctrl".as_ptr(), 0, std::ptr::null()) };
+    }
+}
+
+/// Bytes moved between the CPUs' L3 caches and DRAM so far, summed over all L3 caches; None
+/// where resctrl isn't mounted, the CPU can't count them, or a counter reads "Unavailable".
+fn dram_traffic() -> Option<u64> {
+    let mut bytes = None;
+    for cache in fs::read_dir(Path::new(RESCTRL).join("mon_data")).ok()? {
+        let count: u64 = read_trimmed(cache.ok()?.path().join("mbm_total_bytes")).ok()?.parse().ok()?;
+        bytes = Some(bytes.unwrap_or(0) + count);
+    }
+    bytes
+}
+
+/// CPU time since boot in clock ticks, summed over all CPUs: (busy, total), where busy is
+/// neither idle nor waiting for IO.
+fn cpu_ticks() -> (u64, u64) {
+    let text = fs::read_to_string("/proc/stat").expect("cannot read /proc/stat");
+    let line = text.lines().next().and_then(|line| line.strip_prefix("cpu ")).expect("bad /proc/stat");
+    // user nice system idle iowait irq softirq steal
+    let ticks: Vec<u64> = line.split_whitespace().take(8).map(|ticks| ticks.parse().expect("bad /proc/stat")).collect();
+    let total = ticks.iter().sum::<u64>();
+    (total - ticks[3] - ticks[4], total)
+}
+
+/// How busy the machine has been since boot, to be compared with a later reading.
+struct Activity {
+    at: Instant,
+    /// From `dram_traffic`.
+    traffic: Option<u64>,
+    /// From `cpu_ticks`.
+    cpu: (u64, u64),
+}
+
+impl Activity {
+    fn now() -> Activity {
+        Activity { at: Instant::now(), traffic: dram_traffic(), cpu: cpu_ticks() }
+    }
+
+    /// Whether the machine has been idle since this reading: by DRAM traffic where it can be
+    /// counted, otherwise by CPU use. This means the other programs only if we slept meanwhile.
+    fn idle_since(&self, config: &Config) -> bool {
+        let now = Activity::now();
+        if let (Some(before), Some(after)) = (self.traffic, now.traffic) {
+            let seconds = now.at.duration_since(self.at).as_secs_f64();
+            return (after.saturating_sub(before) as f64) < config.idle_traffic * seconds;
+        }
+        let busy = now.cpu.0 - self.cpu.0;
+        let total = now.cpu.1 - self.cpu.1;
+        (busy as f64) < config.idle_cpu / 100.0 * total as f64
+    }
+}
+
+/// Sleep until the wall clock reaches `time`. Returns false if we were asked to stop meanwhile.
+fn sleep_until(time: SystemTime) -> bool {
+    while let Ok(left) = time.duration_since(SystemTime::now()) {
+        if !pause(left.min(Duration::from_secs(60))) {
+            return false;
+        }
+    }
+    true
+}
+
+/// When the next block is due even if the machine is busy: the blocks still to scan, `left` of
+/// them counting the next one, are spread evenly from `previous`, when the last one ended, until
+/// `deadline`.
+fn due(previous: SystemTime, deadline: SystemTime, left: usize) -> SystemTime {
+    assert!(left > 0, "no block is left to be due");
+    previous + deadline.duration_since(previous).unwrap_or_default() / left as u32
+}
+
+/// How far the walk over all blocks has got.
+struct Progress {
+    /// When the pass started, or will start once the rest after the previous pass is over.
+    started: SystemTime,
+    /// Every online block below this index has been scanned in this pass.
+    next: u64,
 }
 
 /// One hot-pluggable unit of physical RAM: /sys/devices/system/memory/memory<index>.
@@ -545,25 +641,29 @@ impl Drop for Window {
     }
 }
 
-/// Wait `config.hold`. Returns false if the wait was cut short by a stop request or by a
-/// shortage of available memory. Memory pressure alone doesn't cut it short: stalls such as
-/// those of swap-ins go on whether or not the window is freed.
-fn hold(config: &Config) -> bool {
+/// Wait `config.hold`, and watch whether the machine is idle meanwhile. Returns None if the wait
+/// was cut short by a stop request or by a shortage of available memory, otherwise whether the
+/// machine was idle. Memory pressure alone doesn't cut the wait short: stalls such as those of
+/// swap-ins go on whether or not the window is freed.
+fn hold(config: &Config) -> Option<bool> {
+    let activity = Activity::now();
     let end = Instant::now() + config.hold;
     while Instant::now() < end {
         if !pause(Duration::from_secs(1).min(config.hold)) || !memory_to_spare(0) {
-            return false;
+            return None;
         }
     }
-    true
+    Some(activity.idle_since(config))
 }
 
 /// Run both patterns for `seed` through `window`, waiting `config.hold` between write and
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
 /// `frames` holds the window's frame numbers as they were before the scan.
-/// Returns how many words read back wrong, and false if a wait was cut short.
-fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool) -> (usize, bool) {
+/// Returns how many words read back wrong; and None if a wait was cut short, otherwise whether the
+/// machine was idle during both waits.
+fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool) -> (usize, Option<bool>) {
     let mut count = 0;
+    let mut idle = true;
     for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
         window.fill(pattern);
         if inject && round == 0 {
@@ -574,11 +674,12 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(count));
         report(window, frames, &flips);
         count += all;
-        if !held {
-            return (count, false);
-        }
+        let Some(idle_meanwhile) = held else {
+            return (count, None);
+        };
+        idle &= idle_meanwhile;
     }
-    (count, true)
+    (count, Some(idle))
 }
 
 /// Log each flip with its physical address, and retire each frame that still holds a wrong value.
@@ -659,6 +760,9 @@ struct Scanner<'a> {
     seed: u64,
     /// The injected flip has not been placed yet.
     inject: bool,
+    /// Whether the machine was idle when last watched: while the last window sat in RAM, or
+    /// while a block waited for its turn.
+    idle: bool,
     /// Blocks whose offlining timed out; trying again would burn a minute of kernel time each.
     stubborn: BTreeSet<u64>,
 }
@@ -686,7 +790,8 @@ impl Scanner<'_> {
     }
 
     /// Scan one window's worth of frames, taken from `block` when it can be claimed.
-    fn scan_block(&mut self, block: Block) -> io::Result<()> {
+    /// Returns false if the scan was abandoned: memory is wanted elsewhere, or we are stopping.
+    fn scan_block(&mut self, block: Block) -> io::Result<bool> {
         let claim = self.claim(block);
         self.claimed += usize::from(claim.is_some());
         let mut window = Window::new(self.block_bytes as usize)?;
@@ -696,19 +801,20 @@ impl Scanner<'_> {
             let new = frames.iter().filter(|&&frame| !self.coverage.has(frame)).count();
             if new < frames.len() / 2 {
                 log(DEBUG, &format!("block {}: unclaimed, skipped: only {new}/{} frames are new in this pass", block.index, frames.len()));
-                return Ok(());
+                return Ok(true);
             }
         }
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
-        let (flips, held) = scan(&mut window, &frames, self.config, self.seed, inject);
+        let (flips, idle) = scan(&mut window, &frames, self.config, self.seed, inject);
         self.flips += flips;
         if flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
         }
-        if !held {
+        self.idle = idle == Some(true);
+        if idle.is_none() {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
-            return Ok(());
+            return Ok(false);
         }
         // Credit only the frames that kept their page through the scan, as far as a second
         // lookup can tell: the kernel may have moved some pages to other frames meanwhile.
@@ -725,68 +831,155 @@ impl Scanner<'_> {
         let how = if claim.is_some() { "claimed" } else { "unclaimed" };
         log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {flips} flips", block.index, frames.len()));
         // `window` is dropped before `claim`: the block must be empty again to be offlined.
-        Ok(())
+        Ok(true)
     }
 
-    /// Make passes over all online blocks until stopped or `config.passes` is reached.
-    fn run(&mut self) -> io::Result<()> {
-        let mut pass = 0;
-        while pass != self.config.passes || self.config.passes == 0 {
-            pass += 1;
-            let started = Instant::now();
-            self.coverage = Coverage::default();
-            self.claimed = 0;
-            self.seed = random();
-            let blocks = online_blocks()?;
-            for &block in &blocks {
-                if !calm(self.config, self.block_bytes) {
-                    log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
-                }
-                while !calm(self.config, self.block_bytes) {
-                    if !pause(Duration::from_secs(10)) {
-                        return Ok(());
+    /// Wait until the machine is idle or `due` has come, and has memory to spare for a window.
+    /// Returns false if we were asked to stop meanwhile.
+    fn wait_for_turn(&mut self, block: Block, due: SystemTime) -> bool {
+        let waits = !self.idle && SystemTime::now() < due;
+        if waits {
+            let minutes = due.duration_since(SystemTime::now()).unwrap_or_default().as_secs() / 60;
+            log(DEBUG, &format!("block {}: waiting until the machine is idle, for at most {minutes} min", block.index));
+        }
+        let mut told = false;
+        loop {
+            let now = SystemTime::now();
+            if self.idle || now >= due {
+                if calm(self.config, self.block_bytes) {
+                    if waits && !self.idle {
+                        log(DEBUG, &format!("block {}: due, so scanning although the machine is busy", block.index));
                     }
+                    return true;
                 }
-                if let Err(error) = self.scan_block(block) {
-                    log(WARNING, &format!("block {}: {error}", block.index));
-                }
-                if STOP.load(Ordering::Relaxed) {
-                    return Ok(());
+                if !told {
+                    log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
+                    told = true;
                 }
             }
-            let tested = self.coverage.frames() * PAGE as u64;
-            let total = meminfo("MemTotal");
-            log(
-                INFO,
-                &format!(
-                    "pass {pass}: tested {} of {} MiB ({}%) in {} s, claimed {} of {} blocks, {} flips since start",
-                    tested >> 20,
-                    total >> 20,
-                    tested * 100 / total,
-                    started.elapsed().as_secs(),
-                    self.claimed,
-                    blocks.len(),
-                    self.flips
-                ),
-            );
+            let wait = match due.duration_since(now) {
+                Ok(left) if !left.is_zero() => left.min(IDLE_SAMPLE),
+                _ => Duration::from_secs(10),
+            };
+            let activity = Activity::now();
+            if !pause(wait) {
+                return false;
+            }
+            self.idle = activity.idle_since(self.config);
         }
-        Ok(())
+    }
+
+    /// Scan each online block from `progress.next` on: as soon as the machine is idle, or else
+    /// when the block is due, the blocks left being spread evenly until `config.within` after
+    /// `progress.started`. Then log the coverage of pass `number`. Returns false if we were asked
+    /// to stop.
+    fn pass(&mut self, number: u32, progress: &mut Progress) -> io::Result<bool> {
+        self.coverage = Coverage::default();
+        self.claimed = 0;
+        self.seed = random();
+        let deadline = progress.started + self.config.within;
+        let blocks: Vec<Block> = online_blocks()?.into_iter().filter(|block| block.index >= progress.next).collect();
+        let mut previous = SystemTime::now();
+        for (scanned, &block) in blocks.iter().enumerate() {
+            loop {
+                if !self.wait_for_turn(block, due(previous, deadline, blocks.len() - scanned)) {
+                    return Ok(false);
+                }
+                match self.scan_block(block) {
+                    Ok(true) => break,
+                    Ok(false) if STOP.load(Ordering::Relaxed) => return Ok(false),
+                    // Memory was wanted elsewhere: try again once there is some to spare.
+                    Ok(false) => {}
+                    Err(error) => {
+                        log(WARNING, &format!("block {}: {error}", block.index));
+                        break;
+                    }
+                }
+            }
+            progress.next = block.index + 1;
+            previous = SystemTime::now();
+        }
+        let tested = self.coverage.frames() * PAGE as u64;
+        let total = meminfo("MemTotal");
+        let now = SystemTime::now();
+        let hours = |time: Duration| time.as_secs_f64() / 3600.0;
+        let mut message = format!(
+            "pass {number}: tested {} of {} MiB ({}%) in {:.1} h, claimed {} of {} blocks, {} flips since start",
+            tested >> 20,
+            total >> 20,
+            tested * 100 / total,
+            hours(now.duration_since(progress.started).unwrap_or_default()),
+            self.claimed,
+            blocks.len(),
+            self.flips
+        );
+        let late = now.duration_since(deadline).unwrap_or_default();
+        if hours(late) >= 0.1 {
+            message += &format!("; {:.1} h past its deadline", hours(late));
+        }
+        log(INFO, &message);
+        Ok(true)
+    }
+
+    /// Make passes over all online blocks, starting one every `config.every` at most, until
+    /// stopped or `config.passes` is reached.
+    fn run(&mut self) -> io::Result<()> {
+        let mut progress = Progress { started: SystemTime::now(), next: 0 };
+        let mut pass = 0;
+        loop {
+            if let Ok(rest) = progress.started.duration_since(SystemTime::now()) {
+                log(INFO, &format!("next pass in {:.1} h", rest.as_secs_f64() / 3600.0));
+            }
+            if !sleep_until(progress.started) || !self.pass(pass + 1, &mut progress)? {
+                return Ok(());
+            }
+            pass += 1;
+            if pass == self.config.passes {
+                return Ok(());
+            }
+            progress = Progress { started: SystemTime::now().max(progress.started + self.config.every), next: 0 };
+        }
     }
 }
 
 fn usage() -> ! {
-    eprintln!("usage: flipscan [--hold SECONDS] [--passes N] [--max-pressure PERCENT] [--no-claim] [--inject]");
+    eprintln!(
+        "usage: flipscan [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
+         [--idle-cpu PERCENT] [--max-pressure PERCENT] [--no-claim] [--inject]"
+    );
     std::process::exit(2);
 }
 
+/// `text` as a number that is neither negative nor infinite; exits with the usage otherwise.
+fn number(text: &str) -> f64 {
+    match text.parse::<f64>() {
+        Ok(number) if number >= 0.0 && number.is_finite() => number,
+        _ => usage(),
+    }
+}
+
 fn parse_args() -> Config {
-    let mut config = Config { hold: Duration::from_secs(30), passes: 0, max_pressure: 1.0, claim: true, inject: false };
+    let mut config = Config {
+        hold: Duration::from_secs(30),
+        passes: 0,
+        every: Duration::from_secs(24 * 3600),
+        within: Duration::from_secs(72 * 3600),
+        idle_traffic: 2e9,
+        idle_cpu: 5.0,
+        max_pressure: 1.0,
+        claim: true,
+        inject: false,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
         match arg.as_str() {
-            "--hold" => config.hold = Duration::from_secs_f64(value().parse().unwrap_or_else(|_| usage())),
+            "--hold" => config.hold = Duration::from_secs_f64(number(&value())),
             "--passes" => config.passes = value().parse().unwrap_or_else(|_| usage()),
+            "--every" => config.every = Duration::from_secs_f64(number(&value()) * 3600.0),
+            "--within" => config.within = Duration::from_secs_f64(number(&value()) * 3600.0),
+            "--idle-traffic" => config.idle_traffic = number(&value()) * 1e6,
+            "--idle-cpu" => config.idle_cpu = number(&value()),
             "--max-pressure" => config.max_pressure = value().parse().unwrap_or_else(|_| usage()),
             "--no-claim" => config.claim = false,
             "--inject" => config.inject = true,
@@ -814,6 +1007,12 @@ fn start(config: &Config) -> io::Result<()> {
     recover()?;
     // If pagemap hides frame numbers, or mlock fails, find out before moving anyone's pages.
     Window::new(PAGE)?.frames(0, 1)?;
+    mount_resctrl();
+    if dram_traffic().is_some() {
+        log(INFO, &format!("the machine counts as idle while DRAM traffic stays under {} MB/s", config.idle_traffic / 1e6));
+    } else {
+        log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while CPU use stays under {}%", config.idle_cpu));
+    }
     let mut scanner = Scanner {
         config,
         block_bytes: block_size()?,
@@ -822,6 +1021,7 @@ fn start(config: &Config) -> io::Result<()> {
         flips: 0,
         seed: 0,
         inject: config.inject,
+        idle: false,
         stubborn: BTreeSet::new(),
     };
     scanner.run()
@@ -885,6 +1085,15 @@ mod tests {
     fn seeds_change_every_word() {
         let [one, two] = [1, 2].map(|seed| Pattern::pair(seed)[0]);
         assert!((0..1000).all(|index| one.word(index) != two.word(index)));
+    }
+
+    #[test]
+    fn blocks_are_spread_evenly_until_the_deadline() {
+        let previous = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let deadline = previous + Duration::from_secs(300);
+        assert_eq!(due(previous, deadline, 3), previous + Duration::from_secs(100));
+        assert_eq!(due(previous, deadline, 1), deadline);
+        assert_eq!(due(deadline, previous, 5), deadline, "a late block is due at once");
     }
 
     #[test]

@@ -11,7 +11,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 vm=tests/vm/vm
-flipscan=/flipscan/target/debug/flipscan
+# Scans every block without waiting for the VM to be idle, and starts each pass right after the last.
+flipscan='/flipscan/target/debug/flipscan --every 0 --within 0'
 
 # Run the shell code in $1 as root in the VM.
 guest() {
@@ -187,7 +188,7 @@ test_hugetlb() {
     [[ $(guest "cat $pool") == "$before" ]] || fail "the pool shrank from $before pages: $log"
 }
 
-# flipscan waits while a window would leave less than a tenth of RAM available, and gives up a window if that happens during the wait.
+# flipscan waits while a window would leave less than a tenth of RAM available, gives up a window if that happens during the wait, and tries the block again later.
 test_memory_short() {
     local fill_mib
     guest 'mkdir -p /mnt/fill; mount -t tmpfs -o size=3G tmpfs /mnt/fill'
@@ -201,7 +202,9 @@ test_memory_short() {
     await_log 'block 0: not claimed' 15
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
     await_log 'block 0: scan abandoned' 5
-    await_log 'block 1: waiting until the machine has memory to spare' 5
+    guest 'rm /mnt/fill/x'
+    await_log 'block 0: (un)?claimed, ' 30
+    guest "awk '/block 0: (un)?claimed, /{exit} /block 1:/{exit 1}' /tmp/flipscan.log" || fail "block 1 came before block 0 was tried again: $(guest 'cat /tmp/flipscan.log')"
 }
 
 # A block whose offlining never finishes is given up on after a minute, and not tried again.
@@ -225,7 +228,28 @@ test_stuck_offline() {
     [[ $(layout | grep "^memory$block ") == "memory$block online Movable" ]] || fail "block $block isn't back in Movable: $(layout)"
 }
 
-all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service hugetlb memory_short stuck_offline)
+# On an idle machine, a block waits only to see that the machine is idle, and the holds show
+# that it still is, so no other block waits.
+test_idle() {
+    local log
+    log=$(guest "$flipscan --passes 1 --hold 1 --within 24 2>&1")
+    grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "flipscan didn't log its coverage: $log"
+    [[ $(grep 'waiting until the machine is idle' <<< "$log") == '<7>flipscan: block 0: '* ]] ||
+        fail "it wasn't block 0 alone that waited for the machine to be idle: $log"
+    ! grep -q 'due, so scanning' <<< "$log" || fail "a block was scanned because it was due: $log"
+}
+
+# On a busy machine, each block waits until it is due, and the pass is spread over --within.
+test_busy() {
+    local log
+    # One busy CPU of the VM's two; at nice 19, it leaves flipscan half of a CPU.
+    log=$(guest "nice -n 19 sh -c 'while :; do :; done' & hog=\$!; start=\$(date +%s); $flipscan --passes 1 --hold 0 --within 0.02 2>&1; echo seconds=\$((\$(date +%s) - start)); kill \$hog")
+    grep -q '^<6>flipscan: pass 1: tested' <<< "$log" || fail "flipscan didn't log its coverage: $log"
+    (($(grep -c 'due, so scanning although the machine is busy' <<< "$log") >= 10)) || fail "fewer than 10 blocks waited until due: $log"
+    (($(sed -n 's/^seconds=//p' <<< "$log") >= 60)) || fail "the pass took less than 60 of the 72 s it was given: $log"
+}
+
+all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service hugetlb memory_short stuck_offline idle busy)
 
 if [[ ${1:-} == test_* ]]; then
     set -E

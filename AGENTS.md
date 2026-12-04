@@ -154,7 +154,7 @@ The code isn't formatted by rustfmt (some lines are longer than 100 columns); do
 Running the program for real requires root and takes memory blocks offline, so don't run it on this machine; run it in the VM, where you are root:
 
 	cargo build && tests/vm/vm up
-	tests/vm/vm ssh /flipscan/target/debug/flipscan --passes 1 --hold 0
+	tests/vm/vm ssh /flipscan/target/debug/flipscan --passes 1 --hold 0 --within 0
 
 `tests/vm/vm flip ADDRESS BIT` flips a bit of the VM's RAM from outside the VM, as a failing cell would. The top of `tests/vm/vm` tells the rest.
 

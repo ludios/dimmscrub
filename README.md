@@ -26,6 +26,22 @@ pass. Each pass logs how much of RAM was actually tested.
 Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
 (128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more).
 
+## When it scans
+
+A pass over all blocks starts at most once every `--every` hours (24). In a pass, the next
+block is scanned as soon as the machine is idle. While the machine is busy, a block waits until
+it is due: the blocks left in the pass are spread evenly over the time left until `--within`
+hours (72) after the pass started. So a machine that is idle at night gets a pass a day, and a
+machine that is never idle still gets one every three days. Whatever its deadline, a block also
+waits while memory is short (see below).
+
+The machine counts as idle while DRAM traffic stays under `--idle-traffic` MB/s. flipscan reads
+that traffic from the CPU's memory bandwidth counters (resctrl), and mounts `/sys/fs/resctrl` for
+them if nothing has. Where those counters are missing or unavailable (one of a Ryzen 9955HX's
+two L3 caches reads "Unavailable"), the machine counts as idle while its CPU use stays under
+`--idle-cpu` percent. flipscan watches the machine only while it sleeps itself:
+during each window's holds, and for a minute at a time while a block waits.
+
 ## Requirements
 
 - root (frame numbers in pagemap, `mlock`, memory block state changes)
@@ -34,6 +50,8 @@ Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_
 - `CONFIG_MEMORY_FAILURE` to retire a failing frame; without it, flipscan only reports it
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
 - one NUMA node; on several, the window is not steered to the claimed block's node
+- resctrl memory bandwidth monitoring (`CONFIG_X86_CPU_RESCTRL`; AMD Zen 2 and later, Intel
+  Xeon) to judge idleness by DRAM traffic; without it, flipscan goes by CPU use
 
 ## Running
 
@@ -52,6 +70,10 @@ On NixOS, import `docs/flipscan.nix` instead.
 |---|---|---|
 | `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
+| `--every HOURS` | 24 | start a pass at most this often |
+| `--within HOURS` | 72 | finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
+| `--idle-traffic MB/S` | 2000 | the machine is idle while DRAM traffic stays under this |
+| `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while CPU use stays under this |
 | `--max-pressure PERCENT` | 1.0 | start no window while PSI memory `some avg10` is above this |
 | `--no-claim` | | never offline blocks; test free frames only |
 | `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
@@ -108,6 +130,8 @@ ZONE_MOVABLE, which holds no kernel data, so its blocks can be claimed in every 
   of them may land in a block that is claimed later in the pass.
 - If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
   next start, which reads `/run/flipscan.claim` and puts it back.
+- If the CPU has memory bandwidth counters and resctrl isn't mounted, flipscan mounts it on
+  `/sys/fs/resctrl`, and leaves it mounted.
 - Only one flipscan runs at a time: a second one exits, because the first one holds a lock on
   `/run/flipscan.lock`.
 
