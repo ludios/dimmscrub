@@ -411,20 +411,26 @@ impl Window {
         unsafe { *self.start.add(word) ^= 1 << bit };
     }
 
-    /// Every word that no longer holds what `fill(pattern)` stored.
-    fn compare(&self, pattern: Pattern) -> Vec<Flip> {
+    /// The words that no longer hold what `fill(pattern)` stored: the first `limit` of them,
+    /// and how many there are in all.
+    fn compare(&self, pattern: Pattern, limit: usize) -> (Vec<Flip>, usize) {
         let mut flips = Vec::new();
+        let mut count = 0;
         for word in 0..self.words {
             let pointer = unsafe { self.start.add(word) };
             let found = unsafe { pointer.read_volatile() };
-            if found != pattern.word(word) {
+            if found == pattern.word(word) {
+                continue;
+            }
+            count += 1;
+            if flips.len() < limit {
                 // The first read left the line in the cache.
                 evict_from_cache(pointer.cast(), WORD);
                 let reread = unsafe { pointer.read_volatile() };
                 flips.push(Flip { word, pattern, found, reread });
             }
         }
-        flips
+        (flips, count)
     }
 }
 
@@ -435,31 +441,46 @@ impl Drop for Window {
     }
 }
 
-/// Run every pattern through `window`, waiting `config.hold` between write and compare.
-/// Returns None if the wait was cut short by a stop request or by memory pressure.
-fn scan(window: &mut Window, config: &Config, inject: bool) -> Option<Vec<Flip>> {
-    let mut flips = Vec::new();
+/// Wait `config.hold`. Returns false if the wait was cut short by a stop request or by memory
+/// pressure.
+fn hold(config: &Config) -> bool {
+    let end = Instant::now() + config.hold;
+    while Instant::now() < end {
+        if !pause(Duration::from_secs(1).min(config.hold)) || !calm(config, 0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Run every pattern through `window`, waiting `config.hold` between write and compare, and
+/// report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
+/// `frames` holds the window's frame numbers as they were before the scan.
+/// Returns how many words read back wrong, and false if a wait was cut short.
+fn scan(window: &mut Window, frames: &[u64], config: &Config, inject: bool) -> (usize, bool) {
+    let mut count = 0;
     for (round, pattern) in PATTERNS.into_iter().enumerate() {
         window.fill(pattern);
         if inject && round == 0 {
             window.flip(window.words / 2, 13);
         }
-        let end = Instant::now() + config.hold;
-        while Instant::now() < end {
-            if !pause(Duration::from_secs(1).min(config.hold)) || !calm(config, 0) {
-                return None;
-            }
+        let held = hold(config);
+        // A wait that was cut short may still have been long enough for a word to flip.
+        let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(count));
+        report(window, frames, &flips);
+        count += all;
+        if !held {
+            return (count, false);
         }
-        flips.extend(window.compare(pattern));
     }
-    Some(flips)
+    (count, true)
 }
 
 /// Log each flip with its physical address, and retire each frame that still holds a wrong value.
 /// `frames` holds the window's frame numbers as they were before the scan.
 fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
     let mut retired = None;
-    for flip in flips.iter().take(MAX_FLIPS_LOGGED) {
+    for flip in flips {
         let page = flip.word * WORD / PAGE;
         let frame = frames[page];
         let expected = flip.pattern.word(flip.word);
@@ -491,9 +512,6 @@ fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
             };
         }
         log(CRITICAL, &message);
-    }
-    if flips.len() > MAX_FLIPS_LOGGED {
-        log(CRITICAL, &format!("{} further flips in this window not listed", flips.len() - MAX_FLIPS_LOGGED));
     }
 }
 
@@ -561,19 +579,22 @@ impl Scanner<'_> {
         let frames = window.frames(0, self.block_bytes as usize / PAGE)?;
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
-        let Some(flips) = scan(&mut window, self.config, inject) else {
+        let (flips, held) = scan(&mut window, &frames, self.config, inject);
+        self.flips += flips;
+        if flips > MAX_FLIPS_LOGGED {
+            log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
+        }
+        if !held {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
             return Ok(());
-        };
-        report(&window, &frames, &flips);
-        self.flips += flips.len();
+        }
         for &frame in &frames {
             self.coverage.mark(frame);
         }
         let first = block.index * self.block_bytes / PAGE as u64;
         let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
         let how = if claim.is_some() { "claimed" } else { "unclaimed" };
-        log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {} flips", block.index, frames.len(), flips.len()));
+        log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {flips} flips", block.index, frames.len()));
         // `window` is dropped before `claim`: the block must be empty again to be offlined.
         Ok(())
     }
@@ -671,12 +692,25 @@ mod tests {
         for pattern in PATTERNS {
             let mut window = Window::new(4 * PAGE).unwrap();
             window.fill(pattern);
-            assert!(window.compare(pattern).is_empty());
+            assert_eq!(window.compare(pattern, 1).1, 0);
             window.flip(700, 63);
-            let flips = window.compare(pattern);
-            assert_eq!(flips.len(), 1);
+            let (flips, count) = window.compare(pattern, 1);
+            assert_eq!(count, 1);
             assert_eq!((flips[0].word, flips[0].found ^ pattern.word(700)), (700, 1 << 63));
+            assert_eq!(flips[0].reread, flips[0].found);
         }
+    }
+
+    #[test]
+    fn compare_lists_at_most_limit_flips_but_counts_all() {
+        let mut window = Window::new(4 * PAGE).unwrap();
+        window.fill(PATTERNS[0]);
+        for word in [3, 400, 2000] {
+            window.flip(word, 0);
+        }
+        let (flips, count) = window.compare(PATTERNS[0], 2);
+        assert_eq!(flips.iter().map(|flip| flip.word).collect::<Vec<_>>(), [3, 400]);
+        assert_eq!(count, 3);
     }
 
     #[test]
