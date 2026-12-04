@@ -11,6 +11,7 @@ Checked against Linux 6.18 source on 2026-12-04 (with reviews by GPT-6 Pro, Astr
 - A failed offline makes `set_migratetype_isolate()` dump the unmovable page (about 6 kernel log lines).
 - Memory controllers XOR data with an address-dependent keystream, so 0xAA/0x55 don't make a checkerboard of charge; a pattern and its complement still put both values in every cell.
 - DDR5 on-die ECC corrects one bit per 128-bit word inside the chip, so one weak cell stays invisible to software.
+- With working ECC between DIMM and memory controller, a single wrong bit is corrected before flipscan's read, so flipscan logs nothing; EDAC counts it (`/sys/devices/system/edac/mc/mc*/ce_count`). flipscan doesn't read those counters. Untested: an uncorrectable error under flipscan's read should arrive as SIGBUS (BUS_MCEERR_AR), which flipscan doesn't handle, so it would die, and the next start would find the kernel's poisoned frame in the claimed block (`unclaim` covers that).
 - On xclank (Ryzen 9950X3D, 2 × DDR5, 64 GiB in 33 blocks of 2 GiB), PSI memory `some avg10` is often well above 1 (swap-ins), even with 27+ GiB available.
 
 Ideas from those reviews that aren't done:

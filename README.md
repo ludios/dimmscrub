@@ -4,6 +4,14 @@ Background scanner that tests the physical RAM of a running Linux machine and re
 that flip. More important for machines without ECC, but intended to be run on all Linux
 machines.
 
+Where ECC works, the memory controller corrects a single wrong bit on its way to the CPU, so
+flipscan never sees that bit. The kernel logs the correction instead (see `dmesg`, and the
+`ce_count` files under `/sys/devices/system/edac/mc`), if it has an EDAC driver for the
+controller and the firmware passes corrections on. flipscan's part there is to write and read
+every frame that it can reach, so that a cell that is going bad gets noticed. A flip that
+flipscan itself reports on a machine with ECC modules suggests that the ECC isn't working:
+some modules that claim ECC don't have it, and some motherboards don't turn it on.
+
 ## How it reaches RAM it does not own
 
 For each memory block in `/sys/devices/system/memory`:
