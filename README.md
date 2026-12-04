@@ -33,7 +33,7 @@ Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_
 
     cargo build --release
     install -m 755 target/release/flipscan /usr/local/bin/
-    install -m 644 flipscan.service /etc/systemd/system/
+    install -m 644 docs/flipscan.service /etc/systemd/system/
     systemctl enable --now flipscan
 
     journalctl -u flipscan -p crit          # flips

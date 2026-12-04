@@ -1,14 +1,14 @@
-# NixOS module. Not build-tested. Usage: imports = [ ./flipscan/flipscan.nix ];
+# NixOS module. Not build-tested. Usage: imports = [ ./flipscan/docs/flipscan.nix ];
 { pkgs, lib, ... }:
 let
   flipscan = pkgs.rustPlatform.buildRustPackage {
     pname = "flipscan";
     version = "0.1.0";
     src = lib.fileset.toSource {
-      root = ./.;
-      fileset = lib.fileset.unions [ ./src ./Cargo.toml ./Cargo.lock ];
+      root = ../.;
+      fileset = lib.fileset.unions [ ../src ../Cargo.toml ../Cargo.lock ];
     };
-    cargoLock.lockFile = ./Cargo.lock;
+    cargoLock.lockFile = ../Cargo.lock;
     # The unit tests lock memory, which the build sandbox may refuse.
     doCheck = false;
   };
