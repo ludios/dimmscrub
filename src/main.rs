@@ -1039,7 +1039,7 @@ fn hold(config: &Config) -> Option<Load> {
     let activity = Activity::now();
     let end = Instant::now() + config.hold;
     while Instant::now() < end {
-        if !pause(Duration::from_secs(1).min(config.hold)) || !memory_to_spare(0) {
+        if !pause(end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1))) || !memory_to_spare(0) {
             return None;
         }
     }
