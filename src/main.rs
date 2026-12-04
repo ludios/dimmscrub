@@ -361,7 +361,7 @@ impl Activity {
             return Load { idle: rate < config.idle_traffic, text };
         }
         // The kernel's iowait can go down, and so can idle when a CPU goes offline.
-        let busy = now.cpu.0.saturating_sub(self.cpu.0);
+        let busy  = now.cpu.0.saturating_sub(self.cpu.0);
         let total = now.cpu.1.saturating_sub(self.cpu.1);
         let text = format!("{:.1}% of CPU time busy (idle below {}%)", busy as f64 * 100.0 / total.max(1) as f64, config.idle_cpu);
         Load { idle: (busy as f64) < config.idle_cpu / 100.0 * total as f64, text }
