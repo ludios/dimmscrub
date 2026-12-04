@@ -181,13 +181,19 @@ fn mount_resctrl() {
     }
 }
 
-/// Bytes moved between the CPUs' L3 caches and DRAM so far, summed over all L3 caches; None
+/// Bytes moved so far between DRAM and the L3 caches on behalf of the tasks in resctrl's default
+/// group (all tasks, unless some were moved to other groups), summed over all L3 caches; None
 /// where resctrl isn't mounted, the CPU can't count them, or a counter reads "Unavailable".
 fn dram_traffic() -> Option<u64> {
     let mut bytes = None;
-    for cache in fs::read_dir(Path::new(RESCTRL).join("mon_data")).ok()? {
-        let count: u64 = read_trimmed(cache.ok()?.path().join("mbm_total_bytes")).ok()?.parse().ok()?;
-        bytes = Some(bytes.unwrap_or(0) + count);
+    for domain in fs::read_dir(Path::new(RESCTRL).join("mon_data")).ok()? {
+        let domain = domain.ok()?;
+        // Resources other than L3 can have monitoring domains too.
+        if !domain.file_name().to_string_lossy().starts_with("mon_L3_") {
+            continue;
+        }
+        let count: u64 = read_trimmed(domain.path().join("mbm_total_bytes")).ok()?.parse().ok()?;
+        bytes = Some(bytes.unwrap_or(0u64).checked_add(count)?);
     }
     bytes
 }
@@ -217,16 +223,26 @@ impl Activity {
         Activity { at: Instant::now(), traffic: dram_traffic(), cpu: cpu_ticks() }
     }
 
-    /// Whether the machine has been idle since this reading: by DRAM traffic where it can be
-    /// counted, otherwise by CPU use. This means the other programs only if we slept meanwhile.
+    /// Whether the machine has been idle since this reading: by DRAM traffic where both readings
+    /// counted it and the count grew, otherwise by CPU use. This means the other programs only if
+    /// we slept meanwhile. Less than a second after this reading, as after `--hold 0`, it's false:
+    /// so short a time says too little.
     fn idle_since(&self, config: &Config) -> bool {
         let now = Activity::now();
-        if let (Some(before), Some(after)) = (self.traffic, now.traffic) {
-            let seconds = now.at.duration_since(self.at).as_secs_f64();
-            return (after.saturating_sub(before) as f64) < config.idle_traffic * seconds;
+        let seconds = now.at.duration_since(self.at).as_secs_f64();
+        if seconds < 1.0 {
+            return false;
         }
-        let busy = now.cpu.0 - self.cpu.0;
-        let total = now.cpu.1 - self.cpu.1;
+        let traffic = match (self.traffic, now.traffic) {
+            (Some(before), Some(after)) => after.checked_sub(before),
+            _ => None,
+        };
+        if let Some(bytes) = traffic {
+            return (bytes as f64) < config.idle_traffic * seconds;
+        }
+        // The kernel's iowait can go down, and so can idle when a CPU goes offline.
+        let busy = now.cpu.0.saturating_sub(self.cpu.0);
+        let total = now.cpu.1.saturating_sub(self.cpu.1);
         (busy as f64) < config.idle_cpu / 100.0 * total as f64
     }
 }
