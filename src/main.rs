@@ -45,7 +45,7 @@ const WINDOW_FILE: &str = "/run/flipscan.window";
 /// Offlining may retry forever inside the kernel; a signal is the only way out.
 const STATE_TIMEOUT_SECS: libc::time_t = 60;
 const MAX_FLIPS_LOGGED: usize = 32;
-/// The most flips whose addresses `Status` keeps: the latest ones.
+/// The most flips whose addresses `Status` keeps.
 const MAX_FLIPS_PUBLISHED: usize = 256;
 /// More frames than this with a wrong value in one window point at unstable memory settings
 /// (timings, voltage, temperature) rather than at bad cells, so none of them are retired.
@@ -149,8 +149,10 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Give `file` the contents `bytes` all at once, so that a crash can't leave half of them, and a
-/// reader can't get half of them. If `public`, everyone may read the file, whatever our umask.
+/// Give `file` the contents `bytes` all at once, by way of `file` with ".new" after its name: a
+/// reader can't get half of them, and if we die halfway, `file` keeps what it had. (A power cut
+/// can still lose them: nothing is synced to disk.) We must be the only writer of `file`.
+/// If `public`, everyone may read the file, whatever our umask; otherwise the umask decides.
 fn replace(file: &Path, bytes: &[u8], public: bool) -> io::Result<()> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
@@ -302,7 +304,7 @@ impl Activity {
     }
 
     /// How busy the machine has been since this reading: by DRAM traffic where both readings
-    /// counted it and the count grew, otherwise by CPU use. This means the other programs only if
+    /// counted it and the count didn't go down, otherwise by CPU use. This means the other programs only if
     /// we slept meanwhile. Less than a second after this reading, as after `--hold 0`, the machine
     /// doesn't count as idle: so short a time says too little.
     fn load_since(&self, config: &Config) -> Load {
@@ -459,9 +461,12 @@ struct Status {
     pattern: usize,
     /// How busy the machine was when last watched.
     load: Option<Load>,
-    /// Flips found since the scanner started.
+    /// Words that read back wrong, since the scanner started.
     flips: usize,
-    /// The physical addresses of the latest of them, MAX_FLIPS_PUBLISHED at most.
+    /// The physical addresses of those of them that the scanner logged (MAX_FLIPS_LOGGED of
+    /// each window at most): the latest MAX_FLIPS_PUBLISHED. Where a word's page moved during
+    /// the scan, this is its address before the scan, and the other frame may be the one at
+    /// fault.
     flip_addresses: Vec<u64>,
 }
 
@@ -492,7 +497,7 @@ impl Status {
     }
 
     /// The contents of STATUS_FILE: a line for each field, as its name, a space, and its value.
-    /// Times are in seconds since 1970. A field that is None, or empty, has no line.
+    /// Times are in seconds since 1970. A field that is None, or empty, doesn't get a line.
     fn to_text(&self) -> String {
         let seconds = |time: SystemTime| format!("{:.3}", time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
         let mut fields = vec![
@@ -1073,7 +1078,8 @@ fn hold(config: &Config) -> Option<Load> {
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
 /// `frames` holds the window's frame numbers as they were before the scan. If `inject`, one bit
 /// is flipped after the first pattern is written, as a failing cell would. `status` is told each
-/// step, the addresses of the reported flips, and how busy the machine was during each wait.
+/// step, the flips with the addresses of the reported ones, and how busy the machine was during
+/// each wait that wasn't cut short.
 /// Returns how many words read back wrong; None if a wait was cut short, otherwise whether the
 /// machine was idle during both waits; and the window's pages with a word that still read wrong
 /// from RAM (more than MAX_RETIRED of them stands for at least that many).
@@ -1092,6 +1098,9 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         }
         status.begin(Step::Holding, Some(SystemTime::now() + config.hold));
         let held = hold(config);
+        if held.is_some() {
+            status.load = held.clone();
+        }
         status.begin(Step::Comparing, Some(SystemTime::now() + paced));
         // A wait that was cut short may still have been long enough for a word to flip.
         let (flips, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(count), &mut bad_pages);
@@ -1099,12 +1108,12 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         status.flip_addresses.extend(flips.iter().map(|flip| flip.address(frames)));
         let excess = status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
         status.flip_addresses.drain(..excess);
+        status.flips += all;
         count += all;
         let Some(load) = held else {
             return (count, None, bad_pages);
         };
         idle &= load.idle;
-        status.load = Some(load);
     }
     (count, Some(idle), bad_pages)
 }
@@ -1168,7 +1177,7 @@ struct Scanner<'a> {
     /// Frames scanned during the current pass.
     coverage: Coverage,
     /// What viewers are told; it also keeps the pass's count of claimed blocks, and the count
-    /// of flips.
+    /// of flips since start.
     status: Status,
     /// The seed of the current pass's patterns.
     seed: u64,
@@ -1225,11 +1234,11 @@ impl Scanner<'_> {
             in_window.mark(frame);
         }
         publish(WINDOW_FILE, &in_window.to_bytes());
+        drop(in_window);
         self.status.window_claimed = claim.is_some();
         let inject = self.inject && (claim.is_some() || !self.config.claim);
         self.inject &= !inject;
         let (flips, idle, bad_pages) = scan(&mut window, &frames, self.config, self.seed, inject, &mut self.status);
-        self.status.flips += flips;
         if flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", flips - MAX_FLIPS_LOGGED));
         }
@@ -1324,17 +1333,18 @@ impl Scanner<'_> {
         self.seed = random();
         // Whether the machine was idle before the rest says nothing about now.
         self.idle = false;
+        self.status.load = None;
         let deadline = progress.started + self.config.within;
         let continued_from = progress.next;
         let blocks: Vec<Block> = online_blocks()?.into_iter().filter(|block| block.index >= progress.next).collect();
         let mut previous = SystemTime::now();
-        self.status.pass = number;
-        self.status.started = progress.started;
-        self.status.deadline = deadline;
+        self.status.pass          = number;
+        self.status.started       = progress.started;
+        self.status.deadline      = deadline;
         self.status.counted_since = previous;
-        self.status.first = continued_from;
-        self.status.blocks = blocks.len();
-        self.status.claimed = 0;
+        self.status.first         = continued_from;
+        self.status.blocks        = blocks.len();
+        self.status.claimed       = 0;
         for (scanned, &block) in blocks.iter().enumerate() {
             self.status.next = block.index;
             self.status.visited = scanned;
