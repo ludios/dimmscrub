@@ -99,6 +99,43 @@ window zeroes its pages. It starts a window only when
 that leaves a tenth of RAM available, and drops the window if availability falls below a
 tenth during the wait.
 
+## Watching
+
+    flipscan watch      # what the running flipscan is doing, drawn anew every second; q quits
+    flipscan status     # the same picture, printed once
+
+Neither needs root. This is the test VM, 54 s into a pass with `--hold 3`:
+
+    flipscan on flipscan-vm
+    24 memory blocks of 128 MiB; each cell is 8 MiB of physical RAM
+              0x0 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx▓████████████▓▓▓▓██████████████▓
+       0x20000000 ▓██████████████▓▓▓█████████████▓▓▓█████████████▓xxxxxxxxxxxxxxxx
+       0x40000000 ▓██████████████▓HHHHHHHHHHHHHHHH░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+       0x60000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+      0x100000000 ░░░░░░░░░░░░░░░░hhh░▒░▒hhhhhh░▒░░░░▒▒hhh█████████████h░░░░░░░░░░
+      0x120000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░▒░░░░░▒
+    █ ▓ ▒ tested: all of the cell, half or more, less   W being written   H held
+    R being compared   w h r the same, in under half of the cell
+    : the block in turn   ░ not reached yet   x not tested   B flip
+    Now      block 9 at 0x48000000: holding pattern 1 of 2 in its frames; 1 s left
+    Pass     1, started Fri 13:58 (54 s ago); 9 of 24 blocks visited, 6 claimed
+    Tested   884 MiB of 2.8 GiB (30%), at 58.0 GiB/h
+    Done     about Fri 14:00 (in 89 s) at this pass's pace so far
+    Machine  idle when last watched: 0.0% of CPU time busy (idle below 5%)
+    Flips    none since the scanner started
+
+The map is physical RAM in address order, one memory block after another. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
+
+- `B`: a flip was found in the cell.
+- `W`, `H`, `R`: the window that is in RAM now has frames in the cell, and is being written, held, or compared. The letter is in lower case where the window has under half of the cell's frames. A claimed block's window is the block itself, apart from a few frames that the kernel took from elsewhere (the `h` cells above). The window of a block that couldn't be claimed is scattered over whatever RAM was free.
+- `█`, `▓`, `▒`: this pass has tested all of the cell's frames, half of them or more, or fewer.
+- `:`: it is the turn of the cell's block.
+- `?`: the pass visited the cell's block before flipscan was restarted. A restart continues the pass, but forgets which frames the pass had tested.
+- `x`: the pass visited the cell's block and didn't test these frames. Mostly, these are blocks that couldn't be claimed.
+- `░`: the pass hasn't reached the cell's block yet.
+
+"Done" extrapolates from the blocks that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; the deadline is `--within` after the pass's start. "Machine" is what flipscan measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
+
 ## When it finds something
 
 A `FLIP` line gives the physical address, the expected and found values, and a second read
@@ -165,6 +202,7 @@ A flip that flipscan itself reports, and that its second read confirms, is a rea
   options. Something that wants other options must then remount it.
 - Only one flipscan runs at a time: a second one exits, because the first one holds a lock on
   `/run/flipscan.lock`.
+- For `flipscan watch`, flipscan keeps three files that everyone may read: `/run/flipscan.status` (text, a line for each field), and `/run/flipscan.tested` and `/run/flipscan.window` (one bit for each 4 KiB frame of the physical address space, so 2 MiB each on a machine with 64 GiB).
 
 ## Testing
 

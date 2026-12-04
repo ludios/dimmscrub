@@ -142,7 +142,8 @@ When there are multiple good ways to implement something, especially involving s
 
 flipscan is a background scanner that tests the physical RAM of a running Linux machine and reports bits that flip. It's more important for machines without ECC, but is intended to be run on all Linux machines. README.md explains how it reaches RAM that it doesn't own, and is the user's documentation.
 
-- `src/main.rs`: all of the program, with its unit tests at the end.
+- `src/main.rs`: the scanner, with its unit tests at the end. It publishes what it is doing in `/run/flipscan.status`, `.tested` and `.window`.
+- `src/watch.rs`: `flipscan watch` and `flipscan status`, which draw a map of RAM from those files; unit tests at the end.
 - `docs/flipscan.service`: the systemd unit that README.md tells users to install.
 - `docs/flipscan.nix`: a NixOS module that builds the package and runs it as a service.
 - `tests/vm/`: a NixOS VM where flipscan runs as root (`tests/vm/vm`), and the tests that run it there (`tests/vm/test`).

@@ -12,8 +12,9 @@ self=$(realpath "$0")
 cd "$(dirname "$self")/../.."
 
 vm=tests/vm/vm
+binary=/flipscan/target/debug/flipscan
 # Scans every block without waiting for the VM to be idle, and starts each pass right after the last.
-flipscan='/flipscan/target/debug/flipscan --every 0 --within 0'
+flipscan="$binary --every 0 --within 0"
 
 # Run the shell code in $1 as root in the VM.
 guest() {
@@ -75,7 +76,7 @@ clean_up() {
                 "online Movable" | offline*) echo "$b is still $(cat $b/state) $(cat $b/valid_zones)"; exit 1 ;;
             esac
         done
-        rm -f /run/flipscan.claim /var/lib/flipscan/progress
+        rm -f /run/flipscan.claim /run/flipscan.status /run/flipscan.tested /run/flipscan.window /var/lib/flipscan/progress
     ' || fail "couldn't put the VM back the way it booted"
 }
 
@@ -313,7 +314,36 @@ test_progress() {
     grep -qE '^<6>flipscan: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
 }
 
-all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service hugetlb memory_short stuck_offline idle busy progress)
+# `flipscan status` draws a pass in progress, also for a user who isn't root: first a held window,
+# then tested frames. `flipscan watch` draws on a terminal until q is pressed. Both say when the
+# scanner has gone.
+test_status() {
+    local picture
+    picture=$(guest "$binary status")
+    grep -q "hasn't published anything" <<< "$picture" || fail "status didn't say that nothing is published: $picture"
+    start_flipscan '--hold 3'
+    picture=$(guest "for i in \$(seq 300); do
+            picture=\$(runuser -u nobody -- $binary status)
+            case \$picture in *'holding pattern'*) break ;; esac
+            sleep 0.1
+        done
+        echo \"\$picture\"")
+    grep -qE '^Now +block [0-9]+ at 0x[0-9a-f]+: holding pattern [12] of 2 in ' <<< "$picture" || fail "status didn't show a held pattern within 30 s: $picture"
+    grep -qE '^ +0x[0-9a-f]+ .*H' <<< "$picture" || fail "the map doesn't show the held window: $picture"
+    ! grep -q "isn't running" <<< "$picture" || fail "status took the scanner for gone: $picture"
+    await_log ': claimed, ' 60
+    picture=$(guest "$binary status")
+    grep -qE '^ +0x[0-9a-f]+ .*█' <<< "$picture" || fail "the map doesn't show the frames that the first claimed window tested: $picture"
+    grep -qE '^Tested +[0-9]+ MiB of ' <<< "$picture" || fail "status doesn't say how much is tested: $picture"
+    # script gives watch a terminal, which starts without a size.
+    picture=$(guest "(sleep 2; printf q) | script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; echo exit=\$?")
+    [[ $picture == *'holding pattern'*'q quits'*exit=0 ]] || fail "watch didn't draw the pass, or didn't end when q was pressed: $picture"
+    stop_flipscan > /dev/null
+    picture=$(guest "$binary status")
+    grep -q "isn't running" <<< "$picture" || fail "status didn't say that the scanner has gone: $picture"
+}
+
+all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance service hugetlb memory_short stuck_offline idle busy progress status)
 
 main() {
     if [[ ${1:-} == test_* ]]; then

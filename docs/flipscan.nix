@@ -15,6 +15,9 @@ let
   };
 in
 {
+  # For `flipscan watch` and `flipscan status`.
+  environment.systemPackages = [ flipscan ];
+
   systemd.services.flipscan = {
     description = "Background RAM bit-flip scanner";
     wantedBy = [ "multi-user.target" ];

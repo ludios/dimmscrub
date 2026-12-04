@@ -7,7 +7,9 @@
 //! Blocks that cannot be offlined get an unclaimed window instead, which tests whichever free
 //! frames the kernel hands out.
 
-use std::collections::BTreeSet;
+mod watch;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -370,7 +372,7 @@ enum Step {
     AwaitingIdle,
     /// That block waits until the machine has memory to spare.
     AwaitingMemory,
-    /// Claiming that block, then mapping and locking a window.
+    /// Claiming that block if it can be, then mapping and locking a window.
     Preparing,
     /// Writing pattern `Status::pattern` to the window.
     Writing,
@@ -380,6 +382,15 @@ enum Step {
     Comparing,
     /// Freeing the window and undoing the claim.
     Releasing,
+}
+
+impl Step {
+    const ALL: [Step; 8] = [Step::Resting, Step::AwaitingIdle, Step::AwaitingMemory, Step::Preparing, Step::Writing, Step::Holding, Step::Comparing, Step::Releasing];
+}
+
+/// The value of the field called `name` in `fields`; None if the field is missing or isn't a `T`.
+fn field<T: std::str::FromStr>(fields: &BTreeMap<&str, &str>, name: &str) -> Option<T> {
+    fields.get(name)?.parse().ok()
 }
 
 /// What the scanner tells viewers through STATUS_FILE.
@@ -484,6 +495,45 @@ impl Status {
         fields.iter().map(|(name, value)| format!("{name} {value}\n")).collect()
     }
 
+    /// The status that `to_text` gave as `text`; None if `text` is anything else.
+    fn parse(text: &str) -> Option<Status> {
+        let fields: BTreeMap<&str, &str> = text.lines().filter_map(|line| line.split_once(' ')).collect();
+        let time = |name: &str| UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(field(&fields, name)?).ok()?);
+        let step: String = field(&fields, "step")?;
+        let mut until = None;
+        if fields.contains_key("until") {
+            until = Some(time("until")?);
+        }
+        let mut load = None;
+        if let Some(text) = fields.get("load") {
+            load = Some(Load { idle: field(&fields, "idle")?, text: text.to_string() });
+        }
+        let mut flip_addresses = Vec::new();
+        for address in fields.get("flip_addresses").unwrap_or(&"").split_whitespace() {
+            flip_addresses.push(u64::from_str_radix(address.strip_prefix("0x")?, 16).ok()?);
+        }
+        Some(Status {
+            pid:            field(&fields, "pid")?,
+            pass:           field(&fields, "pass")?,
+            started:        time("started")?,
+            deadline:       time("deadline")?,
+            counted_since:  time("counted_since")?,
+            first:          field(&fields, "first")?,
+            next:           field(&fields, "next")?,
+            blocks:         field(&fields, "blocks")?,
+            visited:        field(&fields, "visited")?,
+            claimed:        field(&fields, "claimed")?,
+            step:           *Step::ALL.iter().find(|known| format!("{known:?}") == step)?,
+            since:          time("since")?,
+            until,
+            window_claimed: field(&fields, "window_claimed")?,
+            pattern:        field(&fields, "pattern")?,
+            load,
+            flips:          field(&fields, "flips")?,
+            flip_addresses,
+        })
+    }
+
     /// Write this to STATUS_FILE.
     fn publish(&self) {
         publish(STATUS_FILE, self.to_text().as_bytes());
@@ -559,21 +609,28 @@ fn block_size() -> io::Result<u64> {
     u64::from_str_radix(&hex, 16).map_err(|error| invalid(format!("block_size_bytes {hex:?}: {error}")))
 }
 
-/// All memory blocks that are online, in address order.
-fn online_blocks() -> io::Result<Vec<Block>> {
+/// All memory blocks, online or not, in address order.
+fn all_blocks() -> io::Result<Vec<Block>> {
     let mut blocks = Vec::new();
     for entry in fs::read_dir(MEMORY_SYSFS)? {
         let name = entry?.file_name();
         let index = name.to_str().and_then(|name| name.strip_prefix("memory")).and_then(|index| index.parse().ok());
-        let Some(index) = index else {
-            continue;
-        };
-        let block = Block { index };
+        if let Some(index) = index {
+            blocks.push(Block { index });
+        }
+    }
+    blocks.sort_by_key(|block| block.index);
+    Ok(blocks)
+}
+
+/// All memory blocks that are online, in address order.
+fn online_blocks() -> io::Result<Vec<Block>> {
+    let mut blocks = Vec::new();
+    for block in all_blocks()? {
         if block.state()? == "online" {
             blocks.push(block);
         }
     }
-    blocks.sort_by_key(|block| block.index);
     Ok(blocks)
 }
 
@@ -1045,9 +1102,31 @@ impl Coverage {
         self.bits.iter().map(|bits| u64::from(bits.count_ones())).sum()
     }
 
+    /// How many of `frames` are marked.
+    fn count(&self, frames: Range<u64>) -> u64 {
+        let mut count = 0;
+        let mut frame = frames.start;
+        while frame < frames.end {
+            let Some(&bits) = self.bits.get((frame / 64) as usize) else {
+                break;
+            };
+            // As many of this slot's frames as are in `frames`, from `frame` on.
+            let end = frames.end.min((frame / 64 + 1) * 64);
+            let mask = (u64::MAX >> (64 - (end - frame))) << (frame % 64);
+            count += u64::from((bits & mask).count_ones());
+            frame = end;
+        }
+        count
+    }
+
     /// The bits, 8 to a byte: frame `8 * n + b` is bit `b` of byte `n`.
     fn to_bytes(&self) -> Vec<u8> {
         self.bits.iter().flat_map(|bits| bits.to_le_bytes()).collect()
+    }
+
+    /// The coverage that `to_bytes` gave as `bytes`.
+    fn from_bytes(bytes: &[u8]) -> Coverage {
+        Coverage { bits: bytes.chunks_exact(8).map(|bits| u64::from_le_bytes(bits.try_into().unwrap())).collect() }
     }
 }
 
@@ -1323,7 +1402,9 @@ impl Scanner<'_> {
 fn usage() -> ! {
     eprintln!(
         "usage: flipscan [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
-         [--idle-cpu PERCENT] [--max-pressure PERCENT] [--no-claim] [--inject]"
+         [--idle-cpu PERCENT] [--max-pressure PERCENT] [--no-claim] [--inject]\n       \
+         flipscan watch     show what a running flipscan is doing, until q is pressed\n       \
+         flipscan status    print that once"
     );
     std::process::exit(2);
 }
@@ -1416,9 +1497,23 @@ fn start(config: &Config) -> io::Result<()> {
 }
 
 fn main() {
+    install_signal_handlers();
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut shown = None;
+    if arguments == ["watch"] {
+        shown = Some(watch::watch());
+    } else if arguments == ["status"] {
+        shown = Some(watch::status());
+    }
+    if let Some(result) = shown {
+        if let Err(error) = result {
+            eprintln!("flipscan: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let config = parse_args();
     assert_eq!(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }, PAGE as libc::c_long, "only 4 KiB pages are supported");
-    install_signal_handlers();
     // Be the first process the OOM killer picks, and the last the scheduler does.
     fs::write("/proc/self/oom_score_adj", "1000").expect("cannot set oom_score_adj");
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
@@ -1529,5 +1624,37 @@ mod tests {
         }
         assert_eq!(coverage.frames(), 3);
         assert!(coverage.has(64) && !coverage.has(65) && !coverage.has(1 << 30));
+    }
+
+    #[test]
+    fn coverage_counts_the_marked_frames_of_a_range() {
+        let mut coverage = Coverage::default();
+        for frame in [0, 5, 63, 64, 127, 128, 200] {
+            coverage.mark(frame);
+        }
+        for (frames, count) in [(0..0, 0), (0..1, 1), (1..5, 0), (0..64, 3), (5..65, 3), (63..129, 4), (64..128, 2), (129..1 << 40, 1), (0..u64::MAX, 7)] {
+            assert_eq!(coverage.count(frames.clone()), count, "{frames:?}");
+        }
+        let published = Coverage::from_bytes(&coverage.to_bytes());
+        assert_eq!(published.bits, coverage.bits);
+        assert_eq!(coverage.to_bytes()[..2], [0b0010_0001, 0]);
+    }
+
+    #[test]
+    fn status_survives_publishing() {
+        let time = |seconds: f64| UNIX_EPOCH + Duration::from_secs_f64(seconds);
+        let mut status = Status::new();
+        for at in [&mut status.started, &mut status.deadline, &mut status.counted_since, &mut status.since] {
+            *at = time(1_800_000_000.25);
+        }
+        assert_eq!(Status::parse(&status.to_text()), Some(status.clone()));
+        status.step = Step::Holding;
+        status.until = Some(time(1_800_000_030.5));
+        status.load = Some(Load { idle: true, text: "DRAM traffic 812 MB/s (idle below 2000)".to_string() });
+        status.flip_addresses = vec![0x1234_5678, 0xf_0000_0008];
+        assert_eq!(Status::parse(&status.to_text()), Some(status.clone()));
+        for damaged in ["", "pid 1\n", &status.to_text().replace("Holding", "Dozing"), &status.to_text().replace("0x1234", "1234")] {
+            assert_eq!(Status::parse(damaged), None, "{damaged:?}");
+        }
     }
 }
