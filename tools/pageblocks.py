@@ -1,33 +1,38 @@
 #!/usr/bin/env python3
-"""Says how much of this machine's RAM a claim of one 2 MiB pageblock at a time could reach.
+"""Says how much of this machine's RAM a claim of one pageblock at a time could reach.
 
-Reads /proc/kpageflags (so it needs root) for every online memory block, and sorts each pageblock
-(512 frames of 4 KiB) by what its frames hold now. It changes nothing. Usage: sudo python3 tools/pageblocks.py
+Reads /proc/kpageflags, /proc/iomem and /proc/pagetypeinfo (so it needs root), and sorts each
+pageblock (2 MiB on most machines) of RAM by what its frames hold now. It changes nothing.
+Usage: sudo python3 tools/pageblocks.py
+
+The result is a snapshot, and an estimate: the flags don't show a page that is pinned (for
+direct I/O or by a device), which a claim can't move either. Checked against Linux 6.18; the
+flag for reserved frames (bit 32) isn't part of the kernel's stable interface.
 """
 import os
+import re
 import sys
 from array import array
 from collections import Counter
 
 PAGE = 4096
-PAGEBLOCK = 512  # frames; pageblock_order is 9 on x86-64
 
-# Bits of a /proc/kpageflags entry (include/uapi/linux/kernel-page-flags.h).
-DIRTY, LRU, SLAB, BUDDY, SWAPBACKED = 4, 5, 7, 10, 14
-HUGE, HWPOISON, NOPAGE, OFFLINE, PGTABLE, RESERVED = 17, 19, 20, 23, 26, 32
+# Bits of a /proc/kpageflags entry (include/uapi/linux/kernel-page-flags.h, and
+# include/linux/kernel-page-flags.h for RESERVED and MLOCKED).
+DIRTY, LRU, SLAB, WRITEBACK, BUDDY, SWAPBACKED = 4, 5, 7, 8, 10, 14
+HUGE, UNEVICTABLE, HWPOISON, OFFLINE, PGTABLE, RESERVED, MLOCKED = 17, 18, 19, 23, 26, 32, 33
 
-# What a frame holds, from the most to the least certain obstacle to moving it away.
-KINDS = ["hole", "reserved", "slab", "page table", "hugetlb", "poisoned or ballooned", "other", "clean file", "dirty file", "anonymous or shmem", "free"]
-OBSTACLES = KINDS[:6]
+# What a frame holds. A frame of one of OBSTACLES keeps its pageblock from being claimed: the
+# kernel can't move it, or (hugetlb) a claim would leave it alone.
+OBSTACLES = ["not RAM", "reserved", "slab", "page table", "hugetlb", "poisoned", "ballooned"]
+KINDS = OBSTACLES + ["other", "clean file", "dirty file", "anonymous or shmem", "free"]
 
 
 def kind(flags):
-    """The kind (one of KINDS) of a frame whose kpageflags entry is `flags`."""
+    """The kind (one of KINDS, but not "not RAM") of a frame of RAM whose kpageflags entry is `flags`."""
     def has(bit):
         return flags >> bit & 1
 
-    if has(NOPAGE):
-        return "hole"
     if has(RESERVED):
         return "reserved"
     if has(SLAB):
@@ -36,35 +41,50 @@ def kind(flags):
         return "page table"
     if has(HUGE):
         return "hugetlb"
-    if has(HWPOISON) or has(OFFLINE):
-        return "poisoned or ballooned"
+    if has(HWPOISON):
+        return "poisoned"
+    if has(OFFLINE):
+        return "ballooned"
     if has(BUDDY):
         return "free"
-    if has(LRU):
+    # An unevictable page that isn't mlocked is one that can't be written out, such as a
+    # ramfs page, which can't be moved either.
+    if has(LRU) and not (has(UNEVICTABLE) and not has(MLOCKED) and not has(SWAPBACKED)):
         if has(SWAPBACKED):
             return "anonymous or shmem"
-        return "dirty file" if has(DIRTY) else "clean file"
-    # Without any of these flags: a kernel allocation that isn't slab (vmalloc, stacks, a driver's
-    # pages), a frame on a per-CPU free list, a zsmalloc or balloon page, or a page on its way
-    # to or from the LRU. The kernel can move only some of these.
+        return "dirty file" if has(DIRTY) or has(WRITEBACK) else "clean file"
+    # A kernel allocation that isn't slab (vmalloc, stacks, a driver's pages), a frame on a
+    # per-CPU free list, a zsmalloc page, or a page on its way to or from the LRU. The kernel
+    # can move only some of these.
     return "other"
 
 
-def online_blocks():
-    """(block size in bytes, the indexes of the online memory blocks in address order)."""
-    sysfs = "/sys/devices/system/memory"
-    with open(f"{sysfs}/block_size_bytes") as file:
-        size = int(file.read(), 16)
-    blocks = []
-    for name in os.listdir(sysfs):
-        if name.startswith("memory") and name[6:].isdigit():
-            with open(f"{sysfs}/{name}/state") as file:
-                if file.read().strip() == "online":
-                    blocks.append(int(name[6:]))
-    return size, sorted(blocks)
+def ram_ranges():
+    """The machine's RAM as (first frame, frame after the last) pairs, in address order."""
+    ranges = []
+    with open("/proc/iomem") as file:
+        for line in file:
+            found = re.fullmatch(r"([0-9a-f]+)-([0-9a-f]+) : System RAM\n", line)
+            if found:
+                first = -(-int(found[1], 16) // PAGE)
+                end = (int(found[2], 16) + 1) // PAGE
+                if end > first:
+                    ranges.append((first, end))
+    if not ranges or ranges[-1][1] <= 256:
+        sys.exit("/proc/iomem doesn't show where RAM is")
+    return ranges
 
 
-def gib(frames):
+def pageblock_frames():
+    """How many frames the kernel's pageblocks have."""
+    with open("/proc/pagetypeinfo") as file:
+        found = re.search(r"^Pages per block:\s+(\d+)$", file.read(4096), re.MULTILINE)
+    if not found:
+        sys.exit("/proc/pagetypeinfo doesn't give the pages per block")
+    return int(found[1])
+
+
+def size(frames):
     """`frames` as a size, in a column 11 characters wide."""
     if frames * PAGE < 2**30:
         return f"{frames * PAGE / 2**20:7.0f} MiB"
@@ -74,69 +94,79 @@ def gib(frames):
 def main():
     if os.geteuid() != 0:
         sys.exit("this reads /proc/kpageflags, which only root may read")
-    block_bytes, blocks = online_blocks()
-    block_frames = block_bytes // PAGE
+    if os.sysconf("SC_PAGE_SIZE") != PAGE:
+        sys.exit("this supports only 4 KiB pages")
+    pageblock = pageblock_frames()
+    ranges = ram_ranges()
     kind_of = {}  # kpageflags entry -> kind
     frames_by_kind = Counter()
     # A pageblock's verdict -> how many pageblocks got it.
     pageblocks = Counter()
     # A kind of obstacle -> how many pageblocks have a frame of it.
     pageblocks_with = Counter()
-    # Frames by kind, in the pageblocks whose every frame is free or on the LRU.
+    # Frames by kind, in the pageblocks whose every frame is free or movable as far as the flags show.
     frames_in_movable = Counter()
-    blocks_without_obstacle = 0
     with open("/proc/kpageflags", "rb", buffering=0) as file:
-        for block in blocks:
+        # Each pageblock that has RAM, once, with the ranges of RAM that it has.
+        first_block = ranges[0][0] // pageblock
+        end_block = -(-ranges[-1][1] // pageblock)
+        next_range = 0
+        for block in range(first_block, end_block):
+            start = block * pageblock
+            while next_range < len(ranges) and ranges[next_range][1] <= start:
+                next_range += 1
+            ram = []
+            for first, end in ranges[next_range:]:
+                if first >= start + pageblock:
+                    break
+                ram.append((max(first, start) - start, min(end, start + pageblock) - start))
+            if not ram:
+                continue
             entries = array("Q")
-            entries.frombytes(os.pread(file.fileno(), block_frames * 8, block * block_frames * 8))
-            if len(entries) != block_frames:
-                sys.exit(f"/proc/kpageflags gave {len(entries)} of block {block}'s {block_frames} entries")
-            block_has_obstacle = False
-            for start in range(0, block_frames, PAGEBLOCK):
-                kinds = Counter()
-                for flags, count in Counter(entries[start:start + PAGEBLOCK]).items():
+            # The file ends at the last frame of RAM, rounded up to 128 MiB.
+            raw = os.pread(file.fileno(), pageblock * 8, start * 8)
+            entries.frombytes(raw[:len(raw) // 8 * 8])
+            kinds = Counter()
+            for first, end in ram:
+                for flags, count in Counter(entries[first:end]).items():
                     if flags not in kind_of:
                         kind_of[flags] = kind(flags)
                     kinds[kind_of[flags]] += count
-                frames_by_kind.update(kinds)
-                obstacles = [name for name in OBSTACLES if kinds[name]]
-                for name in obstacles:
-                    pageblocks_with[name] += 1
-                if kinds["hole"] == PAGEBLOCK:
-                    continue
-                if obstacles:
-                    pageblocks["obstacle"] += 1
-                    block_has_obstacle = True
-                elif kinds["other"]:
-                    pageblocks["other"] += 1
-                else:
-                    pageblocks["movable"] += 1
-                    frames_in_movable.update(kinds)
-            blocks_without_obstacle += not block_has_obstacle
+            kinds["not RAM"] = pageblock - sum(kinds.values())
+            frames_by_kind.update(kinds)
+            obstacles = [name for name in OBSTACLES if kinds[name]]
+            for name in obstacles:
+                pageblocks_with[name] += 1
+            if obstacles:
+                pageblocks["obstacle"] += 1
+            elif kinds["other"]:
+                pageblocks["other"] += 1
+            else:
+                pageblocks["movable"] += 1
+                frames_in_movable.update(kinds)
 
-    ram = sum(frames_by_kind.values()) - frames_by_kind["hole"]
+    ram = sum(frames_by_kind.values()) - frames_by_kind["not RAM"]
     counted = sum(pageblocks.values())
-    print(f"{len(blocks)} online memory blocks of {block_bytes >> 20} MiB; {gib(ram).strip()} of RAM in {counted} pageblocks of 2 MiB\n")
-    print("Frames by what they hold:")
-    for name in KINDS:
-        if name != "hole" and frames_by_kind[name]:
-            print(f"  {gib(frames_by_kind[name])} {frames_by_kind[name] * 100 / ram:5.1f}%  {name}")
-    print("\nPageblocks:")
+    print(f"{size(ram).strip()} of RAM, in {counted} pageblocks of {size(pageblock).strip()}\n")
+    print("Frames of RAM by what they hold:")
+    for name in KINDS[1:]:
+        if frames_by_kind[name]:
+            print(f"  {size(frames_by_kind[name])} {frames_by_kind[name] * 100 / ram:5.1f}%  {name}")
+    print("\nPageblocks, with their share of all pageblocks that have RAM:")
     verdicts = [
-        ("movable", "every frame is free or on the LRU: a claim should get these"),
-        ("other", "no certain obstacle, but frames of the kind \"other\": a claim gets some of these"),
-        ("obstacle", "a frame that can't be moved (or hugetlb, which a claim would leave alone)"),
+        ("movable", "every frame was free, or a file's or a program's page: a claim gets these, unless a page is pinned"),
+        ("other", "some frames were of the kind \"other\", and the rest as above: a claim gets some of these"),
+        ("obstacle", "a frame was an obstacle: a claim doesn't get these"),
     ]
     for verdict, meaning in verdicts:
-        print(f"  {gib(pageblocks[verdict] * PAGEBLOCK)} {pageblocks[verdict] * 100 / counted:5.1f}%  {meaning}")
-    print("\nPageblocks that have a frame of each kind of obstacle (a pageblock can have several):")
+        print(f"  {size(pageblocks[verdict] * pageblock)} {pageblocks[verdict] * 100 / counted:5.1f}%  {meaning}")
+    print("\nPageblocks that had a frame of each kind of obstacle (a pageblock can have several kinds):")
     for name in OBSTACLES:
         if pageblocks_with[name]:
             print(f"  {pageblocks_with[name]:7}  {name}")
-    print("\nIn the pageblocks whose every frame is free or on the LRU:")
+    print("\nIn the pageblocks of the first group, the frames held:")
     for name in ["free", "clean file", "dirty file", "anonymous or shmem"]:
-        print(f"  {gib(frames_in_movable[name])}  {name}")
-    print(f"\nMemory blocks without a certain obstacle (those that offlining could claim at best): {blocks_without_obstacle} of {len(blocks)}")
+        print(f"  {size(frames_in_movable[name])}  {name}")
 
 
 main()
