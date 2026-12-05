@@ -67,6 +67,7 @@ clean_up() {
         systemctl stop dimmscrub
         pkill -x dimmscrub
         pkill -f "/dimmscrub/tests/vm/[p]in.py"
+        pkill -f "/dimmscrub/tests/vm/[h]ugepages.py"
         for i in $(seq 1200); do pgrep -x dimmscrub > /dev/null || break; sleep 0.1; done
         if mountpoint -q /mnt/fill; then umount /mnt/fill; fi
         echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
@@ -241,7 +242,7 @@ test_pinned() {
     grep -qE "^<7>dimmscrub: block $block: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: [1-9]" <<< "$log" ||
         fail "block $block, which has the pinned page at $address, wasn't tested without a pageblock: $log"
     # Bit b of byte n of the bitmap is frame 8 * n + b.
-    guest "python3 -c 'import sys; frame = $address // 4096; bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read(); sys.exit(bitmap[frame // 8] >> frame % 8 & 1)'" ||
+    guest "python3 -c 'import sys; frame = $address // 4096; bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read(); sys.exit(frame // 8 < len(bitmap) and bitmap[frame // 8] >> frame % 8 & 1)'" ||
         fail "dimmscrub counts the pinned page's frame at $address as tested"
     guest 'pgrep -f "/dimmscrub/tests/vm/[p]in.py" > /dev/null' || fail "pin.py is gone: $(guest 'cat /tmp/pin.out')"
 }

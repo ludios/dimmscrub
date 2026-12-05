@@ -70,7 +70,8 @@ struct Config {
     hold: Duration,
     /// Exit after this many passes over all blocks; 0 means never.
     passes: u32,
-    /// Start a pass at most this often, except that a boot ends the wait for the next one.
+    /// Start a pass at most this often, except that a boot, or a viewer's request, ends the wait
+    /// for the next one.
     every: Duration,
     /// Finish each pass this long after its start, scanning while the machine is busy if need be.
     within: Duration,
@@ -786,8 +787,11 @@ fn open_ramclaim() -> io::Result<fs::File> {
 /// and so the unit in which we claim frames through `claims` (an open RAMCLAIM).
 fn pageblock_bytes(claims: &fs::File) -> io::Result<usize> {
     let mut pages = 0u64;
-    if unsafe { libc::ioctl(claims.as_raw_fd(), RAMCLAIM_IOC_PAGEBLOCK_PAGES as _, &mut pages) } != 0 || pages == 0 {
+    if unsafe { libc::ioctl(claims.as_raw_fd(), RAMCLAIM_IOC_PAGEBLOCK_PAGES as _, &mut pages) } != 0 {
         return Err(io::Error::other(format!("{RAMCLAIM} doesn't tell the size of a pageblock: {}", io::Error::last_os_error())));
+    }
+    if pages == 0 {
+        return Err(invalid(format!("{RAMCLAIM} says that a pageblock has 0 pages")));
     }
     Ok(pages as usize * PAGE)
 }
@@ -806,15 +810,22 @@ struct Unclaimed {
     /// The kernel can't empty the pageblock now (EBUSY): something in it can't be moved, it has
     /// a huge page of a hugetlb pool, or memory is being offlined.
     busy: usize,
-    /// The pageblock isn't all online RAM of one zone (ENXIO).
+    /// The pageblock isn't all online memory of one zone (ENXIO).
     absent: usize,
-    /// Memory was too short to move the pageblock's contents to (ENOMEM).
+    /// Memory was too short: this pageblock's claim failed for that (ENOMEM), or the pageblock
+    /// came after one whose claim did, or after the machine ran out of memory to spare.
     short: usize,
+    /// The claim failed for a reason that this program doesn't know.
+    other: usize,
 }
 
 impl std::fmt::Display for Unclaimed {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(formatter, "pageblocks left out: {} that the kernel can't empty, {} not all RAM, {} for lack of memory", self.busy, self.absent, self.short)
+        write!(formatter, "pageblocks left out: {} that the kernel can't empty, {} not all online memory, {} for lack of memory", self.busy, self.absent, self.short)?;
+        if self.other > 0 {
+            write!(formatter, ", {} for reasons unknown", self.other)?;
+        }
+        Ok(())
     }
 }
 
@@ -841,10 +852,10 @@ struct Window {
 impl Window {
     /// Claim what can be claimed of the block of `bytes` bytes whose first frame is
     /// `first_frame`, a pageblock at a time, and map it. The claims keep to PACE, because the
-    /// kernel moves the old contents of a claimed pageblock elsewhere. A stop request ends the
-    /// claiming early.
-    /// Fails if RAMCLAIM can't be used, or refuses a pageblock for a reason that `Unclaimed`
-    /// doesn't know.
+    /// kernel moves the old contents of a pageblock elsewhere, even of some that it then refuses.
+    /// A stop request ends the claiming early, and so does a shortage of memory, which counts
+    /// the pageblocks that are left as `Unclaimed::short`.
+    /// Fails if RAMCLAIM can't be used.
     fn claim(first_frame: u64, bytes: usize) -> io::Result<Window> {
         let claims = open_ramclaim()?;
         let pageblock = pageblock_bytes(&claims)?;
@@ -862,15 +873,35 @@ impl Window {
             if STOP.load(Ordering::Relaxed) {
                 break;
             }
+            let left = (bytes - offset) / pageblock;
+            // Other programs may have taken what the machine had to spare when the block's turn came.
+            if !memory_to_spare(0) {
+                window.unclaimed.short += left;
+                break;
+            }
             let range = RamclaimRange { pfn: first_frame + (offset / PAGE) as u64, nr_pages: (pageblock / PAGE) as u64 };
             if unsafe { libc::ioctl(descriptor, RAMCLAIM_IOC_CLAIM as _, &range) } != 0 {
                 let error = io::Error::last_os_error();
                 match error.raw_os_error() {
-                    Some(libc::EBUSY)  => window.unclaimed.busy   += 1,
-                    Some(libc::ENXIO)  => window.unclaimed.absent += 1,
-                    Some(libc::ENOMEM) => window.unclaimed.short  += 1,
-                    _ => return Err(io::Error::new(error.kind(), format!("claiming physical 0x{:x}: {error}", range.pfn * PAGE as u64))),
+                    Some(libc::EBUSY) => window.unclaimed.busy += 1,
+                    // The kernel only looked at such a pageblock.
+                    Some(libc::ENXIO) => {
+                        window.unclaimed.absent += 1;
+                        continue;
+                    }
+                    // Each further claim would make the kernel look for memory again.
+                    Some(libc::ENOMEM) => {
+                        window.unclaimed.short += left;
+                        break;
+                    }
+                    _ => {
+                        if window.unclaimed.other == 0 {
+                            log(WARNING, &format!("claiming physical 0x{:x}: {error}; left out, as are others of its block that fail in unknown ways", range.pfn * PAGE as u64));
+                        }
+                        window.unclaimed.other += 1;
+                    }
                 }
+                pacer.wait(pageblock);
                 continue;
             }
             // A mapping of RAMCLAIM at a frame's physical address is of that frame.
@@ -899,7 +930,8 @@ impl Window {
         let protection = libc::PROT_READ | libc::PROT_WRITE;
         let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, protection, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
         assert_ne!(start, libc::MAP_FAILED, "mmap failed");
-        Window { claims: None, start: start.cast(), words: bytes / WORD, first_frame, mapped: vec![0..bytes / WORD], unclaimed: Unclaimed::default() }
+        let all = 0..bytes / WORD;
+        Window { claims: None, start: start.cast(), words: bytes / WORD, first_frame, mapped: vec![all], unclaimed: Unclaimed::default() }
     }
 
     /// How many bytes of the block are mapped.
@@ -1206,7 +1238,7 @@ struct Scanner<'a> {
     seed: u64,
     /// Where `Progress` is kept across restarts, if anywhere.
     progress_file: Option<PathBuf>,
-    /// `--inject` was given, and no window has got the flip yet.
+    /// `--inject` was given, and a window hasn't got the flip yet.
     inject_pending: bool,
     /// Whether the machine was idle when last watched: while the last window sat in RAM, or
     /// while a block waited for its turn.
@@ -1216,13 +1248,19 @@ struct Scanner<'a> {
 impl Scanner<'_> {
     /// Scan the frames of `block` that the kernel lets us claim.
     /// Returns whether the block has had its turn: true if the scan was completed, or none of
-    /// the block's frames could be claimed; false if the scan was abandoned, because memory is
-    /// wanted elsewhere or we are stopping.
+    /// the block's frames could be claimed; false if the window or its scan was abandoned,
+    /// because memory is wanted elsewhere or we are stopping.
     fn scan_block(&mut self, block: Block) -> io::Result<bool> {
         self.status.begin(Step::Preparing, None);
         let mut window = Window::claim(block.index * self.block_bytes / PAGE as u64, self.block_bytes as usize)?;
         // A stop request ends the claiming early, so the window may lack frames that it could have.
         if STOP.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // A window that was cut short for lack of memory is given up while memory is still short,
+        // so that the block's turn comes again; if memory is back, its other pageblocks are tested.
+        if window.unclaimed.short > 0 && !memory_to_spare(self.block_bytes - window.bytes() as u64) {
+            log(DEBUG, &format!("block {}: window abandoned, memory is wanted elsewhere; {}", block.index, window.unclaimed));
             return Ok(false);
         }
         if window.mapped.is_empty() {
@@ -1393,7 +1431,8 @@ impl Scanner<'_> {
                 return false;
             }
         }
-        true
+        // A pass that began now would only forget what the last one tested.
+        !STOP.load(Ordering::Relaxed)
     }
 
     /// Make passes over all online blocks until stopped or `config.passes` is reached. A pass
@@ -1443,7 +1482,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: dimmscrub [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
          [--idle-cpu PERCENT] [--max-pressure PERCENT] [--inject]\n       \
-         dimmscrub watch     show what a running dimmscrub is doing, until q is pressed\n       \
+         dimmscrub watch     show what a running dimmscrub is doing, until q is pressed; while it rests\n                           \
+         between passes, r starts the next pass\n       \
          dimmscrub status    print that once"
     );
     std::process::exit(2);
