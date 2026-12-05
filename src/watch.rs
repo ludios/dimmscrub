@@ -3,13 +3,14 @@
 //! STATUS_FILE, TESTED_FILE and WINDOW_FILE.
 
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Coverage, PAGE, RESCAN_FILE, STATUS_FILE, STOP, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, read_trimmed, replace};
+use super::{Coverage, PAGE, RESCAN_FILE, STATUS_FILE, STOP, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, read_trimmed};
 
 // How text is drawn on a terminal, as the parameters of an SGR escape sequence.
 const PLAIN:   &str = "";
@@ -118,14 +119,16 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// `part` as a percentage of `whole`, such as "34%"; with a decimal under 10%, such as "0.5%",
-/// so that a little doesn't read as nothing.
+/// `part` as a percentage of `whole` (which isn't 0), rounded down, such as "34%"; with a decimal
+/// under 10%, such as "0.5%", and as "<0.1%" under that, so that a little doesn't read as nothing.
 fn share(part: u64, whole: u64) -> String {
-    let percent = part as f64 * 100.0 / whole.max(1) as f64;
-    if part > 0 && percent < 10.0 {
+    let percent = part as f64 * 100.0 / whole as f64;
+    if part == 0 || percent >= 10.0 {
+        format!("{}%", percent.floor())
+    } else if percent >= 0.1 {
         format!("{:.1}%", (percent * 10.0).floor() / 10.0)
     } else {
-        format!("{}%", percent.floor())
+        "<0.1%".to_string()
     }
 }
 
@@ -210,7 +213,7 @@ fn legend(restarted: bool) -> [Vec<(&'static str, &'static str, &'static str)>; 
         ("█ ▓ ▒", GREEN, "tested: all of the cell, half or more, less"),
         ("x", DIM, "not tested"),
         ("░", DIM, "not reached yet"),
-        ("B", ALARM, "flip"),
+        ("B", ALARM, "flip since the scanner started"),
     ];
     if restarted {
         pass.push(("?", DIM, "visited before the restart"));
@@ -315,7 +318,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         doing = "the scanner isn't running".to_string();
     } else if let Some((until, left)) = status.until.and_then(|until| Some((until, ahead(until)?))) {
         doing += &match status.step {
-            Step::Resting => format!("; pass {} starts {} (in {})", status.pass + 1, clock(until), span(left)),
+            Step::Resting => format!("; pass {} starts {} (in {})", status.pass.saturating_add(1), clock(until), span(left)),
             Step::AwaitingIdle => format!("; it stops waiting for that {} (in {})", clock(until), span(left)),
             _ => format!("; {} left", span(left)),
         };
@@ -336,10 +339,13 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     facts.push(("Pass", PLAIN, pass));
 
     let bytes = seen.tested.frames() * PAGE as u64;
-    let mut tested = format!("{} of {} ({})", size(bytes), size(seen.total), share(bytes, seen.total));
+    let mut tested = format!("{} of {} ({})", size(bytes), size(seen.total.max(1)), share(bytes, seen.total.max(1)));
     if status.pass > 0 {
         // Whether the picture is of a pass that goes on is otherwise for the reader to work out.
-        tested += &format!(" {} pass {}", if resting { "in" } else { "so far in" }, status.pass);
+        tested += &format!(" {} pass {}", if seen.running && !halted { "so far in" } else { "in" }, status.pass);
+        if status.first > 0 {
+            tested += ", since the restart";
+        }
     }
     // How long this scanner has been at the pass, which a scanner that was killed leaves unknown.
     let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
@@ -530,11 +536,12 @@ impl Drop for Terminal {
 /// draws the picture in the terminal's new size at once.
 extern "C" fn on_resize(_signal: libc::c_int) {}
 
-/// What the line of keys under the picture of `seen` says, and whether r is one of the keys: it
-/// is while the scanner rests until a set time, and hasn't been asked already. `asked` says
-/// whether RESCAN_FILE is there, which it is from a request until the scanner takes it.
-fn keys(seen: &Seen, asked: bool) -> (String, bool) {
-    let resting = seen.running && seen.status.as_ref().is_some_and(|status| status.step == Step::Resting && status.until.is_some());
+/// What the line of keys under the picture of `seen` at time `now` says, and whether r is one of
+/// the keys: it is while the scanner rests until a time that is still to come, and hasn't been
+/// asked already. `asked` says whether RESCAN_FILE is there, which it is from a request until the
+/// scanner takes it.
+fn keys(seen: &Seen, asked: bool, now: SystemTime) -> (String, bool) {
+    let resting = seen.running && seen.status.as_ref().is_some_and(|status| status.step == Step::Resting && status.until.is_some_and(|until| until > now));
     if resting && asked {
         ("q quits   the scanner has been asked to start the next pass now".to_string(), false)
     } else if resting {
@@ -557,9 +564,10 @@ pub fn watch() -> io::Result<()> {
     while !STOP.load(Ordering::Relaxed) {
         let (width, height) = terminal_size().unwrap_or((80, 24));
         let seen = Seen::read()?;
-        let mut lines = draw(&seen, width, height - 1, true, SystemTime::now());
+        let now = SystemTime::now();
+        let mut lines = draw(&seen, width, height - 1, true, now);
         lines.truncate(height - 1);
-        let (text, may_ask) = keys(&seen, Path::new(RESCAN_FILE).exists());
+        let (text, may_ask) = keys(&seen, Path::new(RESCAN_FILE).exists(), now);
         let mut line = Row::new(width, true);
         line.put(DIM, &text);
         lines.push(line.finish());
@@ -576,12 +584,24 @@ pub fn watch() -> io::Result<()> {
         let mut pressed = [0u8; 64];
         let count = unsafe { libc::read(0, pressed.as_mut_ptr().cast(), pressed.len()) };
         let interrupted = count < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+        if interrupted {
+            continue;
+        }
         // A read that gives nothing, or fails for good, means that the terminal has hung up.
-        if !interrupted && (count <= 0 || pressed[..count as usize].contains(&b'q')) {
+        if count <= 0 {
             break;
         }
-        if !interrupted && may_ask && pressed[..count as usize].contains(&b'r') {
-            replace(Path::new(RESCAN_FILE), &[])?;
+        let pressed = &pressed[..count as usize];
+        // Before q, which may come in the same read.
+        if may_ask && pressed.contains(&b'r') {
+            // Several viewers may ask at once, and whichever file is there asks.
+            let asked = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(RESCAN_FILE);
+            if let Err(error) = asked {
+                return Err(io::Error::new(error.kind(), format!("{RESCAN_FILE}: {error}")));
+            }
+        }
+        if pressed.contains(&b'q') {
+            break;
         }
     }
     Ok(())
@@ -669,38 +689,49 @@ mod tests {
         assert!(text("Done").starts_with("about ") && text("Done").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Done"));
         assert_eq!(text("Machine"), "not watched yet");
         assert_eq!(text("Flips"), "1 since the scanner started, the latest at 0x21008; see journalctl -u dimmscrub -p crit");
+        // A scanner that was killed in the middle of a pass.
+        seen.running = false;
+        let facts = super::facts(&seen, now);
+        assert_eq!(facts[0], ("Now", PLAIN, "the scanner isn't running".to_string()));
+        assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1");
+        assert!(facts.iter().all(|fact| fact.0 != "Done"));
+        seen.running = true;
         // The pass ended 10 min ago, after 50 min, and the next one starts in 2 h.
         let status = seen.status.as_mut().unwrap();
         status.step = Step::Resting;
+        status.visited = 4;
         status.started = now - Duration::from_secs(3600);
         status.since = now - Duration::from_secs(600);
         status.until = Some(now + Duration::from_secs(7200));
         let facts = super::facts(&seen, now);
         let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
         assert!(text("Now").starts_with("resting between passes; pass 2 starts ") && text("Now").ends_with(" (in 2.0 h)"), "{}", text("Now"));
-        assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 2 of 4 blocks visited"), "{}", text("Pass"));
+        assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 4 of 4 blocks visited"), "{}", text("Pass"));
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) in pass 1, at 52 KiB/h");
         assert!(facts.iter().all(|fact| fact.0 != "Done"));
-        seen.running = false;
+        // A restart continued the pass, and forgot what it had tested before.
+        seen.status.as_mut().unwrap().first = 2;
         let facts = super::facts(&seen, now);
-        assert_eq!(facts[0], ("Now", PLAIN, "the scanner isn't running".to_string()));
-        assert!(facts.iter().all(|fact| fact.0 != "Done"));
+        assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1, since the restart, at 52 KiB/h");
     }
 
     #[test]
     fn r_is_offered_only_to_a_scanner_that_rests_until_a_set_time() {
         let mut seen = seen();
-        assert_eq!(keys(&seen, false), ("q quits".to_string(), false), "a pass is in progress");
+        let now = SystemTime::now();
+        assert_eq!(keys(&seen, false, now), ("q quits".to_string(), false), "a pass is in progress");
         let status = seen.status.as_mut().unwrap();
         status.step = Step::Resting;
-        assert!(!keys(&seen, false).1, "the rest's end isn't published yet");
-        seen.status.as_mut().unwrap().until = Some(SystemTime::now());
-        assert_eq!(keys(&seen, false), ("q quits   r starts the next pass now".to_string(), true));
-        assert_eq!(keys(&seen, true), ("q quits   the scanner has been asked to start the next pass now".to_string(), false));
+        assert!(!keys(&seen, false, now).1, "the rest's end isn't published yet");
+        seen.status.as_mut().unwrap().until = Some(now);
+        assert!(!keys(&seen, false, now).1, "the rest is over");
+        seen.status.as_mut().unwrap().until = Some(now + Duration::from_secs(1));
+        assert_eq!(keys(&seen, false, now), ("q quits   r starts the next pass now".to_string(), true));
+        assert_eq!(keys(&seen, true, now), ("q quits   the scanner has been asked to start the next pass now".to_string(), false));
         seen.running = false;
-        assert!(!keys(&seen, false).1);
+        assert!(!keys(&seen, false, now).1);
         seen.status = None;
-        assert!(!keys(&seen, false).1);
+        assert!(!keys(&seen, false, now).1);
     }
 
     #[test]
@@ -717,7 +748,7 @@ mod tests {
             assert_eq!(span(Duration::from_secs(seconds)), text);
         }
         assert_eq!([size(4096), size(32 << 20), size(3 << 29)], ["4 KiB", "32 MiB", "1.5 GiB"]);
-        assert_eq!([share(0, 100), share(339, 61945), share(1, 100_000), share(99, 1000), share(1, 10), share(999, 1000), share(5, 0)], ["0%", "0.5%", "0.0%", "9.9%", "10%", "99%", "500%"]);
+        assert_eq!([share(0, 100), share(339, 61945), share(1, 100_000), share(1, 1000), share(99, 1000), share(1, 10), share(999, 1000)], ["0%", "0.5%", "<0.1%", "0.1%", "9.9%", "10%", "99%"]);
     }
 
     #[test]
@@ -729,7 +760,7 @@ mod tests {
         };
         assert_eq!(starts(200), ["█", "W"]);
         let lines = draw(&seen, 200, 40, false, SystemTime::now());
-        assert!(lines.iter().any(|line| line.starts_with("█ ▓ ▒ tested") && line.ends_with("B flip")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("█ ▓ ▒ tested") && line.ends_with("B flip since the scanner started")), "{lines:?}");
         assert!(lines.iter().any(|line| line.starts_with("W being written") && line.ends_with(": the block in turn")), "{lines:?}");
         // A narrow picture breaks the groups further, at entries.
         assert!(draw(&seen, 60, 40, false, SystemTime::now()).iter().all(|line| line.chars().count() <= 60));
