@@ -49,10 +49,13 @@ dimmscrub exits with status 1 when a check at start fails: for a kernel without 
 
 - x86-64 with 4 KiB pages: the driver is for x86-64 only, and so is dimmscrub's eviction of a
   window from the CPU's caches
-- a kernel with the `ramclaim` driver (`CONFIG_RAMCLAIM`, which needs `CONFIG_COMPACTION`,
-  `CONFIG_MEMORY_HOTPLUG` and `CONFIG_MEMORY_FAILURE`): see above. If it is built as a module,
-  it must be loaded before dimmscrub starts: `docs/dimmscrub.service` loads it; to run
-  dimmscrub without that unit, `modprobe ramclaim` first
+- a kernel with the `ramclaim` driver (`CONFIG_RAMCLAIM`, which needs `CONFIG_CONTIG_ALLOC`
+  and `CONFIG_MEMORY_FAILURE`): see above. If it is built as a module, it must be loaded
+  before dimmscrub starts: `docs/dimmscrub.service` loads it, through systemd's
+  `modprobe@.service` (systemd 245 or later); to run dimmscrub without that unit,
+  `modprobe ramclaim` first
+- `CONFIG_MEMORY_HOTPLUG`, for the memory blocks in `/sys/devices/system/memory`, which
+  dimmscrub scans one after another
 - root (`/dev/ramclaim` needs `CAP_SYS_ADMIN`)
 
 dimmscrub hasn't been run on a machine with several NUMA nodes since it claims frames this way. The kernel moves a claimed frame's page to another frame of the same node if it can.
@@ -70,7 +73,8 @@ Optional:
     systemctl enable --now dimmscrub
 
 On NixOS, import `docs/dimmscrub.nix` instead (it loads the driver, but doesn't provide the
-kernel that has it). Or, on our nixpkgs fork, set `services.dimmscrub.enable = true;` without
+kernel that has it). Reboot into that kernel before dimmscrub starts: without the driver,
+dimmscrub exits with status 1, and the unit doesn't start it again. Or, on our nixpkgs fork, set `services.dimmscrub.enable = true;` without
 that import (both define the dimmscrub unit). The fork's module has an option for each flag
 below except `--passes` and `--inject`, named after the flag (`idleTraffic` for
 `--idle-traffic`).
@@ -198,8 +202,9 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
 - Huge pages of a hugetlb pool, free or in use, are left alone: the kernel refuses a pageblock
   that has one, so the RAM of the pools isn't tested.
 - A window's frames don't count as dimmscrub's memory anywhere (not in its RSS, nor against a
-  cgroup's limit): while dimmscrub has them, `MemFree` and `MemAvailable` are lower by the
-  window's size.
+  cgroup's limit): while dimmscrub has them, `MemFree` and `MemAvailable` are lower by about the
+  window's size, and for some seconds after it gives them back, they can still be lower by a
+  part of it.
 - If resctrl isn't mounted, dimmscrub mounts it on `/sys/fs/resctrl` wherever the kernel and
   CPU support it, even without bandwidth counters, and leaves it mounted with the default
   options. Something that wants other options must then remount it.
