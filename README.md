@@ -102,7 +102,7 @@ the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
 | `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
 | `--no-claim` | | don't claim blocks; test free frames only (at start, a claim that a killed dimmscrub left is still undone) |
-| `--inject` | | flip one bit in the first claimed window, to test the alert and retirement path |
+| `--inject` | | flip one bit in the first claimed window (the first window where dimmscrub doesn't claim blocks), to test the alert and retirement path |
 
 It sets its own `oom_score_adj` to 1000 and nice level to 19. It writes and compares a window
 at 512 MiB/s, so that other programs keep nearly all of the memory bandwidth; a 2 GiB block
