@@ -5,10 +5,11 @@
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Coverage, PAGE, STATUS_FILE, STOP, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, read_trimmed};
+use super::{Coverage, PAGE, RESCAN_FILE, STATUS_FILE, STOP, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, read_trimmed, replace};
 
 // How text is drawn on a terminal, as the parameters of an SGR escape sequence.
 const PLAIN:   &str = "";
@@ -508,8 +509,23 @@ impl Drop for Terminal {
 /// draws the picture in the terminal's new size at once.
 extern "C" fn on_resize(_signal: libc::c_int) {}
 
+/// What the line of keys under the picture of `seen` says, and whether r is one of the keys: it
+/// is while the scanner rests until a set time, and hasn't been asked already. `asked` says
+/// whether RESCAN_FILE is there, which it is from a request until the scanner takes it.
+fn keys(seen: &Seen, asked: bool) -> (String, bool) {
+    let resting = seen.running && seen.status.as_ref().is_some_and(|status| status.step == Step::Resting && status.until.is_some());
+    if resting && asked {
+        ("q quits   the scanner has been asked to start the next pass now".to_string(), false)
+    } else if resting {
+        ("q quits   r starts the next pass now".to_string(), true)
+    } else {
+        ("q quits".to_string(), false)
+    }
+}
+
 /// Show the picture on the terminal, drawn anew every second, until q is pressed or a signal
-/// asks us to stop. Fails unless we are root and have a terminal.
+/// asks us to stop; r asks a resting scanner for its next pass at once. Fails unless we are root
+/// and have a terminal.
 pub fn watch() -> io::Result<()> {
     require_root()?;
     let _terminal = Terminal::take()?;
@@ -519,11 +535,13 @@ pub fn watch() -> io::Result<()> {
     assert_eq!(status, 0, "sigaction(SIGWINCH) failed");
     while !STOP.load(Ordering::Relaxed) {
         let (width, height) = terminal_size().unwrap_or((80, 24));
-        let mut lines = draw(&Seen::read()?, width, height - 1, true, SystemTime::now());
+        let seen = Seen::read()?;
+        let mut lines = draw(&seen, width, height - 1, true, SystemTime::now());
         lines.truncate(height - 1);
-        let mut keys = Row::new(width, true);
-        keys.put(DIM, "q quits");
-        lines.push(keys.finish());
+        let (text, may_ask) = keys(&seen, Path::new(RESCAN_FILE).exists());
+        let mut line = Row::new(width, true);
+        line.put(DIM, &text);
+        lines.push(line.finish());
         // Between the two ?2026 sequences, a terminal that knows them doesn't show a picture
         // that is half drawn.
         let picture = format!("\x1b[?2026h\x1b[H{}\x1b[J\x1b[?2026l", lines.join("\r\n"));
@@ -540,6 +558,9 @@ pub fn watch() -> io::Result<()> {
         // A read that gives nothing, or fails for good, means that the terminal has hung up.
         if !interrupted && (count <= 0 || pressed[..count as usize].contains(&b'q')) {
             break;
+        }
+        if !interrupted && may_ask && pressed[..count as usize].contains(&b'r') {
+            replace(Path::new(RESCAN_FILE), &[])?;
         }
     }
     Ok(())
@@ -631,6 +652,22 @@ mod tests {
         let facts = super::facts(&seen, now);
         assert_eq!(facts[0], ("Now", PLAIN, "the scanner isn't running".to_string()));
         assert!(facts.iter().all(|fact| fact.0 != "Done"));
+    }
+
+    #[test]
+    fn r_is_offered_only_to_a_scanner_that_rests_until_a_set_time() {
+        let mut seen = seen();
+        assert_eq!(keys(&seen, false), ("q quits".to_string(), false), "a pass is in progress");
+        let status = seen.status.as_mut().unwrap();
+        status.step = Step::Resting;
+        assert!(!keys(&seen, false).1, "the rest's end isn't published yet");
+        seen.status.as_mut().unwrap().until = Some(SystemTime::now());
+        assert_eq!(keys(&seen, false), ("q quits   r starts the next pass now".to_string(), true));
+        assert_eq!(keys(&seen, true), ("q quits   the scanner has been asked to start the next pass now".to_string(), false));
+        seen.running = false;
+        assert!(!keys(&seen, false).1);
+        seen.status = None;
+        assert!(!keys(&seen, false).1);
     }
 
     #[test]

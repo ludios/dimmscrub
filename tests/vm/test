@@ -72,7 +72,7 @@ clean_up() {
         echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
         python3 /dimmscrub/tests/vm/poison.py --clear || exit 1
         modprobe ramclaim || exit 1
-        rm -f /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /var/lib/dimmscrub/progress
+        rm -f /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /run/dimmscrub.rescan /var/lib/dimmscrub/progress
     ' || fail "couldn't put the VM back the way it booted"
 }
 
@@ -325,7 +325,18 @@ test_status() {
     grep -q "isn't running" <<< "$picture" || fail "status didn't say that the scanner has gone: $picture"
 }
 
-all_tests=(pass inject flip sigterm sigkill second_instance no_driver failed_block service hugetlb memory_short pinned idle busy progress status)
+# r in `dimmscrub watch` makes a scanner that rests between passes start its next pass at once.
+test_rescan() {
+    start_dimmscrub '--hold 0 --every 24 --passes 2'
+    await_log 'next pass in 2[34]\.[0-9] h' 120
+    guest "(sleep 2; printf r; sleep 3; printf q) | timeout 20 script -qec '$binary watch' /dev/null > /dev/null" || fail "watch failed"
+    await_log 'starting the next pass now, as a viewer asked' 10
+    guest '! test -e /run/dimmscrub.rescan' || fail "the scanner left the request in place"
+    await_log 'pass 2: tested' 120
+    stop_dimmscrub > /dev/null
+}
+
+all_tests=(pass inject flip sigterm sigkill second_instance no_driver failed_block service hugetlb memory_short pinned idle busy progress status rescan)
 
 main() {
     if [[ ${1:-} == test_* ]]; then

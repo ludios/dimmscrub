@@ -85,7 +85,7 @@ below except `--passes` and `--inject`, named after the flag (`idleTraffic` for
 |---|---|---|
 | `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
-| `--every HOURS` | 11 | start a pass at most this often, except that a boot ends the wait for the next one |
+| `--every HOURS` | 11 | start a pass at most this often, except that a boot, or `r` in `dimmscrub watch`, ends the wait for the next one |
 | `--within HOURS` | 72 | finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
@@ -103,6 +103,8 @@ tenth during the wait.
 
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
+
+While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once (as `touch /run/dimmscrub.rescan` does).
 
 Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 50 s into a pass with `--hold 3 --within 0`:
 
@@ -202,6 +204,7 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
   options. Something that wants other options must then remount it.
 - Only one dimmscrub scans at a time: a second one exits, because the first one holds a lock on
   `/run/dimmscrub.lock`.
+- A viewer asks for a pass by making `/run/dimmscrub.rescan`, which dimmscrub removes when it takes the request.
 - For `dimmscrub watch`, dimmscrub keeps three files that only root may read: `/run/dimmscrub.status` (text, a line for each field; it has the physical addresses of flips), and `/run/dimmscrub.tested` and `/run/dimmscrub.window` (one bit for each 4 KiB frame of the physical address space, up to the highest frame marked: about 2 MiB each on a machine with 64 GiB).
 
 ## Testing

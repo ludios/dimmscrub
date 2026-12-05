@@ -47,6 +47,8 @@ const STATUS_FILE: &str = "/run/dimmscrub.status";
 const TESTED_FILE: &str = "/run/dimmscrub.tested";
 /// The frames of the window that the last scan began on, in the same form.
 const WINDOW_FILE: &str = "/run/dimmscrub.window";
+/// A viewer makes this file to ask a scanner that rests between passes for its next pass at once.
+const RESCAN_FILE: &str = "/run/dimmscrub.rescan";
 const MAX_FLIPS_LOGGED: usize = 32;
 /// The most flips whose addresses `Status` keeps.
 const MAX_FLIPS_PUBLISHED: usize = 256;
@@ -344,16 +346,6 @@ impl Activity {
         let text = format!("{:.1}% of CPU time busy (idle below {}%)", busy as f64 * 100.0 / total.max(1) as f64, config.idle_cpu);
         Load { idle: (busy as f64) < config.idle_cpu / 100.0 * total as f64, text }
     }
-}
-
-/// Sleep until the wall clock reaches `time`. Returns false if we were asked to stop meanwhile.
-fn sleep_until(time: SystemTime) -> bool {
-    while let Ok(left) = time.duration_since(SystemTime::now()) {
-        if !pause(left.min(Duration::from_secs(60))) {
-            return false;
-        }
-    }
-    true
 }
 
 /// When the next block is due even if the machine is busy: the blocks still to scan, `left` of
@@ -1380,8 +1372,33 @@ impl Scanner<'_> {
         Ok(true)
     }
 
+    /// Rest until `progress.started`, when the next pass is to start, or until a viewer asks for
+    /// that pass at once by making RESCAN_FILE, which makes now the pass's start. Returns false if
+    /// we were asked to stop meanwhile.
+    fn rest(&mut self, progress: &mut Progress) -> bool {
+        // A request from before this rest was published wasn't made of it.
+        let _ = fs::remove_file(RESCAN_FILE);
+        if let Ok(rest) = progress.started.duration_since(SystemTime::now()) {
+            log(INFO, &format!("next pass in {:.1} h", rest.as_secs_f64() / 3600.0));
+            self.status.begin(Step::Resting, Some(progress.started));
+        }
+        while let Ok(left) = progress.started.duration_since(SystemTime::now()) {
+            if fs::remove_file(RESCAN_FILE).is_ok() {
+                log(INFO, "starting the next pass now, as a viewer asked");
+                progress.started = SystemTime::now();
+                progress.save(self.progress_file.as_deref());
+                break;
+            }
+            if !pause(left.min(Duration::from_secs(1))) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Make passes over all online blocks until stopped or `config.passes` is reached. A pass
-    /// starts at most every `config.every`, except that a boot ends the wait for the next one.
+    /// starts at most every `config.every`, except that a boot, or a viewer's request, ends the
+    /// wait for the next one.
     fn run(&mut self) -> io::Result<()> {
         let mut progress = Progress::load(self.progress_file.as_deref());
         let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
@@ -1408,11 +1425,7 @@ impl Scanner<'_> {
         publish(WINDOW_FILE, &[]);
         let mut pass = 0;
         loop {
-            if let Ok(rest) = progress.started.duration_since(SystemTime::now()) {
-                log(INFO, &format!("next pass in {:.1} h", rest.as_secs_f64() / 3600.0));
-                self.status.begin(Step::Resting, Some(progress.started));
-            }
-            if !sleep_until(progress.started) || !self.pass(pass + 1, &mut progress)? {
+            if !self.rest(&mut progress) || !self.pass(pass + 1, &mut progress)? {
                 return Ok(());
             }
             pass += 1;
