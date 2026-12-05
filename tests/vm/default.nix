@@ -1,6 +1,6 @@
 # The NixOS VM that tests/vm/vm runs, with root over ssh:
 #
-#     nix-build tests/vm
+#     nix-build tests/vm --argstr linux /absolute/path/of/linux
 #
 # gives a directory with `run` (the VM's qemu-vm.nix start script),
 # `client_key` (ssh's key for root) and `host_key.pub` (the VM's sshd's
@@ -88,6 +88,9 @@ let
     # Installed by the module, but started only by tests, so that it doesn't
     # hold a claim while someone runs dimmscrub by hand.
     systemd.services.dimmscrub.wantedBy = lib.mkForce [ ];
+    # The unit loads the driver when it starts; a dimmscrub run by hand needs
+    # the driver too.
+    boot.kernelModules = [ "ramclaim" ];
 
     services.openssh = {
       enable = true;
