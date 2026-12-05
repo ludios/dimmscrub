@@ -66,10 +66,10 @@ dimmscrub exits with status 1 when a check at start fails: for pages that aren't
   without them, dimmscrub only reports it
 - 4 KiB pages; with another page size (as on some arm64 and ppc64 kernels), dimmscrub stops at start
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
-- one NUMA node with memory, to claim blocks; where several have memory, dimmscrub tests free
-  frames only, as with `--no-claim`, because there a claimed block's window often comes from
-  another node (so the block isn't tested), each claim moves other programs' pages to another
-  node, and a DMA32 block beside another node's DMA32 can end up in zone Normal until reboot
+- one NUMA node with memory, to claim blocks; while several have memory, dimmscrub tests free
+  frames only, as with `--no-claim`, because a claimed block's window often comes from another
+  node (so the block isn't tested), a claim moves the block's pages to another node, and a DMA32
+  block beside another node's DMA32 can end up in zone Normal until reboot
 
 Optional:
 

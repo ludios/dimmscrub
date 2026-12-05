@@ -20,4 +20,4 @@ Ideas from those reviews that aren't done:
 - a quick first pass (hold of about 1 s) to find stuck bits soon after boot, at the cost of more migration in a short time;
 - backing off from blocks that fail to be claimed, instead of retrying (and dumping a page) every pass;
 - DIMM temperature (spd5118 hwmon) in FLIP and pass lines;
-- support for several NUMA nodes: see "What a two-node VM showed.md", which also says what `mbind()` can't fix.
+- claiming blocks where several NUMA nodes have memory (dimmscrub tests only free frames there), and steering unclaimed windows to each node: see "What a two-node VM showed.md", which also says what `mbind()` can't fix.

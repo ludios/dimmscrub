@@ -88,8 +88,8 @@ struct Config {
     max_pressure: f64,
     /// Offline and re-online memory blocks to reach their frames; false tests free frames only.
     claim: bool,
-    /// Flip one bit in the first claimed window (the first window if `claim` is false), to
-    /// exercise everything that happens after a real flip.
+    /// Flip one bit in the first claimed window (the first window where dimmscrub doesn't claim
+    /// blocks), to exercise everything that happens after a real flip.
     inject: bool,
 }
 
@@ -687,16 +687,21 @@ fn block_size() -> io::Result<u64> {
     u64::from_str_radix(&hex, 16).map_err(|error| invalid(format!("block_size_bytes {hex:?}: {error}")))
 }
 
-/// The NUMA nodes that have memory, if there are several, as `has_memory` in `node_sysfs`
-/// (NODE_SYSFS, or another directory in tests) lists them, e.g. "0-1" or "0,2".
-/// Returns None where one node has memory, and where the kernel lacks CONFIG_NUMA (and the file).
-fn several_nodes_with_memory(node_sysfs: &Path) -> io::Result<Option<String>> {
-    match read_trimmed(node_sysfs.join("has_memory")) {
-        Ok(list) if list.contains([',', '-']) => Ok(Some(list)),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+/// Fail unless one NUMA node has memory, as `has_memory` in `node_sysfs` (NODE_SYSFS, or another
+/// directory in tests) tells. Where several have memory, a claimed block's window often comes from
+/// another node, a claim moves the block's pages to another node, and a DMA32 block beside another
+/// node's DMA32 can end up in zone Normal until reboot.
+/// The error names the nodes, as `has_memory` lists them (e.g. "0-1" or "0,2").
+fn require_one_memory_node(node_sysfs: &Path) -> io::Result<()> {
+    // A kernel without CONFIG_NUMA doesn't make `node_sysfs`, and has one node.
+    if !node_sysfs.try_exists()? {
+        return Ok(());
     }
+    let list = read_trimmed(node_sysfs.join("has_memory"))?;
+    if list.contains([',', '-']) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("NUMA nodes {list} have memory")));
+    }
+    Ok(())
 }
 
 /// All memory blocks, online or not, in address order.
@@ -1322,7 +1327,7 @@ impl Scanner<'_> {
             log(WARNING, &format!("block {}: not claimed, an earlier claim is still stuck: {error}", block.index));
             return None;
         }
-        match Claim::new(block) {
+        match require_one_memory_node(Path::new(NODE_SYSFS)).and_then(|()| Claim::new(block)) {
             Ok(claim) => Some(claim),
             Err(error) => {
                 if error.kind() == io::ErrorKind::TimedOut {
@@ -1358,8 +1363,8 @@ impl Scanner<'_> {
         publish(WINDOW_FILE, &frames.iter().copied().collect::<Coverage>().to_bytes());
         self.status.window_claimed = claim.is_some();
         // Wait for a claimed window, so that the flip also tests retiring a frame after a claim is
-        // released; with claiming off, take the first window.
-        let inject = self.inject_pending && (claim.is_some() || !self.config.claim);
+        // released; where dimmscrub doesn't claim blocks, take the first window.
+        let inject = self.inject_pending && (claim.is_some() || !self.config.claim || require_one_memory_node(Path::new(NODE_SYSFS)).is_err());
         if inject {
             self.inject_pending = false;
         }
@@ -1729,7 +1734,7 @@ fn main() {
         }
         return;
     }
-    let mut config = parse_args();
+    let config = parse_args();
     // Be the first process that the OOM killer picks, and the last one that the scheduler does.
     if let Err(error) = fs::write("/proc/self/oom_score_adj", "1000") {
         give_up(io::Error::new(error.kind(), format!("can't set oom_score_adj: {error}")));
@@ -1739,15 +1744,6 @@ fn main() {
     // Before the checks, so that a claim that a killed dimmscrub left goes back even if they fail.
     recover().unwrap_or_else(|error| stop_for_now(error));
     let block_bytes = check().unwrap_or_else(|error| give_up(error));
-    // Where several nodes have memory, a claimed block's window often comes from another node, a
-    // claim moves other programs' pages to another node, and a DMA32 block beside another node's
-    // DMA32 can end up in zone Normal until reboot.
-    if config.claim {
-        if let Some(nodes) = several_nodes_with_memory(Path::new(NODE_SYSFS)).unwrap_or_else(|error| give_up(error)) {
-            log(INFO, &format!("NUMA nodes {nodes} have memory; on a machine with several, dimmscrub doesn't claim blocks, and tests free frames only, as with --no-claim"));
-            config.claim = false;
-        }
-    }
     start(&config, block_bytes).unwrap_or_else(|error| stop_for_now(error));
 }
 
@@ -1858,15 +1854,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_list_of_several_nodes_counts_as_several() {
+    fn claims_require_one_node_with_memory() {
         let root = std::env::temp_dir().join(format!("dimmscrub-node-{}", std::process::id()));
         // A failed run may have left it.
         let _ = fs::remove_dir_all(&root);
+        assert!(require_one_memory_node(&root).is_ok(), "a kernel without CONFIG_NUMA");
         fs::create_dir_all(&root).unwrap();
-        assert_eq!(several_nodes_with_memory(&root).unwrap(), None, "a kernel without CONFIG_NUMA");
-        for (list, several) in [("0", None), ("12", None), ("0-1", Some("0-1")), ("0,2", Some("0,2"))] {
+        assert!(require_one_memory_node(&root).is_err(), "a directory without has_memory");
+        for (list, one) in [("0", true), ("12", true), ("0-1", false), ("0,2", false)] {
             fs::write(root.join("has_memory"), format!("{list}\n")).unwrap();
-            assert_eq!(several_nodes_with_memory(&root).unwrap().as_deref(), several, "{list}");
+            assert_eq!(require_one_memory_node(&root).is_ok(), one, "{list}");
         }
         fs::remove_dir_all(&root).unwrap();
     }
