@@ -1593,7 +1593,7 @@ fn parse_args() -> Config {
     let mut config = Config {
         hold: Duration::from_secs(30),
         passes: 0,
-        every: Duration::from_secs(24 * 3600),
+        every: Duration::from_secs(11 * 3600),
         within: Duration::from_secs(72 * 3600),
         idle_traffic: 2e9,
         idle_cpu: 5.0,

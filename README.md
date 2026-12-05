@@ -30,12 +30,7 @@ for `dimmscrub watch` take a few MiB more (see Side effects).
 
 ## When it scans
 
-A pass over all blocks starts at most once every `--every` hours (24). In a pass, the next
-block is scanned as soon as the machine is idle. While the machine is busy, a block waits until
-it is due: the blocks left in the pass are spread evenly over the time left until `--within`
-hours (72) after the pass started. So a machine that is idle at night gets a pass a day, and a
-machine that is never idle still gets one every three days. Whatever its deadline, a block also
-waits while memory is short (see below).
+A pass over all blocks starts at most once every `--every` hours (11). In a pass, the next block is scanned as soon as the machine is idle. While the machine is busy, a block waits until it is due: the blocks left in the pass are spread evenly over the time left until `--within` hours (72) after the pass started. So a machine that is mostly idle gets a pass every 11 hours, by day and at night in turn (at times of day that move back by two hours a day), which tests RAM at the temperatures of both; and a machine that is never idle still gets one every three days. Whatever its deadline, a block also waits while memory is short (see below).
 
 The machine counts as idle while its DRAM traffic averages under `--idle-traffic` MB/s.
 dimmscrub reads that traffic, for the tasks of every resctrl group, from the CPU's memory
@@ -96,7 +91,7 @@ the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
 |---|---|---|
 | `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
-| `--every HOURS` | 24 | start a pass at most this often |
+| `--every HOURS` | 11 | start a pass at most this often |
 | `--within HOURS` | 72 | finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
