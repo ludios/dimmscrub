@@ -6,6 +6,9 @@
 //! pageblock can't be moved. The frames that we got, the window, are filled with a pattern,
 //! evicted from the CPU caches, left alone, and compared.
 
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("dimmscrub is for x86-64 only, as the kernel's ramclaim driver is");
+
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -716,7 +719,6 @@ impl BadPages {
 }
 
 /// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM.
-#[cfg(target_arch = "x86_64")]
 fn evict_from_cache(start: *const u8, bytes: usize) {
     // A non-temporal store isn't ordered before a later clflush of its line without a fence, and
     // a store that went to a cached line could otherwise stay in the cache.
@@ -727,21 +729,11 @@ fn evict_from_cache(start: *const u8, bytes: usize) {
     unsafe { std::arch::x86_64::_mm_mfence() };
 }
 
-/// No portable eviction here: on a quiet machine part of a window may be verified from cache.
-#[cfg(not(target_arch = "x86_64"))]
-fn evict_from_cache(_start: *const u8, _bytes: usize) {}
-
 /// Store `value` in `word` without first reading the word's cache line from DRAM, as a normal
 /// store to a line that isn't cached would. `evict_from_cache` makes sure that the value has
 /// reached the DIMM. `word` must be valid for writes and aligned to 8 bytes.
-#[cfg(target_arch = "x86_64")]
 unsafe fn store(word: *mut u64, value: u64) {
     unsafe { std::arch::x86_64::_mm_stream_si64(word.cast(), value as i64) };
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn store(word: *mut u64, value: u64) {
-    unsafe { word.write(value) };
 }
 
 /// Keeps work on memory to PACE: after each piece of work, `wait` sleeps for as long as the piece
