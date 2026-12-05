@@ -322,8 +322,9 @@ test_busy() {
     (($(sed -n 's/^seconds=//p' <<< "$log") >= 60)) || fail "the pass took less than 60 of the 72 s it was given: $log"
 }
 
-# A restart continues the pass where it stopped. After a pass, a restart keeps resting, unless the
-# machine has booted since.
+# A restart continues the pass where it stopped, even after a boot. After a pass, a restart keeps
+# resting, unless the machine has booted since. Another boot's ID in the progress file stands for a
+# boot.
 test_progress() {
     local next log
     local state=/tmp/dimmscrub-test-state
@@ -331,6 +332,7 @@ test_progress() {
     guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 > /dev/null 2>&1; true"
     next=$(guest "cut -d ' ' -f 2 $state/progress")
     ((next > 0)) || fail "dimmscrub didn't scan a block in 10 s"
+    guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
     log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
     grep -q "^<6>dimmscrub: continuing the current pass from block $next\$" <<< "$log" || fail "the pass didn't continue from block $next: $log"
     [[ $(sed -nE 's/^<7>dimmscrub: block ([0-9]+): .*/\1/p' <<< "$log" | head -n 1) == "$next" ]] || fail "block $next wasn't the first one scanned: $log"
@@ -338,11 +340,10 @@ test_progress() {
     grep -q "counted from block $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
-    # Another boot's ID in the progress file stands for a boot.
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
     log=$(guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 --every 24 2>&1; true")
     next=$(guest "cut -d ' ' -f 2 $state/progress")
-    ! grep -q 'next pass in' <<< "$log" || fail "a restart after a boot kept resting: $log"
+    ! grep -qE "next pass in|isn't a start time" <<< "$log" || fail "a restart after a boot kept resting, or found the progress file damaged: $log"
     ((next > 0)) || fail "a restart after a boot didn't scan a block in 10 s: $log"
 }
 
