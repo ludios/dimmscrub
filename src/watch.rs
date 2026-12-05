@@ -284,16 +284,15 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     let mut facts = Vec::new();
 
     let block = format!("block {} at {:#x}", status.next, status.next * seen.block_frames * PAGE as u64);
-    let window = if status.window_claimed { "its frames" } else { "free frames from anywhere (the block isn't claimed)" };
     let mut doing = match status.step {
         Step::Resting => "resting between passes".to_string(),
         Step::AwaitingIdle => format!("{block} has waited {} for the machine to be idle", ago(status.since)),
         Step::AwaitingMemory => format!("{block} has waited {} for the machine to have memory to spare", ago(status.since)),
-        Step::Preparing => format!("{block}: claiming it if it can be, then locking a window"),
-        Step::Writing => format!("{block}: writing pattern {} of 2 to {window}", status.pattern),
-        Step::Holding => format!("{block}: holding pattern {} of 2 in {window}", status.pattern),
-        Step::Comparing => format!("{block}: comparing {window} with pattern {} of 2", status.pattern),
-        Step::Releasing => format!("{block}: freeing the window{}", if status.window_claimed { " and giving the block back" } else { "" }),
+        Step::Preparing => format!("{block}: claiming the frames that the kernel can empty"),
+        Step::Writing => format!("{block}: writing pattern {} of 2 to its claimed frames", status.pattern),
+        Step::Holding => format!("{block}: holding pattern {} of 2 in its claimed frames", status.pattern),
+        Step::Comparing => format!("{block}: comparing its claimed frames with pattern {} of 2", status.pattern),
+        Step::Releasing => format!("{block}: giving its claimed frames back"),
         Step::Stopped => "stopped".to_string(),
     };
     if !seen.running {
@@ -314,7 +313,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         if resting {
             when = format!("finished {}", clock(status.since));
         }
-        pass = format!("{}, {when}; {} of {} blocks visited, {} claimed", status.pass, status.visited, status.blocks, status.claimed);
+        pass = format!("{}, {when}; {} of {} blocks visited", status.pass, status.visited, status.blocks);
         if status.first > 0 {
             pass += &format!("; a restart continued it at block {}", status.first);
         }
@@ -623,7 +622,7 @@ mod tests {
         status.until = Some(now + Duration::from_secs(3));
         let facts = facts(&seen, now);
         let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
-        assert_eq!(text("Now"), "block 2 at 0x10000: writing pattern 1 of 2 to free frames from anywhere (the block isn't claimed); 3 s left");
+        assert_eq!(text("Now"), "block 2 at 0x10000: writing pattern 1 of 2 to its claimed frames; 3 s left");
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%), at 44 KiB/h");
         assert!(text("Done").starts_with("about ") && text("Done").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Done"));
         assert_eq!(text("Machine"), "not watched yet");

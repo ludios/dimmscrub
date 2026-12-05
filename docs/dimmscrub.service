@@ -8,13 +8,10 @@ Restart=on-failure
 # any other failure, which a later start may get past (its log says why).
 RestartPreventExitStatus=1 2
 RestartSec=5min
-# When stopped, dimmscrub may still have to finish putting a block back in its zone: up to three
-# changes of the block's state, each of which it gives 60 s.
-TimeoutStopSec=4min
 # Gives dimmscrub /var/lib/dimmscrub, to keep the current pass's progress across restarts.
 StateDirectory=dimmscrub
-# Needs root: reads frame numbers from /proc/self/pagemap, locks memory, offlines memory blocks.
-# Do not set MemoryMax below the memory block size (cat /sys/devices/system/memory/block_size_bytes).
+# Needs root, and a kernel with the ramclaim driver, loaded if it is a module: dimmscrub claims
+# RAM through /dev/ramclaim.
 
 [Install]
 WantedBy=multi-user.target

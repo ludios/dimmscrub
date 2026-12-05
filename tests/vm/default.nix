@@ -5,10 +5,39 @@
 # gives a directory with `run` (the VM's qemu-vm.nix start script),
 # `client_key` (ssh's key for root) and `host_key.pub` (the VM's sshd's
 # public key).
-{ nixpkgs ? <nixpkgs> }:
+#
+# The VM runs the kernel of the branch `linuxRef` of the git repository at
+# `linux` (github.com/ludios/linux), which has the ramclaim driver that
+# dimmscrub needs.  A new commit there means a new kernel build, of about half
+# an hour.
+{ nixpkgs ? <nixpkgs>
+, linux ? toString ../../../linux
+, linuxRef ? "prime"
+}:
 
 let
   pkgs = import nixpkgs { };
+
+  linuxSrc = builtins.fetchGit {
+    url = "file://${linux}";
+    ref = linuxRef;
+    shallow = true;
+  };
+  # "VERSION = 6" and so on, at the top of the kernel's Makefile.
+  makefileNumber = name:
+    builtins.head (builtins.match ".*\n${name} = ([0-9]+)\n.*" (builtins.readFile "${linuxSrc}/Makefile"));
+  linuxVersion = pkgs.lib.concatMapStringsSep "." makefileNumber [ "VERSION" "PATCHLEVEL" "SUBLEVEL" ];
+  kernel = pkgs.linux_6_18.override {
+    # The branch has the fork's own patches, which some states of our nixpkgs still apply to the
+    # 6.18 kernel; these two are NixOS's.
+    kernelPatches = [ pkgs.kernelPatches.bridge_stp_helper pkgs.kernelPatches.request_key_helper ];
+    argsOverride = {
+      src = linuxSrc;
+      version = linuxVersion;
+      modDirVersion = linuxVersion;
+    };
+    structuredExtraConfig.RAMCLAIM = pkgs.lib.kernel.module;
+  };
 
   # Well-known keys that nixpkgs ships for VM tests (the Ed25519 ones are
   # from OpenSSH's fuzz tests).  Anyone on this machine who can connect to the
@@ -27,6 +56,8 @@ let
 
     system.stateVersion = "26.05";
     networking.hostName = "dimmscrub-vm";
+
+    boot.kernelPackages = pkgs.linuxPackagesFor kernel;
 
     virtualisation = {
       # Several memory blocks in each of DMA32 and Normal (see max-ram-below-4g).

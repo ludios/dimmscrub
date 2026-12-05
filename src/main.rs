@@ -1,18 +1,17 @@
 //! dimmscrub: test physical RAM in the background and report bits that unexpectedly flipped.
 //!
-//! RAM is visited one memory block (/sys/devices/system/memory/memoryN) at a time. Offlining a
-//! block makes the kernel migrate everyone else's pages out of it; re-onlining it as ZONE_MOVABLE
-//! makes it the first place our next anonymous allocation is served from. That allocation, the
-//! window, is filled with a pattern, evicted from the CPU caches, left alone, and compared.
-//! Blocks that cannot be offlined get an unclaimed window instead, which tests whichever free
-//! frames the kernel hands out.
+//! RAM is visited one memory block (/sys/devices/system/memory/memoryN) at a time. The kernel's
+//! ramclaim driver lets us claim the block's frames a pageblock (2 MiB) at a time: it moves
+//! everyone else's pages out of the pageblock and hands us its frames, unless something in the
+//! pageblock can't be moved. The frames that we got, the window, are filled with a pattern,
+//! evicted from the CPU caches, left alone, and compared.
 
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -31,10 +30,15 @@ const CHUNK: usize = 256 * 1024;
 /// How long the machine is watched at a time while a block waits for it to be idle.
 const IDLE_SAMPLE: Duration = Duration::from_secs(60);
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
-const NODE_SYSFS: &str = "/sys/devices/system/node";
 const RESCTRL: &str = "/sys/fs/resctrl";
-/// Names the block we have claimed, so that a later run can undo a claim we died holding.
-const CLAIM_FILE: &str = "/run/dimmscrub.claim";
+/// The kernel's ramclaim driver, through which we claim frames by their number. It isn't in
+/// mainline Linux: see Documentation/misc-devices/ramclaim.rst in github.com/ludios/linux.
+const RAMCLAIM: &str = "/dev/ramclaim";
+/// Its ioctls, as <linux/ramclaim.h> defines them: _IOR(0xC1, 0, __u64), _IOW(0xC1, 1, struct
+/// ramclaim_range) and _IOW(0xC1, 2, __u64).
+const RAMCLAIM_IOC_PAGEBLOCK_PAGES: u32 = 0x8008_C100;
+const RAMCLAIM_IOC_CLAIM:           u32 = 0x4010_C101;
+const RAMCLAIM_IOC_RETIRE:          u32 = 0x4008_C102;
 /// Locked for as long as dimmscrub runs, so that only one dimmscrub runs at a time.
 const LOCK_FILE: &str = "/run/dimmscrub.lock";
 /// Where the scanner tells viewers what it is doing: a `Status`.
@@ -43,30 +47,20 @@ const STATUS_FILE: &str = "/run/dimmscrub.status";
 const TESTED_FILE: &str = "/run/dimmscrub.tested";
 /// The frames of the window that the last scan began on, in the same form.
 const WINDOW_FILE: &str = "/run/dimmscrub.window";
-/// Offlining may retry forever inside the kernel; a signal is the only way out.
-const STATE_TIMEOUT_SECS: libc::time_t = 60;
 const MAX_FLIPS_LOGGED: usize = 32;
 /// The most flips whose addresses `Status` keeps.
 const MAX_FLIPS_PUBLISHED: usize = 256;
 /// More frames than this with a wrong value in one window point at unstable memory settings
 /// (timings, voltage, temperature) rather than at bad cells, so none of them are retired.
 const MAX_RETIRED: usize = 16;
-/// The /proc/kpageflags bit of a frame in a hugetlb page.
-const KPF_HUGE: u64 = 1 << 17;
-/// The /proc/kpageflags bit of a frame that the kernel has taken out of use.
-const KPF_HWPOISON: u64 = 1 << 19;
-/// The bit of CAP_IPC_LOCK in a capability set: it lets a process lock any amount of memory.
-const CAP_IPC_LOCK: u32 = 14;
 
 const DEBUG: u8 = 7;
 const INFO: u8 = 6;
 const WARNING: u8 = 4;
 const CRITICAL: u8 = 2;
 
-/// Set by SIGTERM, SIGINT and SIGHUP: finish the current step, put everything back, exit.
+/// Set by SIGTERM, SIGINT and SIGHUP: finish the current step, give the window back, exit.
 static STOP: AtomicBool = AtomicBool::new(false);
-/// Set by SIGALRM: the memory block state change in progress has taken too long.
-static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Run-time settings, from the command line.
 struct Config {
@@ -86,46 +80,29 @@ struct Config {
     /// Don't start a window while the 10 s memory pressure average (PSI "some", in percent) is
     /// above this.
     max_pressure: f64,
-    /// Offline and re-online memory blocks to reach their frames; false tests free frames only.
-    claim: bool,
-    /// Flip one bit in the first claimed window (the first window where dimmscrub doesn't claim
-    /// blocks), to exercise everything that happens after a real flip.
+    /// Flip one bit in the first window, to exercise everything that happens after a real flip.
     inject: bool,
 }
 
 /// Print one line to stderr with a syslog priority prefix, which journald maps to a log level.
 /// A failed write (e.g. EIO once the terminal has hung up) is ignored, so that it can't
-/// interrupt undoing a claim, as eprintln!'s panic would.
+/// interrupt a scan, as eprintln!'s panic would.
 fn log(priority: u8, message: &str) {
     let _ = writeln!(io::stderr(), "<{priority}>dimmscrub: {message}");
 }
 
-extern "C" fn on_signal(signal: libc::c_int) {
-    let flag = if signal == libc::SIGALRM { &TIMED_OUT } else { &STOP };
-    flag.store(true, Ordering::Relaxed);
+extern "C" fn on_signal(_signal: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
 }
 
-/// Deliver SIGALRM after `seconds`, and then every second; 0 cancels.
-/// The repeats matter when a SIGALRM arrives just before a write that `set_state` retries, or
-/// while the kernel restarts the write on its own (see restart_syscall): otherwise, the write
-/// could wait forever.
-fn set_alarm(seconds: libc::time_t) {
-    let mut timer: libc::itimerval = unsafe { std::mem::zeroed() };
-    timer.it_value.tv_sec = seconds;
-    timer.it_interval.tv_sec = if seconds == 0 { 0 } else { 1 };
-    let status = unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) };
-    assert_eq!(status, 0, "setitimer failed");
-}
-
-/// Handle termination and alarm signals without SA_RESTART, so that a blocked write to a
-/// memory block's state file returns EINTR and `set_state` gets to decide whether to go on.
+/// Handle the termination signals by setting STOP.
 /// A termination signal that our parent made us ignore (as nohup does with SIGHUP) stays ignored.
 fn install_signal_handlers() {
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGALRM] {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
         let status = unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) };
         assert_eq!(status, 0, "sigaction({signal}) failed");
-        if signal != libc::SIGALRM && old.sa_sigaction == libc::SIG_IGN {
+        if old.sa_sigaction == libc::SIG_IGN {
             continue;
         }
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -454,7 +431,7 @@ enum Step {
     AwaitingIdle,
     /// That block waits until the machine has memory to spare.
     AwaitingMemory,
-    /// Claiming that block if it can be, then mapping and locking a window.
+    /// Claiming what can be claimed of that block: the window.
     Preparing,
     /// Writing pattern `Status::pattern` to the window.
     Writing,
@@ -462,7 +439,7 @@ enum Step {
     Holding,
     /// Comparing the window with that pattern.
     Comparing,
-    /// Freeing the window and undoing the claim.
+    /// Giving the window's frames back.
     Releasing,
     /// The scanner has ended, or is about to.
     Stopped,
@@ -500,15 +477,11 @@ struct Status {
     blocks: usize,
     /// How many of them it has visited so far.
     visited: usize,
-    /// How many of those it claimed and scanned.
-    claimed: usize,
     step: Step,
     /// When the step began; for several of the same step in a row, when the first one did.
     since: SystemTime,
     /// When the step is expected to end, or will end at the latest, if that is known.
     until: Option<SystemTime>,
-    /// Whether the block of the window in WINDOW_FILE was claimed.
-    window_claimed: bool,
     /// Which of a scan's two patterns is in the window: 1 or 2.
     pattern: usize,
     /// How busy the machine was when last watched.
@@ -516,9 +489,7 @@ struct Status {
     /// Words that read back wrong, since the scanner started.
     flips: usize,
     /// The physical addresses of those of them that the scanner logged (MAX_FLIPS_LOGGED of
-    /// each window at most): the latest MAX_FLIPS_PUBLISHED. Where a word's page moved during
-    /// the scan, this is its address before the scan, and the other frame may be the one at
-    /// fault.
+    /// each window at most): the latest MAX_FLIPS_PUBLISHED.
     flip_addresses: Vec<u64>,
 }
 
@@ -536,11 +507,9 @@ impl Status {
             next: 0,
             blocks: 0,
             visited: 0,
-            claimed: 0,
             step: Step::Resting,
             since: now,
             until: None,
-            window_claimed: false,
             pattern: 1,
             load: None,
             flips: 0,
@@ -562,10 +531,8 @@ impl Status {
             ("next",           self.next.to_string()),
             ("blocks",         self.blocks.to_string()),
             ("visited",        self.visited.to_string()),
-            ("claimed",        self.claimed.to_string()),
             ("step",           format!("{:?}", self.step)),
             ("since",          seconds(self.since)),
-            ("window_claimed", self.window_claimed.to_string()),
             ("pattern",        self.pattern.to_string()),
             ("flips",          self.flips.to_string()),
         ];
@@ -610,11 +577,9 @@ impl Status {
             next:           field(&fields, "next")?,
             blocks:         field(&fields, "blocks")?,
             visited:        field(&fields, "visited")?,
-            claimed:        field(&fields, "claimed")?,
             step:           *Step::ALL.iter().find(|known| format!("{known:?}") == step)?,
             since:          time("since")?,
             until,
-            window_claimed: field(&fields, "window_claimed")?,
             pattern:        field(&fields, "pattern")?,
             load,
             flips:          field(&fields, "flips")?,
@@ -655,63 +620,12 @@ impl Block {
         read_trimmed(self.path("state"))
     }
 
-    /// The zone an online block belongs to ("Normal", "DMA32", "Movable"), or "none" when it
-    /// straddles zones.
-    fn zone(self) -> io::Result<String> {
-        let zones = read_trimmed(self.path("valid_zones"))?;
-        Ok(zones.split_whitespace().next().unwrap_or("none").to_string())
-    }
-
-    /// Ask the kernel for `state`: "offline", "online_movable" or "online_kernel".
-    /// The timeout abandons the attempt (with an error of kind TimedOut), and so does a stop
-    /// request if `stoppable` (with an error of kind Interrupted). An abandoned offline leaves
-    /// the block online, minus the pages that the kernel has already moved out.
-    fn set_state(self, state: &str, stoppable: bool) -> io::Result<()> {
-        let abandoned = || io::Error::new(io::ErrorKind::Interrupted, format!("{state} abandoned, because we are stopping"));
-        // A stop request that came before the write would go unnoticed by the kernel.
-        if stoppable && STOP.load(Ordering::Relaxed) {
-            return Err(abandoned());
-        }
-        let mut file = fs::OpenOptions::new().write(true).open(self.path("state"))?;
-        TIMED_OUT.store(false, Ordering::Relaxed);
-        set_alarm(STATE_TIMEOUT_SECS);
-        let mut result = file.write(state.as_bytes());
-        let interrupted = |result: &io::Result<usize>| matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted);
-        while interrupted(&result) && !TIMED_OUT.load(Ordering::Relaxed) && !(stoppable && STOP.load(Ordering::Relaxed)) {
-            result = file.write(state.as_bytes());
-        }
-        set_alarm(0);
-        if !interrupted(&result) {
-            return result.map(|_| ());
-        }
-        if TIMED_OUT.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{state} did not finish within {STATE_TIMEOUT_SECS} s")));
-        }
-        Err(abandoned())
-    }
 }
 
 /// Bytes per memory block.
 fn block_size() -> io::Result<u64> {
     let hex = read_trimmed(format!("{MEMORY_SYSFS}/block_size_bytes"))?;
     u64::from_str_radix(&hex, 16).map_err(|error| invalid(format!("block_size_bytes {hex:?}: {error}")))
-}
-
-/// Fail unless one NUMA node has memory, as `has_memory` in `node_sysfs` (NODE_SYSFS, or another
-/// directory in tests) tells. Where several have memory, a claimed block's window often comes from
-/// another node, a claim moves the block's pages to another node, and a DMA32 block beside another
-/// node's DMA32 can end up in zone Normal until reboot.
-/// The error names the nodes, as `has_memory` lists them (e.g. "0-1" or "0,2").
-fn require_one_memory_node(node_sysfs: &Path) -> io::Result<()> {
-    // A kernel without CONFIG_NUMA doesn't make `node_sysfs`, and has one node.
-    if !node_sysfs.try_exists()? {
-        return Ok(());
-    }
-    let list = read_trimmed(node_sysfs.join("has_memory"))?;
-    if list.contains([',', '-']) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("NUMA nodes {list} have memory")));
-    }
-    Ok(())
 }
 
 /// All memory blocks, online or not, in address order.
@@ -737,120 +651,6 @@ fn online_blocks() -> io::Result<Vec<Block>> {
         }
     }
     Ok(blocks)
-}
-
-/// The page flags (KPF_* in /proc/kpageflags) that at least one frame of `block` has.
-fn block_flags(block: Block) -> io::Result<u64> {
-    let frames = block_size()? / PAGE as u64;
-    let mut kpageflags = fs::File::open("/proc/kpageflags")?;
-    kpageflags.seek(SeekFrom::Start(block.index * frames * 8))?;
-    // The read stops early at the last frame of RAM, which a block may extend beyond.
-    let mut raw = Vec::new();
-    kpageflags.take(frames * 8).read_to_end(&mut raw)?;
-    Ok(raw.chunks_exact(8).fold(0, |flags, entry| flags | u64::from_ne_bytes(entry.try_into().unwrap())))
-}
-
-/// Return `block` to `zone` from whatever state a claim left it in, then forget the claim.
-fn unclaim(block: Block, zone: &str) -> io::Result<()> {
-    if block.state()? == "online" && block.zone()? != zone {
-        if block_flags(block)? & KPF_HWPOISON != 0 {
-            log(WARNING, &format!("block {} stays in zone Movable: it has a retired frame, which keeps the kernel from onlining it again after an offline", block.index));
-            return fs::remove_file(CLAIM_FILE);
-        }
-        block.set_state("offline", false)?;
-    }
-    if block.state()? != "online" {
-        match block.set_state(if zone == "Movable" { "online_movable" } else { "online_kernel" }, false) {
-            // The kernel refuses to online a block containing frames it has marked as failed.
-            Err(error) if error.raw_os_error() == Some(libc::EHWPOISON) => {
-                log(CRITICAL, &format!("block {} stays offline: the kernel has poisoned frames in it", block.index));
-                return fs::remove_file(CLAIM_FILE);
-            }
-            result => result?,
-        }
-    }
-    let zone_now = block.zone()?;
-    if zone_now != zone {
-        log(WARNING, &format!("block {} was in zone {zone}, is now in {zone_now}", block.index));
-    }
-    fs::remove_file(CLAIM_FILE)
-}
-
-/// Undo a claim recorded in CLAIM_FILE that its owner could not release.
-fn recover() -> io::Result<()> {
-    let record = match fs::read_to_string(CLAIM_FILE) {
-        Ok(record) => record,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let fields = record.split_once(' ').and_then(|(index, zone)| Some((index.parse().ok()?, zone)));
-    let Some((index, zone)) = fields else {
-        return Err(invalid(format!("{CLAIM_FILE}: {record:?}")));
-    };
-    log(WARNING, &format!("returning block {index} to zone {zone} after an unreleased claim"));
-    unclaim(Block { index }, zone)
-}
-
-/// A block emptied of other users' pages and made the preferred source of movable pages.
-/// Invariant: CLAIM_FILE exists exactly while some block is not back where it came from, and
-/// names that block and its zone. Hence at most one Claim at a time.
-struct Claim {
-    block: Block,
-    /// The zone the block was in before we claimed it.
-    zone: String,
-}
-
-impl Claim {
-    fn new(block: Block) -> io::Result<Claim> {
-        // The list of online blocks may be old, and someone else may have offlined this one since.
-        if block.state()? != "online" {
-            return Err(invalid("block isn't online".to_string()));
-        }
-        let zone = block.zone()?;
-        if zone == "none" {
-            return Err(invalid("block straddles zones".to_string()));
-        }
-        // online_kernel returns a block to the lowest zone whose span intersects it, or else to
-        // Normal. Offlining the first or last block of DMA32 (or DMA) shrinks that zone's span,
-        // so the block would come back as Normal.
-        if zone != "Normal" && zone != "Movable" {
-            let in_zone = |index| {
-                let neighbour = Block { index };
-                neighbour.state().is_ok_and(|state| state == "online") && neighbour.zone().is_ok_and(|other| other == zone)
-            };
-            if block.index == 0 || !in_zone(block.index - 1) || !in_zone(block.index + 1) {
-                return Err(invalid(format!("block is at an end of zone {zone}, which online_kernel would not give it back to")));
-            }
-        }
-        let flags = block_flags(block)?;
-        // Offlining dissolves the free huge pages in the block, which shrinks their pool for
-        // good (dissolve_free_hugetlb_folio()), and has to move the others.
-        if flags & KPF_HUGE != 0 {
-            return Err(invalid("block holds hugetlb pages, which an offline could take out of their pool".to_string()));
-        }
-        // The kernel can offline such a block, but then refuses to online it again.
-        if flags & KPF_HWPOISON != 0 {
-            return Err(invalid("block has a retired frame, which keeps the kernel from onlining it again after an offline".to_string()));
-        }
-        // A crash must not leave half a record, so write all of it before it gets its name. Unlike
-        // rename, link fails if a record exists already (another claim that isn't undone yet).
-        let temporary = format!("{CLAIM_FILE}.new");
-        fs::write(&temporary, format!("{} {zone}", block.index))?;
-        fs::hard_link(&temporary, CLAIM_FILE)?;
-        fs::remove_file(&temporary)?;
-        let claim = Claim { block, zone };
-        block.set_state("offline", true)?;
-        block.set_state("online_movable", false)?;
-        Ok(claim)
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        if let Err(error) = unclaim(self.block, &self.zone) {
-            log(WARNING, &format!("block {}: claim not released yet, will retry: {error}", self.block.index));
-        }
-    }
 }
 
 /// What a scan writes into each 64-bit word of a window: a hash of the word's position, so that
@@ -899,19 +699,12 @@ struct Flip {
     reread: u64,
 }
 
-impl Flip {
-    /// The physical address of the word, given the frame numbers of its window.
-    fn address(&self, frames: &[u64]) -> u64 {
-        frames[self.word * WORD / PAGE] * PAGE as u64 + (self.word * WORD % PAGE) as u64
-    }
-}
-
 /// The pages of a window that have a word which still read wrong from RAM. More than MAX_RETIRED
 /// of them point at unstable memory settings rather than at bad cells, so once there are more
 /// than MAX_RETIRED, further pages aren't noted.
 #[derive(Default)]
 struct BadPages {
-    /// Each page's position in the window; MAX_RETIRED + 1 of them at most.
+    /// Each page's position in the window's block; MAX_RETIRED + 1 of them at most.
     pages: BTreeSet<usize>,
 }
 
@@ -921,7 +714,7 @@ impl BadPages {
         self.pages.len() > MAX_RETIRED
     }
 
-    /// Note the page at position `page` in the window, unless there are `too_many` already.
+    /// Note the page at position `page` in the window's block, unless there are `too_many` already.
     fn note(&mut self, page: usize) {
         if !self.too_many() {
             self.pages.insert(page);
@@ -958,88 +751,208 @@ unsafe fn store(word: *mut u64, value: u64) {
     unsafe { word.write(value) };
 }
 
-/// Anonymous memory locked into RAM, addressed as 64-bit words.
+/// Keeps work on memory to PACE: after each piece of work, `wait` sleeps for as long as the piece
+/// came early.
+struct Pacer {
+    /// When the work so far would have ended at PACE.
+    due: Instant,
+}
+
+impl Pacer {
+    fn new() -> Pacer {
+        Pacer { due: Instant::now() }
+    }
+
+    /// Sleep until work on `bytes` more bytes may end.
+    fn wait(&mut self, bytes: usize) {
+        self.due += Duration::from_secs_f64(bytes as f64 / PACE);
+        let now = Instant::now();
+        if now < self.due {
+            std::thread::sleep(self.due - now);
+        } else {
+            // A late piece, as after being preempted, doesn't let the next ones catch up at full
+            // speed.
+            self.due = now;
+        }
+    }
+}
+
+/// Open RAMCLAIM, for a window's claims. The error says what dimmscrub needs, if the kernel
+/// lacks the driver.
+fn open_ramclaim() -> io::Result<fs::File> {
+    match fs::OpenOptions::new().read(true).write(true).open(RAMCLAIM) {
+        Ok(claims) => Ok(claims),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let message = format!("{RAMCLAIM} is missing: dimmscrub needs a kernel with the ramclaim driver (github.com/ludios/linux), built in or loaded with `modprobe ramclaim`");
+            Err(io::Error::new(io::ErrorKind::NotFound, message))
+        }
+        Err(error) => Err(io::Error::new(error.kind(), format!("{RAMCLAIM}: {error}"))),
+    }
+}
+
+/// Bytes per pageblock: the unit in which the kernel keeps movable and unmovable pages apart,
+/// and so the unit in which we claim frames through `claims` (an open RAMCLAIM).
+fn pageblock_bytes(claims: &fs::File) -> io::Result<usize> {
+    let mut pages = 0u64;
+    if unsafe { libc::ioctl(claims.as_raw_fd(), RAMCLAIM_IOC_PAGEBLOCK_PAGES as _, &mut pages) } != 0 || pages == 0 {
+        return Err(io::Error::other(format!("{RAMCLAIM} doesn't tell the size of a pageblock: {}", io::Error::last_os_error())));
+    }
+    Ok(pages as usize * PAGE)
+}
+
+/// The argument of RAMCLAIM_IOC_CLAIM: `struct ramclaim_range`, a run of frames.
+#[repr(C)]
+struct RamclaimRange {
+    /// The first frame's number.
+    pfn: u64,
+    nr_pages: u64,
+}
+
+/// Why pageblocks of a block didn't become part of its window: how many for each reason.
+#[derive(Debug, Default, PartialEq)]
+struct Unclaimed {
+    /// The kernel can't empty the pageblock now (EBUSY): something in it can't be moved, it has
+    /// a huge page of a hugetlb pool, or memory is being offlined.
+    busy: usize,
+    /// The pageblock isn't all online RAM of one zone (ENXIO).
+    absent: usize,
+    /// Memory was too short to move the pageblock's contents to (ENOMEM).
+    short: usize,
+}
+
+impl std::fmt::Display for Unclaimed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(formatter, "pageblocks left out: {} that the kernel can't empty, {} not all RAM, {} for lack of memory", self.busy, self.absent, self.short)
+    }
+}
+
+/// The frames of one memory block that the kernel let us claim, addressed as 64-bit words by
+/// their position in the block. They are mapped at their place in a stretch of address space as
+/// long as the block; the rest of the stretch can't be accessed. The frames are ours alone, and
+/// stay where they are, until the window is dropped.
 struct Window {
+    /// The open RAMCLAIM that owns the frames: closing it gives them back. None for a test's
+    /// window of anonymous memory.
+    claims: Option<fs::File>,
+    /// Where the block's first word is mapped, or would be.
     start: *mut u64,
+    /// How many words the block has.
     words: usize,
+    /// The number of the block's first frame.
+    first_frame: u64,
+    /// The mapped parts of the block, as ranges of word positions: in order, apart from one
+    /// another, and each made of whole pages.
+    mapped: Vec<Range<usize>>,
+    unclaimed: Unclaimed,
 }
 
 impl Window {
-    /// Map and lock `bytes` (a multiple of the page size) of small pages.
-    fn new(bytes: usize) -> io::Result<Window> {
-        assert!(bytes > 0 && bytes % PAGE == 0, "window of {bytes} bytes");
-        let protection = libc::PROT_READ | libc::PROT_WRITE;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, protection, flags, -1, 0) };
+    /// Claim what can be claimed of the block of `bytes` bytes whose first frame is
+    /// `first_frame`, a pageblock at a time, and map it. The claims keep to PACE, because the
+    /// kernel moves the old contents of a claimed pageblock elsewhere. A stop request ends the
+    /// claiming early.
+    /// Fails if RAMCLAIM can't be used, or refuses a pageblock for a reason that `Unclaimed`
+    /// doesn't know.
+    fn claim(first_frame: u64, bytes: usize) -> io::Result<Window> {
+        let claims = open_ramclaim()?;
+        let pageblock = pageblock_bytes(&claims)?;
+        assert!(bytes > 0 && bytes % pageblock == 0, "block of {bytes} bytes, pageblocks of {pageblock}");
+        // Address space only: nothing can be read or written here until a claim is mapped over it.
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_NONE, flags, -1, 0) };
         if start == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let window = Window { start: start.cast(), words: bytes / WORD };
-        // Huge pages would drag compaction in; a kernel without them rejects the advice.
-        unsafe { libc::madvise(start, bytes, libc::MADV_NOHUGEPAGE) };
-        if unsafe { libc::mlock(start, bytes) } != 0 {
-            return Err(io::Error::last_os_error());
+        let descriptor = claims.as_raw_fd();
+        let mut window = Window { claims: Some(claims), start: start.cast(), words: bytes / WORD, first_frame, mapped: Vec::new(), unclaimed: Unclaimed::default() };
+        let mut pacer = Pacer::new();
+        for offset in (0..bytes).step_by(pageblock) {
+            if STOP.load(Ordering::Relaxed) {
+                break;
+            }
+            let range = RamclaimRange { pfn: first_frame + (offset / PAGE) as u64, nr_pages: (pageblock / PAGE) as u64 };
+            if unsafe { libc::ioctl(descriptor, RAMCLAIM_IOC_CLAIM as _, &range) } != 0 {
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EBUSY)  => window.unclaimed.busy   += 1,
+                    Some(libc::ENXIO)  => window.unclaimed.absent += 1,
+                    Some(libc::ENOMEM) => window.unclaimed.short  += 1,
+                    _ => return Err(io::Error::new(error.kind(), format!("claiming physical 0x{:x}: {error}", range.pfn * PAGE as u64))),
+                }
+                continue;
+            }
+            // A mapping of RAMCLAIM at a frame's physical address is of that frame.
+            let address = unsafe { start.cast::<u8>().add(offset) };
+            let protection = libc::PROT_READ | libc::PROT_WRITE;
+            let mapped = unsafe { libc::mmap(address.cast(), pageblock, protection, libc::MAP_SHARED | libc::MAP_FIXED, descriptor, (range.pfn * PAGE as u64) as libc::off_t) };
+            if mapped == libc::MAP_FAILED {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(error.kind(), format!("mapping physical 0x{:x}: {error}", range.pfn * PAGE as u64)));
+            }
+            let words = offset / WORD..(offset + pageblock) / WORD;
+            match window.mapped.last_mut() {
+                Some(last) if last.end == words.start => last.end = words.end,
+                _ => window.mapped.push(words),
+            }
+            pacer.wait(pageblock);
         }
         Ok(window)
     }
 
+    /// A window of `bytes` (a multiple of the page size) of anonymous memory, all of it mapped,
+    /// for a block whose first frame is `first_frame`.
+    #[cfg(test)]
+    fn anonymous(first_frame: u64, bytes: usize) -> Window {
+        assert!(bytes > 0 && bytes % PAGE == 0, "window of {bytes} bytes");
+        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, protection, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(start, libc::MAP_FAILED, "mmap failed");
+        Window { claims: None, start: start.cast(), words: bytes / WORD, first_frame, mapped: vec![0..bytes / WORD], unclaimed: Unclaimed::default() }
+    }
+
+    /// How many bytes of the block are mapped.
     fn bytes(&self) -> usize {
-        self.words * WORD
+        self.mapped.iter().map(|words| words.len() * WORD).sum()
     }
 
-    /// The physical frame number behind each of `count` pages starting at page `first`.
-    /// While the kernel moves a page to another frame (as compaction may, even for locked pages),
-    /// pagemap shows the page without a frame, so this reads pagemap up to 3 times, 10 ms apart,
-    /// and takes each page's frame from the first read that shows one. A page that none of the
-    /// reads showed with a frame has None.
-    fn frames(&self, first: usize, count: usize) -> io::Result<Vec<Option<u64>>> {
-        assert!((first + count) * PAGE <= self.bytes(), "pages {first}+{count} outside window");
-        let mut frames = vec![None; count];
-        let mut raw = vec![0u8; count * 8];
-        let mut pagemap = fs::File::open("/proc/self/pagemap")?;
-        for attempt in 1..=3 {
-            if attempt > 1 {
-                std::thread::sleep(Duration::from_millis(10));
+    /// The numbers of the mapped frames, in order.
+    fn frames(&self) -> impl Iterator<Item = u64> + '_ {
+        let pages = self.mapped.iter().flat_map(|words| words.start * WORD / PAGE..words.end * WORD / PAGE);
+        pages.map(|page| self.first_frame + page as u64)
+    }
+
+    /// The physical address of the word at position `word`.
+    fn address(&self, word: usize) -> u64 {
+        self.first_frame * PAGE as u64 + (word * WORD) as u64
+    }
+
+    /// The position of the mapped word that has as many mapped words before it as after it (or
+    /// one more); None if nothing is mapped.
+    fn middle_word(&self) -> Option<usize> {
+        let mut before = self.bytes() / WORD / 2;
+        for words in &self.mapped {
+            if before < words.len() {
+                return Some(words.start + before);
             }
-            pagemap.seek(SeekFrom::Start(((self.start as usize / PAGE + first) * 8) as u64))?;
-            pagemap.read_exact(&mut raw)?;
-            for (frame, entry) in frames.iter_mut().zip(raw.chunks_exact(8)) {
-                let entry = u64::from_ne_bytes(entry.try_into().unwrap());
-                if frame.is_some() || entry >> 63 == 0 {
-                    continue;
-                }
-                let number = entry & ((1 << 55) - 1);
-                if number == 0 {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pagemap hides frame numbers without CAP_SYS_ADMIN"));
-                }
-                *frame = Some(number);
-            }
-            if frames.iter().all(Option::is_some) {
-                break;
-            }
+            before -= words.len();
         }
-        Ok(frames)
+        None
     }
 
-    /// Run `work` on each CHUNK bytes' worth of the window's word indices in turn, at PACE.
+    /// Run `work` on each CHUNK bytes' worth of the mapped words' positions in turn, at PACE.
     fn paced(&self, mut work: impl FnMut(Range<usize>)) {
-        let mut due = Instant::now();
-        for first in (0..self.words).step_by(CHUNK / WORD) {
-            let words = first..self.words.min(first + CHUNK / WORD);
-            due += Duration::from_secs_f64((words.len() * WORD) as f64 / PACE);
-            work(words);
-            let now = Instant::now();
-            if now < due {
-                std::thread::sleep(due - now);
-            } else {
-                // A late chunk, as after being preempted, doesn't let the next ones catch up at
-                // full speed.
-                due = now;
+        let mut pacer = Pacer::new();
+        for mapped in &self.mapped {
+            for first in mapped.clone().step_by(CHUNK / WORD) {
+                let words = first..mapped.end.min(first + CHUNK / WORD);
+                let bytes = words.len() * WORD;
+                work(words);
+                pacer.wait(bytes);
             }
         }
     }
 
-    /// Store `pattern` in every word and make sure it reaches the DIMM.
+    /// Store `pattern` in every mapped word and make sure it reaches the DIMM.
     fn fill(&mut self, pattern: Pattern) {
         let start = self.start;
         self.paced(|words| {
@@ -1050,15 +963,15 @@ impl Window {
         });
     }
 
-    /// Invert bit `bit` of word `word`, as a failing cell would.
+    /// Invert bit `bit` of the mapped word at position `word`, as a failing cell would.
     fn flip(&mut self, word: usize, bit: u32) {
-        assert!(word < self.words && bit < 64, "word {word} bit {bit} outside window");
+        assert!(self.mapped.iter().any(|words| words.contains(&word)) && bit < 64, "word {word} bit {bit} outside window");
         unsafe { *self.start.add(word) ^= 1 << bit };
     }
 
-    /// The words that no longer hold what `fill(pattern)` stored: the first `limit` of them,
-    /// and how many there are in all. Notes in `bad_pages` each page with a word that still reads
-    /// wrong from RAM, until `bad_pages` has too many.
+    /// The mapped words that no longer hold what `fill(pattern)` stored: the first `limit` of
+    /// them, and how many there are in all. Notes in `bad_pages` each page with a word that still
+    /// reads wrong from RAM, until `bad_pages` has too many.
     fn compare(&self, pattern: Pattern, limit: usize, bad_pages: &mut BadPages) -> (Vec<Flip>, usize) {
         let mut flips = Vec::new();
         let mut count = 0;
@@ -1090,75 +1003,63 @@ impl Window {
         });
         (flips, count)
     }
+
+    /// Have the kernel keep the frame of the mapped page at position `page` in the block out of
+    /// use until reboot, and log the outcome. The frame is ours until then, so nothing else can
+    /// get it first. (A test's window of anonymous memory only logs.)
+    fn retire(&self, page: usize) {
+        let frame = self.first_frame + page as u64;
+        let address = frame * PAGE as u64;
+        let exclude = format!("to exclude it at boot: memmap=4K$0x{address:x}");
+        let mut result = Ok(());
+        if let Some(claims) = &self.claims {
+            if unsafe { libc::ioctl(claims.as_raw_fd(), RAMCLAIM_IOC_RETIRE as _, &frame) } != 0 {
+                result = Err(io::Error::last_os_error());
+            }
+        }
+        match result {
+            Ok(()) => log(CRITICAL, &format!("physical 0x{address:x} retired until reboot; {exclude}")),
+            Err(error) => log(CRITICAL, &format!("could not retire physical 0x{address:x}: {error}; {exclude}")),
+        }
+    }
 }
 
 impl Drop for Window {
+    /// Unmaps the frames; `claims` is closed after that, which gives them back to the kernel,
+    /// except the retired ones.
     fn drop(&mut self) {
-        let status = unsafe { libc::munmap(self.start.cast(), self.bytes()) };
+        let status = unsafe { libc::munmap(self.start.cast(), self.words * WORD) };
         assert_eq!(status, 0, "munmap failed");
     }
 }
 
-/// Log each flip with its physical address. `frames` holds the window's frame numbers as they
-/// were before the scan.
-fn report(window: &Window, frames: &[u64], flips: &[Flip]) {
+/// Log each flip with its physical address.
+fn report(window: &Window, flips: &[Flip]) {
     for flip in flips {
-        let page = flip.word * WORD / PAGE;
-        let frame = frames[page];
         let expected = flip.pattern.word(flip.word);
         let mut message = format!(
             "FLIP at physical 0x{:x}: wrote 0x{expected:016x}, read 0x{:016x} (bits 0x{:016x}), reread 0x{:016x}, {:x?}",
-            flip.address(frames),
+            window.address(flip.word),
             flip.found,
             flip.found ^ expected,
             flip.reread,
             flip.pattern,
         );
-        match window.frames(page, 1).map(|now| now[0]) {
-            Err(error) => message += &format!("; could not look up the page's frame again: {error}"),
-            Ok(None) => message += "; pagemap kept showing the page without a frame when it was looked up again",
-            Ok(Some(now)) if now != frame => {
-                message += &format!("; the page moved to physical 0x{:x} during the scan, and either frame may be at fault", now as usize * PAGE)
-            }
-            Ok(Some(_)) if flip.reread == expected => message += "; RAM held the right value when reread, so the first read went wrong",
-            Ok(Some(_)) => {}
+        if flip.reread == expected {
+            message += "; RAM held the right value when reread, so the first read went wrong";
         }
         log(CRITICAL, &message);
     }
 }
 
-/// The frames to retire after a scan, given the window's `bad_pages`, its frame numbers `before`
-/// the scan, and those `after` it as `Window::frames` gives them (None for a page that pagemap
-/// kept showing without a frame). Logs why the frames of the other bad pages are left in use.
-fn frames_to_retire(bad_pages: &BadPages, before: &[u64], after: &[Option<u64>]) -> Vec<u64> {
+/// Retire the frames of `window`'s `bad_pages`, unless there are too many of them.
+fn retire_bad_pages(window: &Window, bad_pages: &BadPages) {
     if bad_pages.too_many() {
         log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so none are retired"));
-        return Vec::new();
+        return;
     }
-    let mut frames = Vec::new();
     for &page in &bad_pages.pages {
-        let address = before[page] as usize * PAGE;
-        match after[page] {
-            Some(frame) if frame == before[page] => frames.push(frame),
-            Some(frame) => {
-                log(CRITICAL, &format!("physical 0x{address:x} isn't retired: its page moved to physical 0x{:x} during the scan, and either frame may be at fault", frame as usize * PAGE))
-            }
-            None => {
-                log(CRITICAL, &format!("physical 0x{address:x} isn't retired: after the scan, pagemap kept showing its page without a frame"))
-            }
-        }
-    }
-    frames
-}
-
-/// Ask the kernel never to use frame `frame` again until reboot (soft-offlining: it first moves
-/// whatever the frame holds elsewhere), and log the outcome.
-fn retire(frame: u64) {
-    let address = frame as usize * PAGE;
-    let exclude = format!("to exclude it at boot: memmap=4K$0x{address:x}");
-    match fs::write(format!("{MEMORY_SYSFS}/soft_offline_page"), format!("0x{address:x}")) {
-        Ok(()) => log(CRITICAL, &format!("physical 0x{address:x} retired until reboot; {exclude}")),
-        Err(error) => log(CRITICAL, &format!("could not retire physical 0x{address:x}: {error}; {exclude}")),
+        window.retire(page);
     }
 }
 
@@ -1199,13 +1100,13 @@ struct Scanned {
 
 /// Run both patterns for `seed` through `window`, waiting `config.hold` between write and
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
-/// `frames` holds the window's frame numbers as they were before the scan. If `inject`, one bit
-/// is flipped after the first pattern is written, as a failing cell would. `status` is told each
+/// If `inject`, one bit of the window's middle word is flipped after the first pattern is
+/// written, as a failing cell would. `status` is told each
 /// step, the flips with the addresses of the reported ones, and how busy the machine was during
 /// each wait that wasn't cut short.
 /// Returns what the scan found. A wait that is cut short ends the scan after that pattern's
 /// comparison, so the second pattern may not run.
-fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
+fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
     // Idle until a wait says otherwise.
     let mut scanned = Scanned { flips: 0, bad_pages: BadPages::default(), waits: Waits::Idle };
     // How long a fill or a comparison takes at PACE.
@@ -1215,7 +1116,7 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         status.begin(Step::Writing, Some(SystemTime::now() + paced));
         window.fill(pattern);
         if inject && round == 0 {
-            window.flip(window.words / 2, 13);
+            window.flip(window.middle_word().expect("a scanned window has frames"), 13);
         }
         status.begin(Step::Holding, Some(SystemTime::now() + config.hold));
         let held = hold(config);
@@ -1225,8 +1126,8 @@ fn scan(window: &mut Window, frames: &[u64], config: &Config, seed: u64, inject:
         status.begin(Step::Comparing, Some(SystemTime::now() + paced));
         // A wait that was cut short may still have been long enough for a word to flip.
         let (listed, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages);
-        report(window, frames, &listed);
-        status.flip_addresses.extend(listed.iter().map(|flip| flip.address(frames)));
+        report(window, &listed);
+        status.flip_addresses.extend(listed.iter().map(|flip| window.address(flip.word)));
         let excess = status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
         status.flip_addresses.drain(..excess);
         status.flips += all;
@@ -1256,10 +1157,6 @@ impl Coverage {
             self.bits.resize(slot + 1, 0);
         }
         self.bits[slot] |= 1 << (frame % 64);
-    }
-
-    fn has(&self, frame: u64) -> bool {
-        self.bits.get((frame / 64) as usize).is_some_and(|bits| bits & 1 << (frame % 64) != 0)
     }
 
     fn frames(&self) -> u64 {
@@ -1311,112 +1208,58 @@ struct Scanner<'a> {
     block_bytes: u64,
     /// Frames scanned during the current pass.
     coverage: Coverage,
-    /// What viewers are told; it also keeps the pass's count of claimed blocks, and the count
-    /// of flips since start.
+    /// What viewers are told; it also keeps the count of flips since start.
     status: Status,
     /// The seed of the current pass's patterns.
     seed: u64,
     /// Where `Progress` is kept across restarts, if anywhere.
     progress_file: Option<PathBuf>,
-    /// `--inject` was given, and no window has been chosen for the flip yet.
+    /// `--inject` was given, and no window has got the flip yet.
     inject_pending: bool,
     /// Whether the machine was idle when last watched: while the last window sat in RAM, or
     /// while a block waited for its turn.
     idle: bool,
-    /// Blocks whose offlining timed out; trying again would burn a minute of kernel time each.
-    stubborn: BTreeSet<u64>,
 }
 
 impl Scanner<'_> {
-    /// Empty `block` for our use if we may and can.
-    fn claim(&mut self, block: Block) -> Option<Claim> {
-        if !self.config.claim || self.stubborn.contains(&block.index) {
-            return None;
-        }
-        if let Err(error) = recover() {
-            log(WARNING, &format!("block {}: not claimed, an earlier claim is still stuck: {error}", block.index));
-            return None;
-        }
-        match require_one_memory_node(Path::new(NODE_SYSFS)).and_then(|()| Claim::new(block)) {
-            Ok(claim) => Some(claim),
-            Err(error) => {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    self.stubborn.insert(block.index);
-                }
-                log(DEBUG, &format!("block {}: not claimed: {error}", block.index));
-                None
-            }
-        }
-    }
-
-    /// Scan one window's worth of frames, taken from `block` when it can be claimed.
-    /// Returns whether the block has had its turn: true if the scan was completed, or skipped
-    /// because an unclaimed window had too few frames that are new in this pass; false if the scan
-    /// was abandoned, because memory is wanted elsewhere or we are stopping.
+    /// Scan the frames of `block` that the kernel lets us claim.
+    /// Returns whether the block has had its turn: true if the scan was completed, or none of
+    /// the block's frames could be claimed; false if the scan was abandoned, because memory is
+    /// wanted elsewhere or we are stopping.
     fn scan_block(&mut self, block: Block) -> io::Result<bool> {
         self.status.begin(Step::Preparing, None);
-        let claim      = self.claim(block);
-        let mut window = Window::new(self.block_bytes as usize)?;
-        let frames     = window.frames(0, self.block_bytes as usize / PAGE)?.into_iter().collect::<Option<Vec<u64>>>();
-        let Some(frames) = frames else {
-            return Err(io::Error::other("pagemap kept showing a page of the window without a frame"));
-        };
-        // An unclaimed window gets mostly the same free frames as the one before it.
-        if claim.is_none() {
-            let new = frames.iter().filter(|&&frame| !self.coverage.has(frame)).count();
-            if new < frames.len() / 2 {
-                log(DEBUG, &format!("block {}: unclaimed, skipped: only {new}/{} frames are new in this pass", block.index, frames.len()));
-                return Ok(true);
-            }
+        let mut window = Window::claim(block.index * self.block_bytes / PAGE as u64, self.block_bytes as usize)?;
+        // A stop request ends the claiming early, so the window may lack frames that it could have.
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if window.mapped.is_empty() {
+            log(DEBUG, &format!("block {}: nothing to test; {}", block.index, window.unclaimed));
+            return Ok(true);
         }
         // A temporary, so that the bitmap is freed before the scan rather than after it.
-        publish(WINDOW_FILE, &frames.iter().copied().collect::<Coverage>().to_bytes());
-        self.status.window_claimed = claim.is_some();
-        // Wait for a claimed window, so that the flip also tests retiring a frame after a claim is
-        // released; where dimmscrub doesn't claim blocks, take the first window.
-        let inject = self.inject_pending && (claim.is_some() || !self.config.claim || require_one_memory_node(Path::new(NODE_SYSFS)).is_err());
-        if inject {
-            self.inject_pending = false;
-        }
-        let scanned = scan(&mut window, &frames, self.config, self.seed, inject, &mut self.status);
+        publish(WINDOW_FILE, &window.frames().collect::<Coverage>().to_bytes());
+        let inject = self.inject_pending;
+        self.inject_pending = false;
+        let scanned = scan(&mut window, self.config, self.seed, inject, &mut self.status);
         if scanned.flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", scanned.flips - MAX_FLIPS_LOGGED));
         }
         self.idle = scanned.waits == Waits::Idle;
-        // The kernel may have moved some pages to other frames meanwhile, or be moving them now, as
-        // far as a second lookup can tell.
-        let after = window.frames(0, frames.len())?;
-        let doomed = frames_to_retire(&scanned.bad_pages, &frames, &after);
+        // While the frames are still ours, so that nothing else can get a bad one meanwhile.
+        retire_bad_pages(&window, &scanned.bad_pages);
         let completed = scanned.waits != Waits::CutShort;
         if completed {
-            // Here, and not at each attempt, so that a block whose scan was retried counts once.
-            self.status.claimed += usize::from(claim.is_some());
-            // Credit only the frames that kept their page through the scan.
-            let mut moved = 0;
-            for (&frame, &now) in frames.iter().zip(&after) {
-                if now == Some(frame) {
-                    self.coverage.mark(frame);
-                } else {
-                    moved += 1;
-                }
+            for frame in window.frames() {
+                self.coverage.mark(frame);
             }
             publish(TESTED_FILE, &self.coverage.to_bytes());
-            let first  = block.index * self.block_bytes / PAGE as u64;
-            let inside = frames.iter().filter(|&&frame| frame >= first && frame < first + frames.len() as u64).count();
-            let how    = if claim.is_some() { "claimed" } else { "unclaimed" };
-            log(DEBUG, &format!("block {}: {how}, {inside}/{} frames inside, {moved} moved, {} flips", block.index, frames.len(), scanned.flips));
+            log(DEBUG, &format!("block {}: tested {} of {} MiB, {} flips; {}", block.index, window.bytes() >> 20, self.block_bytes >> 20, scanned.flips, window.unclaimed));
         } else {
             log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
         }
-        // The block must be empty again to be offlined, so `window` goes before `claim`. Frames are
-        // retired only after that: the kernel won't online a block with a retired frame again, and
-        // a block left in ZONE_MOVABLE would serve later windows instead of their claimed blocks.
         self.status.begin(Step::Releasing, None);
         drop(window);
-        drop(claim);
-        for frame in doomed {
-            retire(frame);
-        }
         Ok(completed)
     }
 
@@ -1485,7 +1328,6 @@ impl Scanner<'_> {
         self.status.counted_since = previous;
         self.status.first         = continued_from;
         self.status.blocks        = blocks.len();
-        self.status.claimed       = 0;
         for (scanned, &block) in blocks.iter().enumerate() {
             self.status.next = block.index;
             self.status.visited = scanned;
@@ -1494,8 +1336,8 @@ impl Scanner<'_> {
                     return Ok(false);
                 }
                 let result = self.scan_block(block);
-                // A stop request can cut a claim short and leave the block to an unclaimed window
-                // that is then skipped, so a block scanned while we are stopping counts for nothing.
+                // A stop request ends a window's claiming early, so a block scanned while we are
+                // stopping counts for nothing.
                 if STOP.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
@@ -1519,13 +1361,11 @@ impl Scanner<'_> {
         let now    = SystemTime::now();
         let hours  = |time: Duration| time.as_secs_f64() / 3600.0;
         let mut message = format!(
-            "pass {number}: tested {} of {} MiB ({}%) in {:.1} h, claimed {} of {} blocks, {} flips since start",
+            "pass {number}: tested {} of {} MiB ({}%) in {:.1} h, {} flips since start",
             tested >> 20,
             total >> 20,
             tested * 100 / total,
             hours(now.duration_since(progress.started).unwrap_or_default()),
-            self.status.claimed,
-            blocks.len(),
             self.status.flips
         );
         let late = now.duration_since(deadline).unwrap_or_default();
@@ -1589,7 +1429,7 @@ impl Scanner<'_> {
 fn usage() -> ! {
     eprintln!(
         "usage: dimmscrub [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
-         [--idle-cpu PERCENT] [--max-pressure PERCENT] [--no-claim] [--inject]\n       \
+         [--idle-cpu PERCENT] [--max-pressure PERCENT] [--inject]\n       \
          dimmscrub watch     show what a running dimmscrub is doing, until q is pressed\n       \
          dimmscrub status    print that once"
     );
@@ -1613,7 +1453,6 @@ fn parse_args() -> Config {
         idle_traffic: 2e9,
         idle_cpu: 5.0,
         max_pressure: 1.0,
-        claim: true,
         inject: false,
     };
     let mut args = std::env::args().skip(1);
@@ -1629,7 +1468,6 @@ fn parse_args() -> Config {
             "--idle-traffic" => config.idle_traffic = number(&value(), 1e9) * 1e6,
             "--idle-cpu"     => config.idle_cpu     = number(&value(), 100.0),
             "--max-pressure" => config.max_pressure = number(&value(), 100.0),
-            "--no-claim"     => config.claim  = false,
             "--inject"       => config.inject = true,
             _ => usage(),
         }
@@ -1637,8 +1475,8 @@ fn parse_args() -> Config {
     config
 }
 
-/// Lock LOCK_FILE, or fail if another dimmscrub has. A second dimmscrub would take this one's
-/// claim for a claim that its owner died holding, and undo it.
+/// Lock LOCK_FILE, or fail if another dimmscrub has. Two would test twice as much at a time as
+/// the machine was told to spare, and publish over one another's status.
 /// Returns the file, which keeps the lock until it is closed.
 fn lock() -> io::Result<fs::File> {
     // Whoever can open the file can lock it, and so keep dimmscrub from starting.
@@ -1658,26 +1496,8 @@ fn progress_file() -> Option<PathBuf> {
     Some(Path::new(first).join("progress"))
 }
 
-/// Whether this process may lock `bytes` of memory: any amount with CAP_IPC_LOCK, otherwise as
-/// much as RLIMIT_MEMLOCK allows.
-fn may_lock(bytes: u64) -> io::Result<bool> {
-    let status = read_trimmed("/proc/self/status")?;
-    let effective = status.lines().find_map(|line| line.strip_prefix("CapEff:")).and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok());
-    let Some(effective) = effective else {
-        return Err(invalid("/proc/self/status doesn't give CapEff".to_string()));
-    };
-    if effective & 1 << CAP_IPC_LOCK != 0 {
-        return Ok(true);
-    }
-    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-    let status = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) };
-    assert_eq!(status, 0, "getrlimit failed");
-    // RLIM_INFINITY is u64::MAX.
-    Ok(limit.rlim_cur >= bytes)
-}
-
-/// Check what dimmscrub needs from the kernel and from its privileges: 4 KiB pages, the memory
-/// blocks' sysfs, frame numbers in pagemap, and the locking of a whole block's worth of memory.
+/// Check what dimmscrub needs from the kernel: 4 KiB pages, the memory blocks' sysfs, and the
+/// ramclaim driver, with pageblocks that a memory block is made of.
 /// Returns the bytes per memory block.
 fn check() -> io::Result<u64> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -1685,11 +1505,9 @@ fn check() -> io::Result<u64> {
         return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but dimmscrub supports only 4 KiB pages")));
     }
     let block_bytes = block_size()?;
-    // If pagemap hides frame numbers, or mlock fails, find out before claiming a block.
-    Window::new(PAGE)?.frames(0, 1)?;
-    if !may_lock(block_bytes)? {
-        let message = format!("without CAP_IPC_LOCK, RLIMIT_MEMLOCK must let dimmscrub lock a whole memory block ({} MiB)", block_bytes >> 20);
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    let pageblock = pageblock_bytes(&open_ramclaim()?)?;
+    if block_bytes == 0 || block_bytes % pageblock as u64 != 0 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("memory blocks of {block_bytes} bytes aren't made of pageblocks of {pageblock} bytes")));
     }
     Ok(block_bytes)
 }
@@ -1713,7 +1531,6 @@ fn start(config: &Config, block_bytes: u64) -> io::Result<()> {
         progress_file: progress_file(),
         inject_pending: config.inject,
         idle: false,
-        stubborn: BTreeSet::new(),
     };
     let result = scanner.run();
     scanner.status.begin(Step::Stopped, None);
@@ -1756,8 +1573,6 @@ fn main() {
     }
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
     let _lock = lock().unwrap_or_else(|error| stop_for_now(error));
-    // Before the checks, so that a claim that a killed dimmscrub left goes back even if they fail.
-    recover().unwrap_or_else(|error| stop_for_now(error));
     let block_bytes = check().unwrap_or_else(|error| give_up(error));
     start(&config, block_bytes).unwrap_or_else(|error| stop_for_now(error));
 }
@@ -1770,7 +1585,7 @@ mod tests {
     #[test]
     fn every_pattern_notices_one_flipped_bit() {
         for pattern in Pattern::pair(12345) {
-            let mut window = Window::new(4 * PAGE).unwrap();
+            let mut window = Window::anonymous(0, 4 * PAGE);
             let mut bad_pages = BadPages::default();
             window.fill(pattern);
             assert_eq!(window.compare(pattern, 1, &mut bad_pages).1, 0);
@@ -1785,7 +1600,7 @@ mod tests {
 
     #[test]
     fn compare_lists_at_most_limit_flips_but_counts_all_and_finds_their_pages() {
-        let mut window = Window::new(4 * PAGE).unwrap();
+        let mut window = Window::anonymous(0, 4 * PAGE);
         let pattern = Pattern::pair(12345)[0];
         let mut bad_pages = BadPages::default();
         window.fill(pattern);
@@ -1799,28 +1614,45 @@ mod tests {
     }
 
     #[test]
-    fn only_frames_that_kept_their_page_are_retired() {
-        let bad_pages = BadPages { pages: BTreeSet::from([1, 2, 3]) };
-        assert_eq!(frames_to_retire(&bad_pages, &[10, 11, 12, 13], &[Some(10), Some(11), None, Some(99)]), [11]);
+    fn a_window_reads_and_writes_only_what_is_mapped() {
+        // A block of 8 pages at frame 100, of which pages 1, 2 and 5 are claimed.
+        let mut window = Window::anonymous(100, 8 * PAGE);
+        let page = PAGE / WORD;
+        window.mapped = vec![page..3 * page, 5 * page..6 * page];
+        assert_eq!(window.bytes(), 3 * PAGE);
+        assert_eq!(window.frames().collect::<Vec<_>>(), [101, 102, 105]);
+        assert_eq!(window.address(page + 2), 101 * PAGE as u64 + 16);
+        // Of 3 pages' words, the one that has half of them before it.
+        assert_eq!(window.middle_word(), Some(2 * page + page / 2));
+        let pattern = Pattern::pair(12345)[0];
+        window.fill(pattern);
+        let word = |index: usize| unsafe { window.start.add(index).read() };
+        assert_eq!([word(0), word(3 * page), word(8 * page - 1)], [0, 0, 0], "words that aren't mapped are left alone");
+        assert_eq!([word(page), word(6 * page - 1)], [pattern.word(page), pattern.word(6 * page - 1)]);
+        let mut bad_pages = BadPages::default();
+        assert_eq!(window.compare(pattern, 1, &mut bad_pages).1, 0);
+        window.flip(5 * page + 1, 7);
+        let (flips, count) = window.compare(pattern, 4, &mut bad_pages);
+        assert_eq!((count, flips[0].word), (1, 5 * page + 1));
+        assert_eq!(bad_pages.pages, BTreeSet::from([5]));
+        window.mapped.clear();
+        assert_eq!((window.bytes(), window.middle_word()), (0, None));
     }
 
     #[test]
-    fn bad_pages_beyond_the_limit_are_not_noted_and_then_no_frame_is_retired() {
-        let frames: Vec<u64> = (100..140).collect();
-        let after: Vec<Option<u64>> = frames.iter().copied().map(Some).collect();
+    fn bad_pages_beyond_the_limit_are_not_noted() {
         let mut bad_pages = BadPages::default();
         for page in 0..MAX_RETIRED {
             bad_pages.note(page);
             bad_pages.note(page);
         }
         assert!(!bad_pages.too_many());
-        assert_eq!(frames_to_retire(&bad_pages, &frames, &after), frames[..MAX_RETIRED]);
-        for page in MAX_RETIRED..frames.len() {
+        assert_eq!(bad_pages.pages.len(), MAX_RETIRED);
+        for page in MAX_RETIRED..40 {
             bad_pages.note(page);
         }
         assert!(bad_pages.too_many());
         assert_eq!(bad_pages.pages.len(), MAX_RETIRED + 1);
-        assert!(frames_to_retire(&bad_pages, &frames, &after).is_empty());
     }
 
     #[test]
@@ -1869,21 +1701,6 @@ mod tests {
     }
 
     #[test]
-    fn claims_require_one_node_with_memory() {
-        let root = std::env::temp_dir().join(format!("dimmscrub-node-{}", std::process::id()));
-        // A failed run may have left it.
-        let _ = fs::remove_dir_all(&root);
-        assert!(require_one_memory_node(&root).is_ok(), "a kernel without CONFIG_NUMA");
-        fs::create_dir_all(&root).unwrap();
-        assert!(require_one_memory_node(&root).is_err(), "a directory without has_memory");
-        for (list, one) in [("0", true), ("12", true), ("0-1", false), ("0,2", false)] {
-            fs::write(root.join("has_memory"), format!("{list}\n")).unwrap();
-            assert_eq!(require_one_memory_node(&root).is_ok(), one, "{list}");
-        }
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
     fn dram_traffic_counts_every_group_once() {
         let root = std::env::temp_dir().join(format!("dimmscrub-resctrl-{}", std::process::id()));
         // A failed run may have left it.
@@ -1919,7 +1736,7 @@ mod tests {
 
     #[test]
     fn filling_and_comparing_keep_to_the_pace() {
-        let mut window = Window::new(1 << 20).unwrap();
+        let mut window = Window::anonymous(0, 1 << 20);
         let pattern = Pattern::pair(12345)[0];
         let started = Instant::now();
         window.fill(pattern);
@@ -1931,7 +1748,7 @@ mod tests {
     fn coverage_counts_each_frame_once() {
         let coverage: Coverage = [5, 5, 64, 1 << 24].into_iter().collect();
         assert_eq!(coverage.frames(), 3);
-        assert!(coverage.has(64) && !coverage.has(65) && !coverage.has(1 << 30));
+        assert_eq!([coverage.count(64..65), coverage.count(65..66), coverage.count(1 << 30..1 << 31)], [1, 0, 0]);
     }
 
     #[test]

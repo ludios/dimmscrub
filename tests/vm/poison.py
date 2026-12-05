@@ -3,8 +3,8 @@ Look at the frames that the kernel has retired (marked as hardware poisoned),
 or put them all back into use:
 
     poison.py ADDRESS    exit 0 if the frame at guest physical ADDRESS is retired, else 1
-    poison.py --clear    unpoison every retired frame, so that its memory block can be
-                         offlined and onlined again (needs the hwpoison_inject module)
+    poison.py --clear    unpoison every retired frame, which puts it back into use
+                         (needs the hwpoison_inject module)
 """
 
 import array

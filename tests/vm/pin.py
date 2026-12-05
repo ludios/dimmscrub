@@ -1,8 +1,7 @@
 """
 Hold a reference to a page of anonymous memory in a pipe that nobody reads
-(vmsplice). The page passes the check that offlining makes before it starts,
-because the page looks movable, but each attempt to migrate it fails: so
-offlining its memory block retries inside the kernel until a signal arrives.
+(vmsplice). The page looks movable to the kernel, but each attempt to migrate
+it fails, so the kernel can't empty the page's pageblock for dimmscrub.
 
 Prints the page's physical address, then waits to be killed.
 """

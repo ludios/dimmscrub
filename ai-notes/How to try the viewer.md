@@ -9,4 +9,4 @@
   The status file is `Status::to_text`'s lines; a bitmap is one bit per frame number (frame `8 * n + b` is bit `b` of byte `n`). A bitmap's length is a multiple of 8 bytes. A `pid` that isn't running gives the "isn't running" title.
 - `watch` needs a terminal. `script -qec 'stty cols 100 rows 40; dimmscrub watch' /dev/null` (without the `stty`, the terminal doesn't know its size, and watch takes it for 80 by 24), with `(sleep 2; printf q) |` in front, gives it one and ends it; tests/vm/test does this in `test_status`.
 
-What a real pass in the VM showed (2026-12-04): a claimed block's first and last cells are `▓`, not `█`, because the window gets 97-99% of the block; the rest of the window shows as scattered `h` cells in other blocks. The frames that the unclaimed windows of blocks 0 and 1 tested show as `█` cells above 4 GiB.
+What a real pass in the VM showed (2026-12-05): the window's cells are a solid run of `H` (or `W`, `R`) in the block's own row; a cell with a pageblock that couldn't be claimed is `▓` once tested.

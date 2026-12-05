@@ -18,6 +18,10 @@ in
   # For `dimmscrub watch` and `dimmscrub status`.
   environment.systemPackages = [ dimmscrub ];
 
+  # dimmscrub claims RAM through /dev/ramclaim. The kernel must have the driver
+  # (github.com/ludios/linux has it); this module only loads it.
+  boot.kernelModules = [ "ramclaim" ];
+
   systemd.services.dimmscrub = {
     description = "Background RAM bit-flip scanner";
     wantedBy = [ "multi-user.target" ];
@@ -28,9 +32,6 @@ in
       # after any other failure, which a later start may get past (its log says why).
       RestartPreventExitStatus = "1 2";
       RestartSec = "5min";
-      # When stopped, dimmscrub may still have to finish putting a block back in its zone: up to
-      # three changes of the block's state, each of which it gives 60 s.
-      TimeoutStopSec = "4min";
       # Gives dimmscrub /var/lib/dimmscrub, to keep the current pass's progress across restarts.
       StateDirectory = "dimmscrub";
     };

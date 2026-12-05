@@ -150,17 +150,18 @@ dimmscrub is a background scanner that tests the physical RAM of a running Linux
 - `docs/dimmscrub.service`: the systemd unit that README.md tells users to install.
 - `docs/dimmscrub.nix`: a NixOS module that builds the package and runs it as a service.
 - `tests/vm/`: a NixOS VM where dimmscrub runs as root (`tests/vm/vm`), and the tests that run it there (`tests/vm/test`).
+- `tools/pageblocks.py`: says how much of a machine's RAM dimmscrub could reach; it only reads, so it is safe to run as root on any machine.
 
 When changing the flags or the requirements, update README.md, and also `docs/dimmscrub.service`, `docs/dimmscrub.nix` and the nixpkgs fork's dimmscrub package (its pin) and `services.dimmscrub` module (see `ai-notes/Packaging in our nixpkgs fork.md`) if they are affected.
 
 The code isn't formatted by rustfmt (some lines are longer than 100 columns); don't run `cargo fmt`, which would rewrite much of the file.
 
-Running the program for real requires root and takes memory blocks offline, so don't run it on this machine; run it in the VM, where you are root:
+Running the program for real requires root and a kernel with the ramclaim driver (see `ai-notes/How the ramclaim driver is developed and tested.md`), and takes RAM from other programs a memory block at a time, so don't run it on this machine; run it in the VM, where you are root:
 
 	rejoin sh -c 'cargo build && tests/vm/vm up'
 	tests/vm/vm ssh /dimmscrub/target/debug/dimmscrub --passes 1 --hold 0 --within 0
 
-The first `up` builds qemu and the VM, for minutes; after a change to src/, `up` rebuilds the module's package and reboots the VM, which takes about 30 s.
+The first `up` builds qemu and the VM, for minutes, and the VM's kernel (branch `prime` of `../linux`), for about half an hour, again after each new commit of that branch; after a change to src/, `up` rebuilds the module's package and reboots the VM, which takes about 30 s.
 
 `tests/vm/vm flip ADDRESS BIT` flips a bit of the VM's RAM from outside the VM, as a failing cell would. The top of `tests/vm/vm` tells the rest.
 
@@ -177,7 +178,7 @@ If you changed what dimmscrub does, or anything in tests/vm, also run the VM tes
 
 `tests/vm/test NAME...` runs only the tests named. If you changed `docs/dimmscrub.nix`, `Cargo.toml`, or `Cargo.lock`, at least run `tests/vm/test service`, which builds the module's package into the VM and runs its unit.
 
-The VM is shared by every session in this checkout: runs of `tests/vm/test` take turns, and `tests/vm/vm up` and `down` won't replace or stop the VM during a run, but runs don't wait for whatever you run with `tests/vm/vm ssh`, so ask other sessions before you claim memory blocks in it by hand. Don't edit `tests/vm/*` in this checkout while `target/vm/test.lock` is held (`flock -n target/vm/test.lock true` fails then); work on them in a clone of your own, which gets its own VM.
+The VM is shared by every session in this checkout: runs of `tests/vm/test` take turns, and `tests/vm/vm up` and `down` won't replace or stop the VM during a run, but runs don't wait for whatever you run with `tests/vm/vm ssh`, so ask other sessions before you run dimmscrub in it by hand. Don't edit `tests/vm/*` in this checkout while `target/vm/test.lock` is held (`flock -n target/vm/test.lock true` fails then); work on them in a clone of your own, which gets its own VM.
 
 # Using git safely
 

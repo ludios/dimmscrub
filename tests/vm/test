@@ -4,9 +4,8 @@
 #     tests/vm/test           run every test
 #     tests/vm/test NAME...   run only these, e.g. `tests/vm/test inject flip`
 #
-# Each test starts from a VM whose memory blocks are all online in the zones
-# they booted in: before each test, this puts them back, and checks.  Most tests
-# take under a minute; stuck_offline takes about two.
+# Before each test, this undoes what a test (perhaps a failing one) left behind
+# in the VM.  Most tests take under a minute.
 set -euo pipefail
 self=$(realpath "$0")
 cd "$(dirname "$self")/../.."
@@ -26,9 +25,9 @@ fail() {
     exit 1
 }
 
-# Every memory block's name, state and zones, one line each.
-layout() {
-    guest 'cd /sys/devices/system/memory; for b in memory*; do echo "$b $(cat $b/state) $(cat $b/valid_zones)"; done' | sort -V
+# MemAvailable of the VM, in MiB.
+available_mib() {
+    guest 'echo $(($(sed -nE "s/^MemAvailable: +([0-9]+) kB/\1/p" /proc/meminfo) / 1024))'
 }
 
 # The memory block (as its index) that guest physical address $1 is in.
@@ -49,6 +48,12 @@ await_log() {
         fail "dimmscrub didn't log /$1/ within $2 s"
 }
 
+# Wait up to $2 seconds until dimmscrub has published that it is at step $1 (Holding, for example).
+await_step() {
+    guest "for i in \$(seq $(($2 * 10))); do grep -qx 'step $1' /run/dimmscrub.status 2> /dev/null && exit; sleep 0.1; done; cat /run/dimmscrub.status /tmp/dimmscrub.log; exit 1" ||
+        fail "dimmscrub didn't get to step $1 within $2 s"
+}
+
 # Stop dimmscrub and give its log.
 stop_dimmscrub() {
     guest 'pkill -x dimmscrub; for i in $(seq 1200); do pgrep -x dimmscrub > /dev/null || exit 0; sleep 0.1; done; exit 1' ||
@@ -65,54 +70,24 @@ clean_up() {
         for i in $(seq 1200); do pgrep -x dimmscrub > /dev/null || break; sleep 0.1; done
         if mountpoint -q /mnt/fill; then umount /mnt/fill; fi
         echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-        python3 /dimmscrub/tests/vm/poison.py --clear
-        cd /sys/devices/system/memory
-        for b in memory*; do
-            if [ "$(cat $b/valid_zones)" = Movable ]; then echo offline > $b/state; fi
-            if [ "$(cat $b/state)" = offline ]; then echo online_kernel > $b/state; fi
-        done
-        for b in memory*; do
-            case "$(cat $b/state) $(cat $b/valid_zones)" in
-                "online Movable" | offline*) echo "$b is still $(cat $b/state) $(cat $b/valid_zones)"; exit 1 ;;
-            esac
-        done
-        rm -f /run/dimmscrub.claim /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /var/lib/dimmscrub/progress
+        python3 /dimmscrub/tests/vm/poison.py --clear || exit 1
+        modprobe ramclaim || exit 1
+        rm -f /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /var/lib/dimmscrub/progress
     ' || fail "couldn't put the VM back the way it booted"
 }
 
-# A pass claims most blocks, tests most of RAM, and puts every block back where it was.
+# A pass tests most of RAM, and logs what it tested of each block.
 test_pass() {
-    local before log percent claimed blocks
-    before=$(layout)
+    local log percent blocks
     log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1; echo exit=\$?")
     [[ $log == *exit=0 ]] || fail "dimmscrub failed: $log"
-    read -r percent claimed blocks < <(sed -nE 's/^<6>dimmscrub: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).* claimed ([0-9]+) of ([0-9]+) blocks.*/\1 \2 \3/p' <<< "$log") || true
+    percent=$(sed -nE 's/^<6>dimmscrub: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).*/\1/p' <<< "$log")
     [[ -n $percent ]] || fail "dimmscrub didn't log its coverage: $log"
-    ((percent >= 50 && claimed * 2 > blocks)) || fail "tested $percent% of RAM, and claimed $claimed of $blocks blocks: $log"
-    # A claimed block's window comes almost entirely from the block.
-    (($(grep -c ': claimed, ' <<< "$log") == claimed)) || fail "the log doesn't have a line for each of the $claimed claimed blocks: $log"
-    sed -nE 's/.*: claimed, ([0-9]+)\/([0-9]+) frames inside.*/\1 \2/p' <<< "$log" | while read -r inside total; do
-        ((inside * 10 >= total * 9)) || fail "only $inside of $total frames inside a claimed block"
-    done
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
-}
-
-# --no-claim doesn't change any block.
-test_no_claim() {
-    local before log
-    before=$(layout)
-    # The kernel logs "Built 1 zonelists" when a block's change empties or fills a zone.
-    log=$(guest "zonelists=\$(dmesg | grep -c zonelists)
-        $dimmscrub --passes 1 --hold 0 --no-claim 2>&1; echo exit=\$?
-        echo zonelists=\$((\$(dmesg | grep -c zonelists) - zonelists))")
-    grep -q '^exit=0$' <<< "$log" || fail "dimmscrub failed: $log"
-    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "dimmscrub didn't log its coverage: $log"
-    ! grep -qE ': claimed, |not claimed' <<< "$log" || fail "a block was claimed: $log"
-    grep -q '^zonelists=0$' <<< "$log" || fail "the kernel rebuilt its zonelists: $log"
-    # Each unclaimed window gets mostly the frames that the one before it freed.
-    grep -q ': unclaimed, skipped: ' <<< "$log" || fail "no unclaimed window was skipped: $log"
-    [[ $(layout) == "$before" ]] || fail "blocks changed: $(layout)"
+    ((percent >= 60)) || fail "tested $percent% of RAM: $log"
+    blocks=$(guest 'grep -lx online /sys/devices/system/memory/memory*/state | wc -l')
+    (($(grep -cE '^<7>dimmscrub: block [0-9]+: (tested [0-9]+ of [0-9]+ MiB, 0 flips|nothing to test); pageblocks left out: ' <<< "$log") == blocks)) ||
+        fail "the log doesn't have a line for each of the $blocks blocks: $log"
+    ! grep -q FLIP <<< "$log" || fail "a flip in the VM's RAM: $log"
 }
 
 # The page-aligned address of the frame that guest physical address $1 is in.
@@ -120,65 +95,60 @@ frame_of() {
     printf '0x%x' $(($1 & ~0xfff))
 }
 
-# An injected flip's frame is retired once its block is back in its zone, and the block isn't claimed again.
+# An injected flip's frame is retired, and stays retired when the next pass comes by.
 test_inject() {
-    local before log address
-    before=$(layout)
+    local log address
     log=$(guest "$dimmscrub --passes 2 --hold 0 --inject 2>&1")
     (($(grep -c FLIP <<< "$log") == 1)) || fail "not exactly one FLIP: $log"
     address=$(sed -nE 's/^<2>dimmscrub: FLIP at physical (0x[0-9a-f]+): .*\(bits 0x0000000000002000\).*/\1/p' <<< "$log")
     [[ -n $address ]] || fail "dimmscrub didn't log a FLIP of bit 13: $log"
     grep -q "^<2>dimmscrub: physical $(frame_of "$address") retired until reboot; " <<< "$log" || fail "dimmscrub didn't retire the frame at $address: $log"
+    grep -q '^<6>dimmscrub: pass 2: tested' <<< "$log" || fail "the second pass didn't finish: $log"
     guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
-    grep -q "^<7>dimmscrub: block $(block_of "$address"): not claimed: block has a retired frame" <<< "$log" || fail "the block of $address was claimed again: $log"
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
+    [[ $(guest 'sed -nE "s/^HardwareCorrupted: +([0-9]+) kB/\1/p" /proc/meminfo') == 4 ]] || fail "the kernel doesn't count one retired frame: $(guest 'grep HardwareCorrupted /proc/meminfo')"
 }
 
-# A bit flipped from outside the VM in a claimed block is reported at its physical address, and its
-# frame is retired once the block is back in its zone.
+# A bit flipped from outside the VM in a window is reported at its physical address, and its
+# frame is retired.
 test_flip() {
-    local before address log
-    before=$(layout)
+    local address log
     start_dimmscrub '--hold 4 --passes 1'
-    address=$(guest 'python3 /dimmscrub/tests/vm/window.py --claimed')
+    address=$(guest 'python3 /dimmscrub/tests/vm/window.py')
     "$vm" flip "$address" 0
     await_log "physical $(frame_of "$address") retired until reboot" 60
     log=$(stop_dimmscrub)
     grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "dimmscrub didn't log a FLIP at $address: $log"
     guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
-# A flip in a frame that a claimed window took from another block retires that frame too.
-test_flip_outside() {
-    local before address log
-    before=$(layout)
-    start_dimmscrub '--hold 4 --passes 1'
-    address=$(guest 'python3 /dimmscrub/tests/vm/window.py --outside')
-    "$vm" flip "$address" 0
-    await_log "physical $(frame_of "$address") retired until reboot" 60
-    log=$(stop_dimmscrub)
-    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "dimmscrub didn't log a FLIP at $address: $log"
-    guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-}
-
-# SIGTERM during a claimed block's scan puts the block back, and dimmscrub exits with status 0.
+# SIGTERM during a scan ends the scan, and dimmscrub exits with status 0, having given its frames back.
 test_sigterm() {
-    local before log block
-    before=$(layout)
+    local before log
+    before=$(available_mib)
     log=$(guest "$dimmscrub --hold 4 2>&1 & pid=\$!
-        python3 /dimmscrub/tests/vm/window.py --claimed > /dev/null || { kill -KILL \$pid; exit 1; }
-        echo claimed=\$(cut -d ' ' -f 1 /run/dimmscrub.claim)
+        python3 /dimmscrub/tests/vm/window.py > /dev/null || { kill -KILL \$pid; exit 1; }
         kill \$pid; wait \$pid; echo exit=\$?") || fail "window.py failed: $log"
-    block=$(sed -n 's/^claimed=//p' <<< "$log")
-    grep -q "block $block: scan abandoned" <<< "$log" || fail "dimmscrub didn't abandon block $block's scan: $log"
+    grep -qE "block [0-9]+: scan abandoned" <<< "$log" || fail "dimmscrub didn't abandon a scan: $log"
     [[ $log == *exit=0 ]] || fail "dimmscrub failed: $log"
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
+    ((before - $(available_mib) < 64)) || fail "available memory went from $before MiB to $(available_mib) MiB"
 }
 
-# A second dimmscrub exits, instead of taking the first one's claim for one that its owner died holding. It exits with status 75, because a start after the first one has ended can succeed.
+# A dimmscrub that is killed holds nothing afterwards: the kernel takes its frames back, and the next
+# dimmscrub tests them.
+test_sigkill() {
+    local before block log
+    before=$(available_mib)
+    block=$(guest "$dimmscrub --hold 4 > /dev/null 2>&1 & pid=\$!
+        python3 /dimmscrub/tests/vm/window.py > /dev/null; status=\$?
+        sed -n 's/^next //p' /run/dimmscrub.status
+        kill -KILL \$pid; wait \$pid
+        exit \$status") || fail "window.py failed"
+    ((before - $(available_mib) < 64)) || fail "available memory went from $before MiB to $(available_mib) MiB"
+    log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1")
+    grep -qE "^<7>dimmscrub: block $block: tested [1-9][0-9]* of " <<< "$log" || fail "block $block, whose window a killed dimmscrub held, wasn't tested: $log"
+}
+
+# A second dimmscrub exits, with status 75, because a start after the first one has ended can succeed.
 test_second_instance() {
     local log
     start_dimmscrub '--hold 4'
@@ -188,50 +158,29 @@ test_second_instance() {
     [[ $log == *exit=75 ]] || fail "the second dimmscrub didn't exit with status 75: $log"
 }
 
-# Without CAP_IPC_LOCK, dimmscrub gives up at start, with status 1, if it may not lock a whole block.
-test_memlock_limit() {
+# Without the ramclaim driver, dimmscrub gives up at start, with status 1.
+test_no_driver() {
     local log
-    log=$(guest "setpriv --bounding-set -ipc_lock prlimit --memlock=1048576 $dimmscrub --hold 0 2>&1; echo exit=\$?")
-    grep -q '^<2>dimmscrub: giving up: without CAP_IPC_LOCK, ' <<< "$log" && [[ $log == *exit=1 ]] || fail "dimmscrub didn't give up with status 1: $log"
+    log=$(guest "rmmod ramclaim || exit 1; $dimmscrub --hold 0 2>&1; echo exit=\$?")
+    grep -q '^<2>dimmscrub: giving up: /dev/ramclaim is missing: ' <<< "$log" && [[ $log == *exit=1 ]] || fail "dimmscrub didn't give up with status 1: $log"
 }
 
-# A claimed block whose scan fails (here because a limit on address space keeps the window from
-# being mapped) goes back where it was, and then dimmscrub exits with status 75. The progress file
-# doesn't count the block as done, so that a restart tries it again.
+# A block whose scan fails (here because a limit on address space keeps the window from being
+# mapped) stops dimmscrub with status 75. The progress file doesn't count the block as done, so
+# that a restart tries it again.
 test_failed_block() {
-    local before block log
+    local block log
     local state=/tmp/dimmscrub-test-state
-    before=$(layout)
-    # Blocks 0 and 1 aren't claimed in this VM, so the pass begins at block 2.
     guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) 2 \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress"
     log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $dimmscrub --hold 0 2>&1; echo exit=\$?")
     block=$(sed -nE 's/^<4>dimmscrub: stopping for now: block ([0-9]+): Cannot allocate memory .*/\1/p' <<< "$log")
-    [[ -n $block && $log == *exit=75 ]] || fail "a failed block didn't stop dimmscrub with status 75: $log"
-    ! grep -q "block $block: not claimed" <<< "$log" || fail "block $block wasn't claimed: $log"
+    [[ $block == 2 && $log == *exit=75 ]] || fail "a failed block didn't stop dimmscrub with status 75: $log"
     (($(guest "cut -d ' ' -f 2 $state/progress") <= block)) || fail "the progress file counts block $block as done: $(guest "cat $state/progress")"
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
-}
-
-test_sigkill() {
-    local before claim log
-    before=$(layout)
-    claim=$(guest "$dimmscrub --hold 4 > /dev/null 2>&1 & pid=\$!
-        python3 /dimmscrub/tests/vm/window.py --claimed > /dev/null; status=\$?
-        kill -KILL \$pid; wait \$pid
-        [ \$status = 0 ] && cat /run/dimmscrub.claim") || fail "window.py failed"
-    [[ $(layout) != "$before" ]] || fail "the claimed block ($claim) is back already"
-    log=$(guest "timeout 5 $dimmscrub --hold 4 2>&1; true")
-    grep -q "^<4>dimmscrub: returning block ${claim% *} to zone ${claim#* } after an unreleased claim" <<< "$log" ||
-        fail "dimmscrub didn't return the block of claim \"$claim\": $log"
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
-    guest '! test -e /run/dimmscrub.claim' || fail "the claim file is left"
 }
 
 # The unit that docs/dimmscrub.nix installs runs dimmscrub, which logs to the journal at debug level, and stops cleanly.
 test_service() {
-    local before result
-    before=$(layout)
+    local result
     result=$(guest '
         systemctl start dimmscrub
         id=$(systemctl show -P InvocationID dimmscrub)
@@ -242,18 +191,21 @@ test_service() {
     ')
     [[ $(head -n 1 <<< "$result") == "success 0" ]] || fail "the service failed: $result"
     grep -qE '^dimmscrub: block [0-9]+: ' <<< "$result" || fail "the journal doesn't have a debug-level line from dimmscrub: $result"
-    [[ $(layout) == "$before" ]] || fail "blocks didn't go back where they were: $(layout)"
 }
 
-# A block that holds hugetlb pages isn't claimed, because an offline would take its free ones out of
-# their pool, but the other blocks still are.
+# Huge pages in their pool (hugetlb), free ones and ones in use, keep their number and their contents:
+# dimmscrub tests the rest of RAM, and leaves their pageblocks out.
 test_hugetlb() {
-    local pool=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages before log
-    before=$(guest "echo 8 > $pool; cat $pool")
+    local pool=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages before log percent
+    before=$(guest "echo 16 > $pool; cat $pool")
     ((before > 0)) || fail "no huge pages in the pool"
-    log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1")
-    grep -q ': not claimed: block holds hugetlb pages' <<< "$log" || fail "no block was left alone for its huge pages: $log"
-    grep -q ': claimed, ' <<< "$log" || fail "no block was claimed: $log"
+    log=$(guest "rm -f /tmp/hugepages.out; python3 /dimmscrub/tests/vm/hugepages.py > /tmp/hugepages.out & holder=\$!
+        for i in \$(seq 100); do [ -s /tmp/hugepages.out ] && break; sleep 0.1; done
+        $dimmscrub --passes 1 --hold 0 2>&1
+        kill -USR1 \$holder; wait \$holder; echo holder=\$?")
+    percent=$(sed -nE 's/^<6>dimmscrub: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).*/\1/p' <<< "$log")
+    ((percent >= 60)) || fail "tested $percent% of RAM: $log"
+    [[ $log == *holder=0 ]] || fail "huge pages in use changed their contents: $log"
     [[ $(guest "cat $pool") == "$before" ]] || fail "the pool went from $before pages to $(guest "cat $pool"): $log"
 }
 
@@ -262,41 +214,36 @@ test_memory_short() {
     local fill_mib
     guest 'mkdir -p /mnt/fill; mount -t tmpfs -o size=3G tmpfs /mnt/fill'
     # Leave 300 MiB available: less than a window (128 MiB) plus a tenth of RAM.
-    fill_mib=$(guest 'echo $(($(sed -nE "s/^MemAvailable: +([0-9]+) kB/\1/p" /proc/meminfo) / 1024 - 300))')
+    fill_mib=$(($(available_mib) - 300))
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
     start_dimmscrub '--hold 3'
     await_log 'block 0: waiting until the machine has memory to spare' 5
-    guest '! grep -q "block 0: not claimed" /tmp/dimmscrub.log' || fail "dimmscrub didn't wait"
+    guest '! grep -qx "step Holding" /run/dimmscrub.status' || fail "dimmscrub didn't wait"
     guest 'rm /mnt/fill/x'
-    await_log 'block 0: not claimed' 15
+    await_step Holding 15
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
     await_log 'block 0: scan abandoned' 5
     guest 'rm /mnt/fill/x'
-    await_log 'block 0: (un)?claimed, ' 30
-    guest "awk '/block 0: (un)?claimed, /{exit} /block 1:/{exit 1}' /tmp/dimmscrub.log" || fail "block 1 came before block 0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
+    await_log 'block 0: tested ' 30
+    guest "awk '/block 0: tested /{exit} /block 1:/{exit 1}' /tmp/dimmscrub.log" || fail "block 1 came before block 0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
 }
 
-# A block whose offlining never finishes is given up on after a minute, and not tried again.
-test_stuck_offline() {
-    local block address log
-    # Make a block the preferred home of new pages, as dimmscrub would, and pin one of them there.
-    block=$(guest '
-        cd /sys/devices/system/memory
-        for b in memory*; do
-            case "$(cat $b/valid_zones)" in DMA32|Normal) ;; *) continue ;; esac
-            if echo offline > $b/state 2> /dev/null; then echo online_movable > $b/state; echo ${b#memory}; break; fi
-        done
-    ')
-    [[ -n $block ]] || fail "couldn't offline any block"
+# A page that the kernel can't move (here, one that a pipe holds a reference to) keeps its
+# pageblock out of the window: dimmscrub tests the rest of the block, and doesn't write to the page.
+test_pinned() {
+    local address block log
     address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /dimmscrub/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"
         for i in $(seq 100); do [ -s /tmp/pin.out ] && break; sleep 0.1; done; cat /tmp/pin.out')
     [[ $address == 0x* ]] || fail "pin.py didn't give an address: $address"
-    (($(block_of "$address") == block)) || fail "the pinned page at $address isn't in block $block"
-    log=$(guest "timeout 600 $dimmscrub --passes 2 --hold 0 2>&1; true")
-    [[ $(grep "block $block: not claimed" <<< "$log") == "<7>dimmscrub: block $block: not claimed: offline did not finish within 60 s" ]] ||
-        fail "block $block wasn't given up on exactly once: $log"
-    (($(grep -c "block $block: unclaimed" <<< "$log") == 2)) || fail "block $block wasn't scanned unclaimed in both passes: $log"
-    [[ $(layout | grep "^memory$block ") == "memory$block online Movable" ]] || fail "block $block isn't back in Movable: $(layout)"
+    block=$(block_of "$address")
+    log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 0 2>&1; true")
+    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the pass didn't finish: $log"
+    grep -qE "^<7>dimmscrub: block $block: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: [1-9]" <<< "$log" ||
+        fail "block $block, which has the pinned page at $address, wasn't tested without a pageblock: $log"
+    # Bit b of byte n of the bitmap is frame 8 * n + b.
+    guest "python3 -c 'import sys; frame = $address // 4096; bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read(); sys.exit(bitmap[frame // 8] >> frame % 8 & 1)'" ||
+        fail "dimmscrub counts the pinned page's frame at $address as tested"
+    guest 'pgrep -f "/dimmscrub/tests/vm/[p]in.py" > /dev/null' || fail "pin.py is gone: $(guest 'cat /tmp/pin.out')"
 }
 
 # On an idle machine, the first block waits only to see that the machine is idle, and the holds
@@ -362,14 +309,13 @@ test_status() {
         done
         echo \"\$picture\"")
     grep -qE '^Now +block [0-9]+ at 0x[0-9a-f]+: holding pattern [12] of 2 in ' <<< "$picture" || fail "status didn't show a held pattern in 300 tries: $picture"
-    # An unclaimed window may have less than half of every cell that it has frames in.
     grep -qE '^ +0x[0-9a-f]+ .*[Hh]' <<< "$picture" || fail "the map doesn't show the held window: $picture"
     ! grep -q "isn't running" <<< "$picture" || fail "status took the scanner for gone: $picture"
     picture=$(guest "stat -c %a /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window | tr '\n' ' '; runuser -u nobody -- $binary status 2>&1; echo exit=\$?")
     [[ $picture == '600 600 600 '*'only root may see what the scanner is doing'*exit=1 ]] || fail "someone other than root can read what the scanner publishes: $picture"
-    await_log ': claimed, ' 60
+    await_log ': tested [1-9]' 60
     picture=$(guest "$binary status")
-    grep -qE '^ +0x[0-9a-f]+ .*█' <<< "$picture" || fail "the map doesn't show the frames that the first claimed window tested: $picture"
+    grep -qE '^ +0x[0-9a-f]+ .*█' <<< "$picture" || fail "the map doesn't show the frames that the first window tested: $picture"
     grep -qE '^Tested +[0-9]+ MiB of ' <<< "$picture" || fail "status doesn't say how much is tested: $picture"
     # script gives watch a terminal, which starts without a size, as one on a serial line may be.
     picture=$(guest "(sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
@@ -379,7 +325,7 @@ test_status() {
     grep -q "isn't running" <<< "$picture" || fail "status didn't say that the scanner has gone: $picture"
 }
 
-all_tests=(pass no_claim inject flip flip_outside sigterm sigkill second_instance memlock_limit failed_block service hugetlb memory_short stuck_offline idle busy progress status)
+all_tests=(pass inject flip sigterm sigkill second_instance no_driver failed_block service hugetlb memory_short pinned idle busy progress status)
 
 main() {
     if [[ ${1:-} == test_* ]]; then

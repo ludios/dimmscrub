@@ -6,23 +6,19 @@ Background scanner that tests physical RAM on Linux and reports bits that unexpe
 
 ## How it reaches RAM it does not own
 
+dimmscrub needs a kernel with the `ramclaim` driver, which mainline Linux doesn't have. The driver, and the small changes to the kernel's memory management that it needs, are the commits that the `prime` branch of https://github.com/ludios/linux has on top of the stable release it is based on (`git log --oneline v6.18.66..prime` lists them); `Documentation/misc-devices/ramclaim.rst` there describes it. Through `/dev/ramclaim`, root can claim RAM by frame number: the kernel moves whatever a run of frames holds to other frames and hands the run over, or refuses if something in it can't be moved. Without the driver, dimmscrub exits at start.
+
 For each memory block in `/sys/devices/system/memory`:
 
-1. `offline` the block: the kernel migrates every movable page out of it.
-2. `online_movable` it: the block becomes ZONE_MOVABLE, which anonymous allocations prefer.
-3. Allocate and lock one block's worth of memory (the window); read its frame numbers from
-   `/proc/self/pagemap`.
-4. For a pattern (a hash of each word's position, seeded anew in each pass) and then for its
+1. Claim the block's frames, a pageblock (2 MiB) at a time. The kernel moves other programs' pages, and cached pages of files, out of the pageblock. It refuses a pageblock in which something can't be moved, and dimmscrub leaves that one out.
+2. Map the claimed frames: they are the window.
+3. For a pattern (a hash of each word's position, seeded anew in each pass) and then for its
    complement: write, `clflush`, wait `--hold` seconds, compare.
-5. Free the window, `offline` the block again, `online_kernel` it back into its old zone.
+4. Give the frames back.
 
-Blocks holding kernel data cannot be offlined. Neither the first nor the last block of zone
-DMA32 (or DMA) is claimed, because `online_kernel` would return it to zone Normal instead.
-Blocks that hold hugetlb pages aren't claimed either, because an offline would dissolve the
-free ones and shrink their pool. For those blocks, the window is allocated without a claim
-and tests whichever free frames the kernel hands out. These are mostly the same frames every
-time, so a window is freed without a test when fewer than half of its frames are new in this
-pass. Each pass logs how much of RAM was actually tested.
+A window's frames are dimmscrub's alone, and stay where they are, until it gives them back; if dimmscrub is killed, the kernel takes them back.
+
+The kernel keeps the pages that it can't move (mostly its own data: slab caches, page tables) apart from the others by pageblock, and at present it refuses a claim of any part of a pageblock that has one such page. So dimmscrub doesn't reach those pageblocks, which can be a fifth of RAM or more on a machine with large file system caches. It doesn't reach a pageblock in which a page is pinned at the moment (for direct I/O, or by a device) either, nor one that has a huge page of a hugetlb pool. Each pass logs how much of RAM was actually tested, and each block's line in the log says how many of its pageblocks were left out.
 
 Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
 (128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more). The files
@@ -47,21 +43,19 @@ on an idle machine.
 
 Under systemd, `StateDirectory=dimmscrub` (as in `docs/dimmscrub.service`) gives dimmscrub `/var/lib/dimmscrub`, where it keeps the current pass's progress. A restart then continues the pass where it stopped, or keeps waiting for the next pass (unless the machine has booted since the wait began), instead of starting a pass at once. A pass whose deadline went by while dimmscrub wasn't running gets a whole `--within` hours again.
 
-dimmscrub exits with status 1 when a check at start fails: for pages that aren't 4 KiB, for frame numbers that pagemap hides, or for a limit on locked memory that is below a block, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, a claim that a killed dimmscrub left and that can't be undone yet, or a block whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the block that failed.
+dimmscrub exits with status 1 when a check at start fails: for a kernel without the ramclaim driver, or for pages that aren't 4 KiB, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, or a block whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the block that failed.
 
 ## Requirements
 
-- root (frame numbers in pagemap, `mlock` of a whole block, memory block state changes)
-- `CONFIG_MEMORY_HOTPLUG`, for `/sys/devices/system/memory`, which even `--no-claim` reads
-- `CONFIG_MEMORY_HOTREMOVE` to claim blocks; without it, only the unclaimed fallback works
-- `CONFIG_MEMORY_FAILURE`, and `vm.enable_soft_offline` left at 1, to retire a failing frame;
-  without them, dimmscrub only reports it
+- a kernel with the `ramclaim` driver (`CONFIG_RAMCLAIM`, which needs `CONFIG_COMPACTION` and
+  `CONFIG_MEMORY_FAILURE`): see above. If it is built as a module, it must be loaded before
+  dimmscrub starts (`modprobe ramclaim`)
+- root (`/dev/ramclaim` needs `CAP_SYS_ADMIN`)
+- `CONFIG_MEMORY_HOTPLUG`, for `/sys/devices/system/memory`
 - 4 KiB pages; with another page size (as on some arm64 and ppc64 kernels), dimmscrub stops at start
 - x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
-- one NUMA node with memory, to claim blocks; while several have memory, dimmscrub tests free
-  frames only, as with `--no-claim`, because a claimed block's window often comes from another
-  node (so the block isn't tested), a claim moves the block's pages to another node, and a DMA32
-  block beside another node's DMA32 can end up in zone Normal until reboot
+
+dimmscrub hasn't been run on a machine with several NUMA nodes since it claims frames this way. The kernel moves a claimed frame's page to another frame of the same node if it can.
 
 Optional:
 
@@ -73,12 +67,15 @@ Optional:
     cargo build --release
     install -m 755 target/release/dimmscrub /usr/local/bin/
     install -m 644 docs/dimmscrub.service /etc/systemd/system/
+    echo ramclaim > /etc/modules-load.d/ramclaim.conf    # unless the driver is built into the kernel
+    modprobe ramclaim
     systemctl enable --now dimmscrub
 
-On NixOS, import `docs/dimmscrub.nix` instead. Or, on our nixpkgs fork, set
-`services.dimmscrub.enable = true;` without that import (both define the dimmscrub unit). The
-fork's module has an option for each flag below except `--passes` and `--inject`, named after
-the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
+On NixOS, import `docs/dimmscrub.nix` instead (it loads the driver, but doesn't provide the
+kernel that has it). Or, on our nixpkgs fork, set `services.dimmscrub.enable = true;` without
+that import (both define the dimmscrub unit). The fork's module has an option for each flag
+below except `--passes` and `--inject`, named after the flag (`idleTraffic` for
+`--idle-traffic`).
 
     journalctl -u dimmscrub -p crit          # flips
     journalctl -u dimmscrub -p info          # plus a coverage line per pass, and waits for memory
@@ -93,14 +90,12 @@ the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
 | `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
-| `--no-claim` | | don't claim blocks; test free frames only (at start, a claim that a killed dimmscrub left is still undone) |
-| `--inject` | | flip one bit in the first claimed window (the first window where dimmscrub doesn't claim blocks), to test the alert and retirement path |
+| `--inject` | | flip one bit in the first window, to test the alert and retirement path |
 
-It sets its own `oom_score_adj` to 1000 and nice level to 19. It writes and compares a window
-at 512 MiB/s, so that other programs keep nearly all of the memory bandwidth; a 2 GiB block
-thus takes about 16 s of this on top of its holds. Two steps of each block still run at full
-speed in the kernel: claiming the block moves other programs' pages out of it, and locking the
-window zeroes its pages. It starts a window only when
+It sets its own `oom_score_adj` to 1000 and nice level to 19. It claims, writes and compares a
+window at 512 MiB/s, so that other programs keep nearly all of the memory bandwidth (a claim makes
+the kernel move other programs' pages out of the claimed frames, and fill the frames with zeroes);
+a 2 GiB block thus takes about 20 s of this on top of its holds. It starts a window only when
 that leaves a tenth of RAM available, and drops the window if availability falls below a
 tenth during the wait.
 
@@ -109,20 +104,20 @@ tenth during the wait.
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
 
-Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 54 s into a pass with `--hold 3 --within 0`:
+Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 50 s into a pass with `--hold 3 --within 0`:
 
     dimmscrub on dimmscrub-vm
     24 memory blocks of 128 MiB; each cell is 8 MiB of physical RAM
-              0x0 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx▓████████████▓▓▓▓██████████████▓
-       0x20000000 ▓██████████████▓▓▓█████████████▓▓▓█████████████▓xxxxxxxxxxxxxxxx
-       0x40000000 ▓██████████████▓HHHHHHHHHHHHHHHH░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+              0x0 ▓█▓█████████████████████████████████████████████████████████████
+       0x20000000 ████████████████████████████████████████████████HHHHHHHHHHHHHHHH
+       0x40000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
        0x60000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
-      0x100000000 ░░░░░░░░░░░░░░░░hhh░▒░▒hhhhhh░▒░░░░▒▒hhh█████████████h░░░░░░░░░░
-      0x120000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░▒░░░░░▒
-    Now      block 9 at 0x48000000: holding pattern 1 of 2 in its frames; 1 s left
-    Pass     1, started Fri 13:58 (54 s ago); 9 of 24 blocks visited, 6 claimed
-    Tested   884 MiB of 2.8 GiB (30%), at 58.0 GiB/h
-    Done     about Fri 14:00 (in 89 s) at this pass's pace so far
+      0x100000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+      0x120000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+    Now      block 7 at 0x38000000: holding pattern 1 of 2 in its claimed frames; 2 s left
+    Pass     1, started Sat 19:22 (50 s ago); 7 of 24 blocks visited
+    Tested   892 MiB of 2.8 GiB (30%), at 62.7 GiB/h
+    Done     about Sat 19:25 (in 2 min) at this pass's pace so far
     Machine  idle when last watched: 0.0% of CPU time busy (idle below 5%)
     Flips    none since the scanner started
     █ ▓ ▒ tested: all of the cell, half or more, less   W being written   H held
@@ -132,11 +127,11 @@ Both need root, because the picture is made of physical frame numbers, which the
 The map is physical RAM in address order, one memory block after another. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
 
 - `B`: a flip was found in the cell.
-- `W`, `H`, `R`: the window that is in RAM now has frames in the cell, and is being written, held, or compared. The letter is in lower case where the window has under half of the cell's frames. A claimed block's window is the block itself, apart from a few frames that the kernel took from elsewhere (the `h` cells above). The window of a block that couldn't be claimed is scattered over whatever RAM was free.
+- `W`, `H`, `R`: the window that dimmscrub has now has frames in the cell, and is being written, held, or compared. The letter is in lower case where the window has under half of the cell's frames.
 - `█`, `▓`, `▒`: this pass has tested all of the cell's frames, half of them or more, or fewer.
 - `:`: it is the turn of the cell's block.
 - `?`: the pass visited the cell's block before dimmscrub was restarted. A restart continues the pass, but forgets which frames the pass had tested.
-- `x`: the pass visited the cell's block and didn't test these frames. Mostly, these are blocks that couldn't be claimed.
+- `x`: the pass visited the cell's block and couldn't claim any of the cell's frames.
 - `░`: the pass hasn't reached the cell's block yet.
 
 "Done" extrapolates from the blocks that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
@@ -147,16 +142,15 @@ A `FLIP` line gives the physical address, the expected and found values, and a s
 from RAM. A second read that is right points at the path between RAM and the CPU rather than
 at the frame.
 
-If the second read is wrong too, and a lookup after the scan finds the page in the frame it was
-in before the scan, dimmscrub asks the kernel to retire the frame until reboot (soft-offlining,
-through `/sys/devices/system/memory/soft_offline_page`), once the window is freed and its block
-is back in its zone. The line that says so also gives a `memmap=4K$0x...` kernel parameter that
-excludes the frame at boot (some bootloaders, such as GRUB, need the `$` escaped). When more
-than 16 frames of one window hold wrong values, dimmscrub retires none of them: that many
-point at unstable settings rather than at bad cells.
+If the second read is wrong too, dimmscrub has the kernel retire the frame until reboot, while
+the frame is still dimmscrub's own, so that nothing else can get it first. The kernel marks the
+frame as poisoned, as it does when it soft-offlines a page, and never hands it out again; it
+counts in `HardwareCorrupted` of `/proc/meminfo`. The line that says so also gives a
+`memmap=4K$0x...` kernel parameter that excludes the frame at boot (some bootloaders, such as
+GRUB, need the `$` escaped). When more than 16 frames of one window hold wrong values, dimmscrub
+retires none of them: that many point at unstable settings rather than at bad cells.
 
-After an offline, the kernel refuses to online a block with a retired frame, so dimmscrub
-doesn't claim such a block again.
+A retired frame can't be moved, so later passes leave its pageblock (2 MiB) out.
 
 `--inject` takes this path too, so it retires one healthy frame until reboot.
 
@@ -171,7 +165,8 @@ test finds:
 - Errors that need heavy memory traffic or heat, such as those of XMP/EXPO timings that are
   too tight, show up rarely: dimmscrub moves little data and leaves the DIMMs cool. Check such
   settings with a stress test.
-- Frames that the kernel itself uses (slab, page tables, the kernel image) are never tested.
+- Frames that the kernel itself uses (slab, page tables, the kernel image) are never tested,
+  nor are the other frames of their pageblocks (see "How it reaches RAM it does not own").
 - A frame that flips while it holds someone else's data goes unseen.
 
 Flips that recur at one address point at a bad cell. Single flips scattered over many
@@ -193,15 +188,15 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
 
 ## Side effects
 
-- About 6 kernel log lines per claimed block ("Built 1 zonelists ..."), plus udev events.
-  Each block that cannot be offlined because of a page the kernel cannot move adds a dump of
-  that page ("page dumped because: unmovable page"), about 6 more lines, once per pass.
-- Other processes' pages in a claimed block are migrated out of it once per pass (again for
-  each retry of a scan that a shortage of memory cut short), and some of them may land in a
-  block that is claimed later in the pass.
-- If killed while holding a claim, the block stays in ZONE_MOVABLE (or offline) until the
-  next start, which reads `/run/dimmscrub.claim` and puts it back.
-- A block in which the kernel retires a frame while dimmscrub holds the claim (as the kernel does after an error that ECC couldn't correct) stays in ZONE_MOVABLE until reboot: after an offline, the kernel would refuse to online it.
+- Other programs' pages, and cached pages of files, are moved out of each pageblock that
+  dimmscrub claims, once per pass (again for each retry of a scan that a shortage of memory cut
+  short). Cached pages stay cached. A transparent huge page may be split, if the kernel doesn't
+  find a free huge page to move it to.
+- Huge pages of a hugetlb pool, free or in use, are left alone: the kernel refuses a pageblock
+  that has one, so the RAM of the pools isn't tested.
+- A window's frames don't count as dimmscrub's memory anywhere (not in its RSS, nor against a
+  cgroup's limit): while dimmscrub has them, `MemFree` and `MemAvailable` are lower by the
+  window's size.
 - If resctrl isn't mounted, dimmscrub mounts it on `/sys/fs/resctrl` wherever the kernel and
   CPU support it, even without bandwidth counters, and leaves it mounted with the default
   options. Something that wants other options must then remount it.
@@ -215,4 +210,6 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
     tests/vm/test      # runs dimmscrub as root in a NixOS VM; needs x86-64 NixOS with KVM
 
 `tests/vm/vm up` starts that VM in the background, and `tests/vm/vm ssh` gives a root shell
-in it.
+in it. The VM runs the kernel of the `prime` branch of a clone of https://github.com/ludios/linux
+that it expects in `../linux`, beside this repository, and builds that kernel first (about half
+an hour for each new commit of the branch).
