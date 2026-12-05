@@ -88,7 +88,7 @@ the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
 |---|---|---|
 | `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
-| `--every HOURS` | 11 | start a pass at most this often, but at once after a boot |
+| `--every HOURS` | 11 | start a pass at most this often, except that a boot ends the wait for the next one |
 | `--within HOURS` | 72 | finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |

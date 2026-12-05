@@ -74,7 +74,7 @@ struct Config {
     hold: Duration,
     /// Exit after this many passes over all blocks; 0 means never.
     passes: u32,
-    /// Start a pass at most this often, but at once after a boot.
+    /// Start a pass at most this often, except that a boot ends the wait for the next one.
     every: Duration,
     /// Finish each pass this long after its start, scanning while the machine is busy if need be.
     within: Duration,
@@ -394,8 +394,8 @@ struct Progress {
     started: SystemTime,
     /// Every online block below this index has been scanned in this pass.
     next: u64,
-    /// The boot in which this is saved (as /proc/sys/kernel/random/boot_id names it); empty if it
-    /// hasn't been.
+    /// The boot (as /proc/sys/kernel/random/boot_id names it) that this belongs to; empty if none
+    /// does yet.
     boot: String,
 }
 
@@ -1540,8 +1540,8 @@ impl Scanner<'_> {
         Ok(true)
     }
 
-    /// Make passes over all online blocks, starting one every `config.every` at most, until
-    /// stopped or `config.passes` is reached.
+    /// Make passes over all online blocks until stopped or `config.passes` is reached. A pass
+    /// starts at most every `config.every`, except that a boot ends the wait for the next one.
     fn run(&mut self) -> io::Result<()> {
         let mut progress = Progress::load(self.progress_file.as_deref());
         let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
