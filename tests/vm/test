@@ -203,7 +203,7 @@ test_failed_block() {
     local state=/tmp/dimmscrub-test-state
     before=$(layout)
     # Blocks 0 and 1 aren't claimed in this VM, so the pass begins at block 2.
-    guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) 2\" > $state/progress"
+    guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) 2 \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress"
     log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $dimmscrub --hold 0 2>&1; echo exit=\$?")
     block=$(sed -nE 's/^<4>dimmscrub: stopping for now: block ([0-9]+): Cannot allocate memory .*/\1/p' <<< "$log")
     [[ -n $block && $log == *exit=75 ]] || fail "a failed block didn't stop dimmscrub with status 75: $log"
@@ -322,7 +322,8 @@ test_busy() {
     (($(sed -n 's/^seconds=//p' <<< "$log") >= 60)) || fail "the pass took less than 60 of the 72 s it was given: $log"
 }
 
-# A restart continues the pass where it stopped, and after a pass, a restart keeps resting.
+# A restart continues the pass where it stopped. After a pass, a restart keeps resting, unless the
+# machine has booted since.
 test_progress() {
     local next log
     local state=/tmp/dimmscrub-test-state
@@ -337,6 +338,12 @@ test_progress() {
     grep -q "counted from block $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
+    # Another boot's ID in the progress file stands for a boot.
+    guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
+    log=$(guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 --every 24 2>&1; true")
+    next=$(guest "cut -d ' ' -f 2 $state/progress")
+    ! grep -q 'next pass in' <<< "$log" || fail "a restart after a boot kept resting: $log"
+    ((next > 0)) || fail "a restart after a boot didn't scan a block in 10 s: $log"
 }
 
 # `dimmscrub status` draws a pass in progress: first a held window, then tested frames. `dimmscrub

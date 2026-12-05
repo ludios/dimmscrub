@@ -74,7 +74,7 @@ struct Config {
     hold: Duration,
     /// Exit after this many passes over all blocks; 0 means never.
     passes: u32,
-    /// Start a pass at most this often.
+    /// Start a pass at most this often, but at once after a boot.
     every: Duration,
     /// Finish each pass this long after its start, scanning while the machine is busy if need be.
     within: Duration,
@@ -394,13 +394,26 @@ struct Progress {
     started: SystemTime,
     /// Every online block below this index has been scanned in this pass.
     next: u64,
+    /// The boot in which this is saved (as /proc/sys/kernel/random/boot_id names it); empty if it
+    /// hasn't been.
+    boot: String,
 }
 
 impl Progress {
+    /// `text` as `save` writes it; None if it isn't that.
+    fn parse(text: &str) -> Option<Progress> {
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let [started, next, boot] = fields[..] else {
+            return None;
+        };
+        let started = UNIX_EPOCH.checked_add(Duration::from_secs(started.parse().ok()?))?;
+        Some(Progress { started, next: next.parse().ok()?, boot: boot.to_string() })
+    }
+
     /// What `save` last stored in `file`; without that (no `file`, no such file, or a damaged
     /// one), a pass that starts now.
     fn load(file: Option<&Path>) -> Progress {
-        let fresh = Progress { started: SystemTime::now(), next: 0 };
+        let fresh = Progress { started: SystemTime::now(), next: 0, boot: String::new() };
         let Some(file) = file else {
             return fresh;
         };
@@ -412,24 +425,21 @@ impl Progress {
                 return fresh;
             }
         };
-        let fields: Option<Vec<u64>> = text.split_whitespace().map(|field| field.parse().ok()).collect();
-        let progress = match fields.as_deref() {
-            Some(&[started, next]) => UNIX_EPOCH.checked_add(Duration::from_secs(started)).map(|started| Progress { started, next }),
-            _ => None,
-        };
-        progress.unwrap_or_else(|| {
-            log(WARNING, &format!("{}: {text:?} isn't a start time and a block; starting a new pass", file.display()));
+        Progress::parse(&text).unwrap_or_else(|| {
+            log(WARNING, &format!("{}: {text:?} isn't a start time, a block and a boot; starting a new pass", file.display()));
             fresh
         })
     }
 
-    /// Store this in `file`, if there is one, as the start time in seconds since 1970 and `next`.
+    /// Store this in `file`, if there is one, as the start time in seconds since 1970, `next`
+    /// and `boot`.
     fn save(&self, file: Option<&Path>) {
         let Some(file) = file else {
             return;
         };
+        assert!(!self.boot.is_empty() && !self.boot.contains(char::is_whitespace), "the boot must be one word, for `parse`: {:?}", self.boot);
         let started = self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        if let Err(error) = replace(file, format!("{started} {}\n", self.next).as_bytes()) {
+        if let Err(error) = replace(file, format!("{started} {} {}\n", self.next, self.boot).as_bytes()) {
             log(WARNING, &format!("{}: progress not saved: {error}", file.display()));
         }
     }
@@ -1534,10 +1544,14 @@ impl Scanner<'_> {
     /// stopped or `config.passes` is reached.
     fn run(&mut self) -> io::Result<()> {
         let mut progress = Progress::load(self.progress_file.as_deref());
+        let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
         let now = SystemTime::now();
-        // A clock that has been set back must not delay a pass in progress, nor stretch the wait
-        // for the next one.
-        progress.started = progress.started.min(if progress.next > 0 { now } else { now + self.config.every });
+        // A pass in progress goes on at once. The next pass starts at once if the machine has
+        // booted since the last save, and otherwise within `config.every`, even if the clock has
+        // been set back.
+        let max_rest = if progress.next > 0 || progress.boot != boot { Duration::ZERO } else { self.config.every };
+        progress.started = progress.started.min(now + max_rest);
+        progress.boot = boot;
         // A deadline that went by while dimmscrub wasn't running would make all the blocks left due
         // at once, on a machine that has just started; they get a whole `config.within` instead.
         if progress.started + self.config.within < now {
@@ -1562,7 +1576,8 @@ impl Scanner<'_> {
                 return Ok(());
             }
             pass += 1;
-            progress = Progress { started: SystemTime::now().max(progress.started + self.config.every), next: 0 };
+            progress.started = SystemTime::now().max(progress.started + self.config.every);
+            progress.next = 0;
             progress.save(self.progress_file.as_deref());
             if pass == self.config.passes {
                 return Ok(());
@@ -1836,7 +1851,7 @@ mod tests {
     #[test]
     fn progress_survives_a_restart() {
         let file = std::env::temp_dir().join(format!("dimmscrub-progress-{}", std::process::id()));
-        let progress = Progress { started: UNIX_EPOCH + Duration::from_secs(1_800_000_000), next: 17 };
+        let progress = Progress { started: UNIX_EPOCH + Duration::from_secs(1_800_000_000), next: 17, boot: "8f2c41d0-5e0b-4c7a-9d36-0b1e7a5f3c29".to_string() };
         // A temporary file that was left behind, open to everyone, doesn't become the saved file.
         let left_behind = file.with_extension("new");
         fs::write(&left_behind, "old").unwrap();
@@ -1845,7 +1860,7 @@ mod tests {
         assert_eq!(Progress::load(Some(&file)), progress);
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(!left_behind.exists());
-        for damaged in ["17", "1 2 3", "1 x", "18446744073709551615 17"] {
+        for damaged in ["17", "1 2", "1 2 b c", "1 x b", "18446744073709551615 17 b"] {
             fs::write(&file, damaged).unwrap();
             assert_eq!(Progress::load(Some(&file)).next, 0, "{damaged:?} starts a new pass");
         }

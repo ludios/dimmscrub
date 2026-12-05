@@ -30,7 +30,7 @@ for `dimmscrub watch` take a few MiB more (see Side effects).
 
 ## When it scans
 
-A pass over all blocks starts at most once every `--every` hours (11). In a pass, the next block is scanned as soon as the machine is idle. While the machine is busy, a block waits until it is due: the blocks left in the pass are spread evenly over the time left until `--within` hours (72) after the pass started. So a machine that is mostly idle gets a pass every 11 hours, by day and at night in turn (at times of day that move back by two hours a day), which tests RAM at the temperatures of both; and a machine that is never idle still gets one every three days. Whatever its deadline, a block also waits while memory is short (see below).
+A pass over all blocks starts at most once every `--every` hours (11), except that a boot ends the wait for the next pass. In a pass, the next block is scanned as soon as the machine is idle. While the machine is busy, a block waits until it is due: the blocks left in the pass are spread evenly over the time left until `--within` hours (72) after the pass started. So a machine that is mostly idle gets a pass every 11 hours, by day and at night in turn (at times of day that move back by two hours a day), which tests RAM at the temperatures of both; and a machine that is never idle still gets one every three days. Whatever its deadline, a block also waits while memory is short (see below).
 
 The machine counts as idle while its DRAM traffic averages under `--idle-traffic` MB/s.
 dimmscrub reads that traffic, for the tasks of every resctrl group, from the CPU's memory
@@ -45,10 +45,7 @@ is too short to tell whether the machine is idle, so with `--hold` under 1, the 
 scanned window waits for at least one watch of a minute (or less, until the block is due), even
 on an idle machine.
 
-Under systemd, `StateDirectory=dimmscrub` (as in `docs/dimmscrub.service`) gives dimmscrub
-`/var/lib/dimmscrub`, where it keeps the current pass's progress. A restart then continues the
-pass where it stopped, or keeps waiting for the next pass, instead of starting a pass at once.
-A pass whose deadline went by while dimmscrub wasn't running gets a whole `--within` hours again.
+Under systemd, `StateDirectory=dimmscrub` (as in `docs/dimmscrub.service`) gives dimmscrub `/var/lib/dimmscrub`, where it keeps the current pass's progress. A restart then continues the pass where it stopped, or keeps waiting for the next pass (unless the machine has booted since the wait began), instead of starting a pass at once. A pass whose deadline went by while dimmscrub wasn't running gets a whole `--within` hours again.
 
 dimmscrub exits with status 1 when a check at start fails: for pages that aren't 4 KiB, for frame numbers that pagemap hides, or for a limit on locked memory that is below a block, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, a claim that a killed dimmscrub left and that can't be undone yet, or a block whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the block that failed.
 
@@ -91,7 +88,7 @@ the flag (`idleTraffic` for `--idle-traffic`, `claim = false` for `--no-claim`).
 |---|---|---|
 | `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
-| `--every HOURS` | 11 | start a pass at most this often |
+| `--every HOURS` | 11 | start a pass at most this often, but at once after a boot |
 | `--within HOURS` | 72 | finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
