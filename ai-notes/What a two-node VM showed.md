@@ -1,4 +1,4 @@
-Observations from a clone whose test VM had two NUMA nodes (kernel 6.18.66), 2026-12-04. dimmscrub doesn't support several nodes yet; this is what the support needs.
+Observations from a clone whose test VM had two NUMA nodes (kernel 6.18.66), 2026-12-04. dimmscrub doesn't support several nodes yet; this is what the support needs. Since then, dimmscrub doesn't claim blocks where several nodes have memory (`several_nodes_with_memory`, called from `main`); to repeat the experiments below, remove that check.
 
 The VM: in tests/vm/default.nix, `qemu.enableSharedMemory = false` (its `-machine memory-backend=` can't be combined with `-numa node,memdev=`), and these `qemu.options`, beside `max-ram-below-4g=2G`:
 
