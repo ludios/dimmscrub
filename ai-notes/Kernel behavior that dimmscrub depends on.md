@@ -11,6 +11,7 @@ What the driver gives, and its limits:
 - CMA pageblocks are refused (EBUSY). Kernel memory that isn't slab or page tables (vmalloc, stacks, drivers' pages) doesn't have a flag in `/proc/kpageflags`, so `tools/pageblocks.py` can only call it "other".
 - `RAMCLAIM_IOC_RETIRE` leaves a frame as soft-offlining leaves one (PageHWPoison, one reference once the file is released, counted in HardwareCorrupted), so `unpoison-pfn` of the hwpoison_inject module undoes it, unless a real hardware memory failure has happened since boot. tests/vm/poison.py uses that. While the claiming file is open, the kernel refuses to unpoison any of its frames (the driver holds two references to each), also one that a memory failure poisoned.
 - Memory in which an open file has claims can't be offlined (the driver's memory notifier refuses).
+- Frames that a release gives back aren't all counted as free at once: some wait in the releasing CPU's free list (per-CPU pages), which `MemFree` and `MemAvailable` leave out, until the kernel trims the list over the next seconds. Measured in nixpkgs's test VM (1 CPU, 2 GiB) after dimmscrub exited: 51 MiB in the list for more than 7 s, while the list's limit (`high` in /proc/zoneinfo) fell from 245 MiB. So a test must not compare MemAvailable around a release, and dimmscrub's own reading just after a release is somewhat low (which only makes it more careful).
 
 About RAM itself:
 
