@@ -51,7 +51,8 @@ dimmscrub exits with status 1 when a check at start fails: for a kernel without 
   window from the CPU's caches
 - a kernel with the `ramclaim` driver (`CONFIG_RAMCLAIM`, which needs `CONFIG_COMPACTION`,
   `CONFIG_MEMORY_HOTPLUG` and `CONFIG_MEMORY_FAILURE`): see above. If it is built as a module,
-  it must be loaded before dimmscrub starts (`modprobe ramclaim`)
+  it must be loaded before dimmscrub starts: `docs/dimmscrub.service` loads it; to run
+  dimmscrub without that unit, `modprobe ramclaim` first
 - root (`/dev/ramclaim` needs `CAP_SYS_ADMIN`)
 
 dimmscrub hasn't been run on a machine with several NUMA nodes since it claims frames this way. The kernel moves a claimed frame's page to another frame of the same node if it can.
@@ -66,8 +67,6 @@ Optional:
     cargo build --release
     install -m 755 target/release/dimmscrub /usr/local/bin/
     install -m 644 docs/dimmscrub.service /etc/systemd/system/
-    echo ramclaim > /etc/modules-load.d/ramclaim.conf    # unless the driver is built into the kernel
-    modprobe ramclaim
     systemctl enable --now dimmscrub
 
 On NixOS, import `docs/dimmscrub.nix` instead (it loads the driver, but doesn't provide the

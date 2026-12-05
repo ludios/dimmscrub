@@ -1,5 +1,8 @@
 [Unit]
 Description=Background RAM bit-flip scanner
+# dimmscrub claims RAM through /dev/ramclaim: load the driver, if it is a module, before each start.
+Wants=modprobe@ramclaim.service
+After=modprobe@ramclaim.service
 
 [Service]
 ExecStart=/usr/local/bin/dimmscrub
@@ -10,8 +13,7 @@ RestartPreventExitStatus=1 2
 RestartSec=5min
 # Gives dimmscrub /var/lib/dimmscrub, to keep the current pass's progress across restarts.
 StateDirectory=dimmscrub
-# Needs root, and a kernel with the ramclaim driver, loaded if it is a module: dimmscrub claims
-# RAM through /dev/ramclaim.
+# Needs root, and a kernel with the ramclaim driver.
 
 [Install]
 WantedBy=multi-user.target

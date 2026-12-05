@@ -16,14 +16,14 @@ in
   # For `dimmscrub watch` and `dimmscrub status`.
   environment.systemPackages = [ dimmscrub ];
 
-  # dimmscrub claims RAM through /dev/ramclaim. The kernel must have the driver
-  # (github.com/ludios/linux has it); this module only loads it. On a kernel without the driver,
-  # systemd-modules-load.service fails at boot, and dimmscrub exits at start.
-  boot.kernelModules = [ "ramclaim" ];
-
   systemd.services.dimmscrub = {
     description = "Background RAM bit-flip scanner";
     wantedBy = [ "multi-user.target" ];
+    # dimmscrub claims RAM through /dev/ramclaim. The kernel must have the driver
+    # (github.com/ludios/linux has it); the unit only loads it, before each start. On a kernel
+    # without the driver, modprobe fails quietly, and dimmscrub exits at start.
+    wants = [ "modprobe@ramclaim.service" ];
+    after = [ "modprobe@ramclaim.service" ];
     serviceConfig = {
       ExecStart = "${dimmscrub}/bin/dimmscrub";
       Restart = "on-failure";
