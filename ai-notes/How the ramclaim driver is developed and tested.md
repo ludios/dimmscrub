@@ -15,4 +15,4 @@ If that directory is gone, the scripts are short to write again; what they found
 - A memory offline that is left to run (`echo offline` without a timeout) can spin forever on an ext4 metadata page, holding the hotplug lock; give each offline a `timeout`.
 - A read of a hole in a file with O_DIRECT only writes zeroes to the buffer and doesn't pin it; a test of "direct I/O can't pin the mapping" needs data on the disk.
 
-dimmscrub's own VM (tests/vm/default.nix) builds the kernel of branch `prime` from `../linux` with Nix, about half an hour for each new commit of the branch.
+dimmscrub's own VM builds the commit of `prime` that tests/vm/default.nix names (`linuxRev`) with Nix, from `../linux` (or `$DIMMSCRUB_LINUX`), which takes about half an hour for each new `linuxRev`. Move `linuxRev` whenever the driver changes, and after `prime` is rebased onto a newer release (the old commit is then no longer on the branch).

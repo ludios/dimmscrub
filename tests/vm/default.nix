@@ -6,13 +6,14 @@
 # `client_key` (ssh's key for root) and `host_key.pub` (the VM's sshd's
 # public key).
 #
-# The VM runs the kernel of the branch `linuxRef` of the git repository at
-# `linux` (github.com/ludios/linux), which has the ramclaim driver that
-# dimmscrub needs.  A new commit there means a new kernel build, of about half
-# an hour.
+# The VM runs a kernel that has the ramclaim driver, which dimmscrub needs: commit
+# `linuxRev` of branch `prime` of github.com/ludios/linux, taken from the clone of
+# that repository at `linux` (tests/vm/vm passes it).  Building that kernel takes
+# about half an hour, once for each `linuxRev`.  Move `linuxRev` when the driver
+# changes, or when `prime` is rebased and no longer has the commit.
 { nixpkgs ? <nixpkgs>
-, linux ? toString ../../../linux
-, linuxRef ? "prime"
+, linux
+, linuxRev ? "4e1fd21058a7c5ee8d2442d99980e54d9d230eda"
 }:
 
 let
@@ -20,7 +21,9 @@ let
 
   linuxSrc = builtins.fetchGit {
     url = "file://${linux}";
-    ref = linuxRef;
+    ref = "prime";
+    rev = linuxRev;
+    # Without the branch's history, which is all of Linux's.
     shallow = true;
   };
   # "VERSION = 6" and so on, at the top of the kernel's Makefile.

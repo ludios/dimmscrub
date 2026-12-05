@@ -9,8 +9,6 @@ let
       fileset = lib.fileset.unions [ ../src ../Cargo.toml ../Cargo.lock ];
     };
     cargoLock.lockFile = ../Cargo.lock;
-    # The unit tests lock memory, which the build sandbox may refuse.
-    doCheck = false;
     meta.license = lib.licenses.cc0;
   };
 in
@@ -19,7 +17,8 @@ in
   environment.systemPackages = [ dimmscrub ];
 
   # dimmscrub claims RAM through /dev/ramclaim. The kernel must have the driver
-  # (github.com/ludios/linux has it); this module only loads it.
+  # (github.com/ludios/linux has it); this module only loads it. On a kernel without the driver,
+  # systemd-modules-load.service fails at boot, and dimmscrub exits at start.
   boot.kernelModules = [ "ramclaim" ];
 
   systemd.services.dimmscrub = {

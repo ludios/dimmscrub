@@ -11,6 +11,9 @@
 # /dimmscrub/target/debug/dimmscrub.  `flip` writes to guest RAM from outside, so that
 # neither the guest's kernel nor its CPU sees it happen.
 #
+# The VM's kernel is built from a clone of github.com/ludios/linux, which `up`
+# expects in ../linux, beside this repository; DIMMSCRUB_LINUX names another place.
+#
 # The VM keeps its state in target/vm, and its sockets in a directory under
 # $XDG_RUNTIME_DIR (whose path is short enough for a socket's).  `up` replaces
 # the VM whenever the Nix build gives something different.  The VM stops by
@@ -120,7 +123,13 @@ up() {
     exec 9> "$dir/lock"
     flock 9
     local bundle
-    bundle=$(nix-build "$root/tests/vm" --out-link "$dir/build")
+    # The VM's kernel comes from a clone of github.com/ludios/linux (see default.nix).
+    local linux=${DIMMSCRUB_LINUX:-$root/../linux}
+    if [[ ! -d $linux ]]; then
+        echo "the VM's kernel is built from a clone of github.com/ludios/linux, which isn't at $linux; set DIMMSCRUB_LINUX to where it is" >&2
+        exit 1
+    fi
+    bundle=$(nix-build "$root/tests/vm" --argstr linux "$(realpath "$linux")" --out-link "$dir/build")
     if ! running || [[ $(cat "$dir/bundle") != "$bundle" ]]; then
         refuse_during_test_run
         down

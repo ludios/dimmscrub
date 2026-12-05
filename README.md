@@ -47,13 +47,12 @@ dimmscrub exits with status 1 when a check at start fails: for a kernel without 
 
 ## Requirements
 
-- a kernel with the `ramclaim` driver (`CONFIG_RAMCLAIM`, which needs `CONFIG_COMPACTION` and
-  `CONFIG_MEMORY_FAILURE`): see above. If it is built as a module, it must be loaded before
-  dimmscrub starts (`modprobe ramclaim`)
+- x86-64 with 4 KiB pages: the driver is for x86-64 only, and so is dimmscrub's eviction of a
+  window from the CPU's caches
+- a kernel with the `ramclaim` driver (`CONFIG_RAMCLAIM`, which needs `CONFIG_COMPACTION`,
+  `CONFIG_MEMORY_HOTPLUG` and `CONFIG_MEMORY_FAILURE`): see above. If it is built as a module,
+  it must be loaded before dimmscrub starts (`modprobe ramclaim`)
 - root (`/dev/ramclaim` needs `CAP_SYS_ADMIN`)
-- `CONFIG_MEMORY_HOTPLUG`, for `/sys/devices/system/memory`
-- 4 KiB pages; with another page size (as on some arm64 and ppc64 kernels), dimmscrub stops at start
-- x86-64 for the cache eviction; elsewhere a window may be partly verified from CPU cache
 
 dimmscrub hasn't been run on a machine with several NUMA nodes since it claims frames this way. The kernel moves a claimed frame's page to another frame of the same node if it can.
 
@@ -193,8 +192,10 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
 
 - Other programs' pages, and cached pages of files, are moved out of each pageblock that
   dimmscrub claims, once per pass (again for each retry of a scan that a shortage of memory cut
-  short). Cached pages stay cached. A transparent huge page may be split, if the kernel doesn't
-  find a free huge page to move it to.
+  short), and out of some that the kernel then refuses. Cached pages stay cached, unless memory
+  is short. A transparent huge page may be split, if the kernel doesn't find a free huge page
+  to move it to.
+- A memory block can't be taken offline while dimmscrub has frames of it.
 - Huge pages of a hugetlb pool, free or in use, are left alone: the kernel refuses a pageblock
   that has one, so the RAM of the pools isn't tested.
 - A window's frames don't count as dimmscrub's memory anywhere (not in its RSS, nor against a
@@ -214,6 +215,7 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
     tests/vm/test      # runs dimmscrub as root in a NixOS VM; needs x86-64 NixOS with KVM
 
 `tests/vm/vm up` starts that VM in the background, and `tests/vm/vm ssh` gives a root shell
-in it. The VM runs the kernel of the `prime` branch of a clone of https://github.com/ludios/linux
-that it expects in `../linux`, beside this repository, and builds that kernel first (about half
-an hour for each new commit of the branch).
+in it. The VM runs a kernel with the ramclaim driver: the commit of the `prime` branch of
+https://github.com/ludios/linux that `tests/vm/default.nix` names, from a clone that it expects in
+`../linux`, beside this repository (or where `DIMMSCRUB_LINUX` says). It builds that kernel first,
+which takes about half an hour.

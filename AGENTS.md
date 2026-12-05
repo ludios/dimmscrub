@@ -161,7 +161,7 @@ Running the program for real requires root and a kernel with the ramclaim driver
 	rejoin sh -c 'cargo build && tests/vm/vm up'
 	tests/vm/vm ssh /dimmscrub/target/debug/dimmscrub --passes 1 --hold 0 --within 0
 
-The first `up` builds qemu and the VM, for minutes, and the VM's kernel (branch `prime` of `../linux`), for about half an hour, again after each new commit of that branch; after a change to src/, `up` rebuilds the module's package and reboots the VM, which takes about 30 s.
+The first `up` builds qemu and the VM, for minutes, and the VM's kernel, for about half an hour: the commit of ludios/linux's `prime` that `tests/vm/default.nix` names (`linuxRev`), from the clone in `../linux`, or in `$DIMMSCRUB_LINUX` (set it in a clone of this repository that doesn't have `../linux` beside it, such as a reviewer's); after a change to src/, `up` rebuilds the module's package and reboots the VM, which takes about 30 s.
 
 `tests/vm/vm flip ADDRESS BIT` flips a bit of the VM's RAM from outside the VM, as a failing cell would. The top of `tests/vm/vm` tells the rest.
 
