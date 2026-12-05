@@ -118,6 +118,17 @@ fn size(bytes: u64) -> String {
     }
 }
 
+/// `part` as a percentage of `whole`, such as "34%"; with a decimal under 10%, such as "0.5%",
+/// so that a little doesn't read as nothing.
+fn share(part: u64, whole: u64) -> String {
+    let percent = part as f64 * 100.0 / whole.max(1) as f64;
+    if part > 0 && percent < 10.0 {
+        format!("{:.1}%", (percent * 10.0).floor() / 10.0)
+    } else {
+        format!("{}%", percent.floor())
+    }
+}
+
 /// `time` as the day of the week and the time of day here, such as "Thu 04:12".
 fn clock(time: SystemTime) -> String {
     let seconds = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
@@ -191,24 +202,27 @@ impl Seen {
     }
 }
 
-/// What each character of the map means, and its style; `restarted` adds the one that only a
-/// pass continued by a restart has.
-fn legend(restarted: bool) -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut legend = vec![
+/// What each character of the map means, and its style, in two groups: what the pass has done
+/// with a cell, and what the scanner is doing there now. `restarted` adds the character that
+/// only a pass continued by a restart has.
+fn legend(restarted: bool) -> [Vec<(&'static str, &'static str, &'static str)>; 2] {
+    let mut pass = vec![
         ("█ ▓ ▒", GREEN, "tested: all of the cell, half or more, less"),
+        ("x", DIM, "not tested"),
+        ("░", DIM, "not reached yet"),
+        ("B", ALARM, "flip"),
+    ];
+    if restarted {
+        pass.push(("?", DIM, "visited before the restart"));
+    }
+    let now = vec![
         ("W", YELLOW, "being written"),
         ("H", CYAN, "held"),
         ("R", MAGENTA, "being compared"),
         ("w h r", PLAIN, "the same, in under half of the cell"),
         (":", BOLD, "the block in turn"),
-        ("░", DIM, "not reached yet"),
-        ("x", DIM, "not tested"),
-        ("B", ALARM, "flip"),
     ];
-    if restarted {
-        legend.push(("?", DIM, "visited before the restart"));
-    }
-    legend
+    [pass, now]
 }
 
 /// How to draw the map's cell for `cell`: its character (see `legend`) and its style. `cell` is
@@ -301,7 +315,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         doing = "the scanner isn't running".to_string();
     } else if let Some((until, left)) = status.until.and_then(|until| Some((until, ahead(until)?))) {
         doing += &match status.step {
-            Step::Resting => format!("; the next pass starts {} (in {})", clock(until), span(left)),
+            Step::Resting => format!("; pass {} starts {} (in {})", status.pass + 1, clock(until), span(left)),
             Step::AwaitingIdle => format!("; it stops waiting for that {} (in {})", clock(until), span(left)),
             _ => format!("; {} left", span(left)),
         };
@@ -312,7 +326,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     if status.pass > 0 {
         let mut when = format!("started {} ({} ago)", clock(status.started), ago(status.started));
         if resting {
-            when = format!("finished {}", clock(status.since));
+            when = format!("finished {}, after {}", clock(status.since), span(status.since.duration_since(status.started).unwrap_or_default()));
         }
         pass = format!("{}, {when}; {} of {} blocks visited", status.pass, status.visited, status.blocks);
         if status.first > 0 {
@@ -322,7 +336,11 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     facts.push(("Pass", PLAIN, pass));
 
     let bytes = seen.tested.frames() * PAGE as u64;
-    let mut tested = format!("{} of {} ({}%)", size(bytes), size(seen.total), bytes * 100 / seen.total.max(1));
+    let mut tested = format!("{} of {} ({})", size(bytes), size(seen.total), share(bytes, seen.total));
+    if status.pass > 0 {
+        // Whether the picture is of a pass that goes on is otherwise for the reader to work out.
+        tested += &format!(" {} pass {}", if resting { "in" } else { "so far in" }, status.pass);
+    }
     // How long this scanner has been at the pass, which a scanner that was killed leaves unknown.
     let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
     if bytes > 0 && counted >= Duration::from_secs(1) && (halted || seen.running) {
@@ -387,19 +405,22 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
             below.push(fact);
         }
     }
-    below.push(row());
-    for (characters, style, meaning) in legend(seen.status.as_ref().is_some_and(|status| status.first > 0)) {
-        let length = characters.chars().count() + 1 + meaning.chars().count();
-        // An entry that doesn't fit after the row's other entries begins a row.
-        if below.last().is_some_and(|last| last.room < width && last.room < 3 + length) {
-            below.push(row());
+    for group in legend(seen.status.as_ref().is_some_and(|status| status.first > 0)) {
+        // Each group begins a row.
+        below.push(row());
+        for (characters, style, meaning) in group {
+            let length = characters.chars().count() + 1 + meaning.chars().count();
+            // An entry that doesn't fit after the row's other entries begins a row too.
+            if below.last().is_some_and(|last| last.room < width && last.room < 3 + length) {
+                below.push(row());
+            }
+            let last = below.last_mut().expect("the group's first row is there");
+            if last.room < width {
+                last.put(PLAIN, "   ");
+            }
+            last.put(style, characters);
+            last.put(PLAIN, &format!(" {meaning}"));
         }
-        let last = below.last_mut().expect("the legend's first row is there");
-        if last.room < width {
-            last.put(PLAIN, "   ");
-        }
-        last.put(style, characters);
-        last.put(PLAIN, &format!(" {meaning}"));
     }
 
     // The map gets the rows that the title, its own caption and the lines below it leave. Each
@@ -644,10 +665,22 @@ mod tests {
         let facts = facts(&seen, now);
         let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
         assert_eq!(text("Now"), "block 2 at 0x10000: writing pattern 1 of 2 to its claimed frames; 3 s left");
-        assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%), at 44 KiB/h");
+        assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) so far in pass 1, at 44 KiB/h");
         assert!(text("Done").starts_with("about ") && text("Done").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Done"));
         assert_eq!(text("Machine"), "not watched yet");
         assert_eq!(text("Flips"), "1 since the scanner started, the latest at 0x21008; see journalctl -u dimmscrub -p crit");
+        // The pass ended 10 min ago, after 50 min, and the next one starts in 2 h.
+        let status = seen.status.as_mut().unwrap();
+        status.step = Step::Resting;
+        status.started = now - Duration::from_secs(3600);
+        status.since = now - Duration::from_secs(600);
+        status.until = Some(now + Duration::from_secs(7200));
+        let facts = super::facts(&seen, now);
+        let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
+        assert!(text("Now").starts_with("resting between passes; pass 2 starts ") && text("Now").ends_with(" (in 2.0 h)"), "{}", text("Now"));
+        assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 2 of 4 blocks visited"), "{}", text("Pass"));
+        assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) in pass 1, at 52 KiB/h");
+        assert!(facts.iter().all(|fact| fact.0 != "Done"));
         seen.running = false;
         let facts = super::facts(&seen, now);
         assert_eq!(facts[0], ("Now", PLAIN, "the scanner isn't running".to_string()));
@@ -684,5 +717,22 @@ mod tests {
             assert_eq!(span(Duration::from_secs(seconds)), text);
         }
         assert_eq!([size(4096), size(32 << 20), size(3 << 29)], ["4 KiB", "32 MiB", "1.5 GiB"]);
+        assert_eq!([share(0, 100), share(339, 61945), share(1, 100_000), share(99, 1000), share(1, 10), share(999, 1000), share(5, 0)], ["0%", "0.5%", "0.0%", "9.9%", "10%", "99%", "500%"]);
+    }
+
+    #[test]
+    fn each_group_of_the_legend_begins_a_row() {
+        let seen = seen();
+        let starts = |width: usize| -> Vec<String> {
+            let lines = draw(&seen, width, 40, false, SystemTime::now());
+            lines.iter().filter(|line| line.starts_with('█') || line.starts_with('W')).map(|line| line.chars().take(1).collect()).collect()
+        };
+        assert_eq!(starts(200), ["█", "W"]);
+        let lines = draw(&seen, 200, 40, false, SystemTime::now());
+        assert!(lines.iter().any(|line| line.starts_with("█ ▓ ▒ tested") && line.ends_with("B flip")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("W being written") && line.ends_with(": the block in turn")), "{lines:?}");
+        // A narrow picture breaks the groups further, at entries.
+        assert!(draw(&seen, 60, 40, false, SystemTime::now()).iter().all(|line| line.chars().count() <= 60));
+        assert_eq!(starts(60), ["█", "W"]);
     }
 }

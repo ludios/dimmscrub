@@ -106,25 +106,26 @@ tenth during the wait.
 
 While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once (as `touch /run/dimmscrub.rescan` does).
 
-Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 50 s into a pass with `--hold 3 --within 0`:
+Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 20 s into a pass with `--hold 1 --within 0`:
 
     dimmscrub on dimmscrub-vm
     24 memory blocks of 128 MiB; each cell is 8 MiB of physical RAM
               0x0 ▓█▓█████████████████████████████████████████████████████████████
-       0x20000000 ████████████████████████████████████████████████HHHHHHHHHHHHHHHH
+       0x20000000 ████████████████████████████████HHHHHHHHHHHHHHHH░░░░░░░░░░░░░░░░
        0x40000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
        0x60000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
       0x100000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
       0x120000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
-    Now      block 7 at 0x38000000: holding pattern 1 of 2 in its claimed frames; 2 s left
-    Pass     1, started Sat 19:22 (50 s ago); 7 of 24 blocks visited
-    Tested   892 MiB of 2.8 GiB (30%), at 62.7 GiB/h
-    Done     about Sat 19:25 (in 2 min) at this pass's pace so far
+    Now      block 6 at 0x30000000: holding pattern 1 of 2 in its claimed frames; 1 s left
+    Pass     1, started Sat 20:45 (20 s ago); 6 of 24 blocks visited
+    Tested   764 MiB of 2.8 GiB (26%) so far in pass 1, at 134.2 GiB/h
+    Done     about Sat 20:46 (in 60 s) at this pass's pace so far
     Machine  idle when last watched: 0.0% of CPU time busy (idle below 5%)
     Flips    none since the scanner started
-    █ ▓ ▒ tested: all of the cell, half or more, less   W being written   H held
-    R being compared   w h r the same, in under half of the cell
-    : the block in turn   ░ not reached yet   x not tested   B flip
+    █ ▓ ▒ tested: all of the cell, half or more, less   x not tested   ░ not reached yet   B flip
+    W being written   H held   R being compared   w h r the same, in under half of the cell   : the block in turn
+
+Between passes, the picture is of the pass that ended: "Now" says when the next one starts, "Pass" when the last one finished and how long it took, and "Tested" how much of RAM it tested.
 
 The map is physical RAM in address order, one memory block after another. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
 
