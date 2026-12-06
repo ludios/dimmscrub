@@ -130,6 +130,8 @@ Both need root, because the picture is made of physical frame numbers, which the
     █ ▓ ▒ tested: all of the cell, half or more, less   x not tested   ░ not reached yet   B flip since the scanner started
     W being written   H held   R being compared   w h r the same, in under half of the cell   : the window in turn
 
+On a terminal, the picture is in color, as in the [screenshot](#dimmscrub) at the top.
+
 Between passes, the picture is of the pass that ended: "Now" says when the next one starts, "Pass" when the last one finished and how long it took, and "Tested" how much of RAM it tested.
 
 The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
@@ -142,7 +144,7 @@ The map is physical RAM in address order, one memory block after another, withou
 - `x`: the pass got past the cell and couldn't claim any of its frames.
 - `░`: the pass hasn't reached the cell yet.
 
-"Done" extrapolates from the windows that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
+"Done" extrapolates from the windows that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the test VM's pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
 
 ## When it finds something
 
