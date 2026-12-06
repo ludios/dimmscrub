@@ -192,7 +192,8 @@ struct Seen {
     /// The numbers of the passes that the scanner keeps records of (see `Status::records`), in
     /// order, without those whose records can't be read.
     passes: Vec<u32>,
-    /// Those of them whose records tell of flips.
+    /// The passes that found flips, as their records tell, in order; with the scanner's current
+    /// pass if `status` tells of flips, even before its record does.
     flipped: Vec<u32>,
     /// The record of the pass to draw instead of the one that `status` tells of.
     record: Option<Record>,
@@ -256,6 +257,13 @@ impl Seen {
             }
             let end = blocks.last().map_or(0, |index| (index + 1) * block_frames);
             record = shown.and_then(|number| Record::load(directory, number, end));
+        }
+        // No record is of a later pass than the scanner's current one, so this keeps the order.
+        if let Some(status) = &status
+            && status.flips > 0
+            && !flipped.contains(&status.pass)
+        {
+            flipped.push(status.pass);
         }
         Ok(Seen {
             host: read_trimmed("/proc/sys/kernel/hostname")?,
@@ -387,9 +395,10 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
 /// What the lines under the map say at time `now`: for each, its label, its style, and its text.
 /// "Now" and "Machine" tell of the scanner; the others, of the pass drawn (see `Seen::pass`).
 fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, String)> {
-    let (Some(scanner), Some((status, coverage))) = (&seen.status, seen.pass()) else {
+    let Some(scanner) = &seen.status else {
         return Vec::new();
     };
+    let (status, coverage) = seen.pass().expect("a status gives a pass to draw");
     let ahead = |time: SystemTime| time.duration_since(now).ok().filter(|left| !left.is_zero());
     let ago = |time: SystemTime| span(now.duration_since(time).unwrap_or_default());
     let clock = |time: SystemTime| clock(time, now);
@@ -475,7 +484,8 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         let latest: Vec<String> = status.flip_addresses.iter().rev().take(4).map(|address| format!("{address:#x}")).collect();
         flips = format!("{} in pass {}, the latest at {}", status.flips, status.pass, latest.join(", "));
     }
-    // So that a flip of an earlier pass isn't out of sight once the next pass begins.
+    // So that a flip of another pass isn't out of sight, once the next pass begins, or while an
+    // earlier pass is drawn.
     let others: Vec<String> = seen.flipped.iter().filter(|&&number| number != status.pass).map(u32::to_string).collect();
     if !others.is_empty() {
         flips += &format!("; other passes with flips: {}", others.join(", "));
@@ -855,7 +865,7 @@ mod tests {
         let now = SystemTime::now();
         seen.status.as_mut().unwrap().pass = 3;
         seen.passes = vec![1, 2, 3];
-        seen.flipped = vec![1, 3];
+        seen.flipped = vec![1, 2, 3];
         // Pass 2 went over all four blocks a day ago, in 2 h, and found a flip in frame 2.
         let mut status = Status::new();
         status.pass = 2;
@@ -884,12 +894,15 @@ mod tests {
         assert_eq!(keys(&seen, false, now).0, "q quits   > pass 2");
         assert_eq!([seen.earlier(None), seen.earlier(Some(2)), seen.earlier(Some(1))], [Some(2), Some(1), None]);
         assert_eq!([seen.later(1), seen.later(2)], [Some(2), None]);
-        // The current pass, which hasn't any flips of its own.
+        // The current pass, without flips of its own.
         seen.record = None;
-        seen.status.as_mut().unwrap().flips = 0;
+        seen.flipped = vec![1, 2];
+        let status = seen.status.as_mut().unwrap();
+        status.flips = 0;
+        status.flip_addresses.clear();
         assert_eq!(keys(&seen, false, now).0, "q quits   < pass 2");
         let facts = super::facts(&seen, now);
-        assert_eq!(facts.last().unwrap(), &("Flips", RED, "none in pass 3; other passes with flips: 1; see journalctl -u dimmscrub -p crit".to_string()));
+        assert_eq!(facts.last().unwrap(), &("Flips", RED, "none in pass 3; other passes with flips: 1, 2; see journalctl -u dimmscrub -p crit".to_string()));
     }
 
     #[test]
