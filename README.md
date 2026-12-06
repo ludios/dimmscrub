@@ -79,7 +79,7 @@ On NixOS, import `docs/dimmscrub.nix` instead. It builds dimmscrub and loads the
 | `--max-window MIB` | 512, or 1% of RAM if less | the most RAM that a window may have, though a window always has at least one pageblock |
 | `--inject` | | flip one bit in the first window that dimmscrub tests, to test the alert and retirement path |
 
-`docs/dimmscrub.service` gives dimmscrub the directory `/var/lib/dimmscrub` (with systemd's [`StateDirectory=`](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)), where dimmscrub keeps the current pass's progress, so that a restart continues the pass, or the wait for the next pass, instead of starting a pass at once. A pass whose deadline has gone by when dimmscrub starts gets another `--within` hours.
+`docs/dimmscrub.service` gives dimmscrub the directory `/var/lib/dimmscrub` (with systemd's [`StateDirectory=`](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)), where dimmscrub keeps the current pass's progress, so that a restart continues the pass, or the wait for the next pass, instead of starting a pass at once. A pass whose deadline has gone by when dimmscrub starts gets another `--within` hours. In `/var/lib/dimmscrub/passes`, dimmscrub keeps a record of each of the last 32 passes, which says what the pass tested and which flips it found. So a restart in the middle of a pass forgets neither of them, and passes are numbered across restarts. Without a state directory (as when dimmscrub is run by hand), each run starts a pass at once, and numbers its passes from 1.
 
 dimmscrub exits with status 1 when a check at start fails (for example, on a kernel without the driver), with status 2 for bad arguments, and with status 75 after any other failure, such as a window whose scan failed. The log says why. The unit restarts dimmscrub 5 minutes after any exit other than status 1 or 2, including death by the OOM killer or by SIGBUS, and the restart continues the pass where it stopped.
 
@@ -92,15 +92,14 @@ Both need root, because the map is made of physical frame numbers, which the ker
 
 The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
 
-- `B`: a flip was found in the cell since the scanner started.
+- `B`: this pass found a flip in the cell.
 - `W`, `H`, `R`: dimmscrub has claimed some of the cell's frames now, and is writing, holding, or comparing them. The letter is in lower case where those are under half of the cell's frames.
 - `█`, `▓`, `▒`: this pass has tested all of the cell's frames, half of them or more, or fewer than half but at least one.
 - `:`: the cell has frames in the window that "Now" names.
-- `?`: the pass got past the cell before dimmscrub was restarted. A restart continues the pass, but forgets which frames the pass had tested.
 - `x`: the pass got past the cell and couldn't claim any of its frames.
 - `░`: the pass hasn't reached the cell yet.
 
-Below the map, "Ends" guesses when the pass will end from its pace so far, and gives the pass's deadline if it has one. "Machine" is what dimmscrub measured during its last hold or wait. Between passes, the picture is of the pass that ended, and "Now" says when the next one starts. After the scanner has stopped, the picture keeps what it had tested, and says that it isn't running.
+Below the map, "Ends" guesses when the pass will end from its pace so far, and gives the pass's deadline if it has one. "Machine" is what dimmscrub measured during its last hold or wait. Between passes, the picture is of the pass that ended (even after a restart), and "Now" says when the next one starts. After the scanner has stopped, the picture keeps what it had tested, and says that it isn't running.
 
 ## When it finds a flip
 

@@ -79,6 +79,7 @@ clean_up() {
         python3 /dimmscrub/tests/vm/poison.py --clear || exit 1
         modprobe ramclaim || exit 1
         rm -f /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /run/dimmscrub.rescan /var/lib/dimmscrub/progress
+        rm -rf /var/lib/dimmscrub/passes
     ' || fail "couldn't put the VM back the way it booted"
 }
 
@@ -191,7 +192,11 @@ test_huge_window() {
 test_failed_window() {
     local window log
     local state=/tmp/dimmscrub-test-state
-    guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) $((256 << 20)) \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress"
+    # A pass that has got to 256 MiB, as its progress and its record (one that hasn't ended) tell.
+    guest "rm -rf $state; mkdir -p $state/passes; now=\$(date +%s)
+        echo \"\$now $((256 << 20)) \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress
+        printf '%s\n' 'pass 1' \"started \$now\" \"deadline \$now\" \"counted_since \$now\" 'window_bytes 0' 'first 0' 'next 0' \\
+            'windows 0' 'visited 0' 'step Releasing' \"since \$now\" 'pattern 1' 'flips 0' > $state/passes/1"
     log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $dimmscrub --hold 0 --max-window 128 2>&1; echo exit=\$?")
     window=$(sed -nE 's/^<4>dimmscrub: stopping for now: window (0x[0-9a-f]+): Cannot allocate memory .*/\1/p' <<< "$log")
     [[ $window == 0x10000000 && $log == *exit=75 ]] || fail "a failed window didn't stop dimmscrub with status 75: $log"
@@ -293,9 +298,10 @@ test_busy() {
     (($(sed -n 's/^seconds=//p' <<< "$log") >= 60)) || fail "the pass took less than 60 of the 72 s it was given: $log"
 }
 
-# A restart continues the pass where it stopped, even after a boot. After a pass, a restart keeps
-# resting, unless the machine has booted since. Another boot's ID in the progress file stands for a
-# boot.
+# A restart continues the pass where it stopped, even after a boot, and keeps what the pass tested.
+# After a pass, a restart keeps resting, and shows the pass that ended, unless the machine has
+# booted since. Passes are numbered across restarts. Another boot's ID in the progress file stands
+# for a boot.
 test_progress() {
     local next log window scanned
     local state=/tmp/dimmscrub-test-state
@@ -317,17 +323,22 @@ test_progress() {
     for scanned in $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log"); do
         ((scanned >= window)) || fail "window $scanned, below $window, was scanned again: $log"
     done
-    grep -q "counted from $window on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued from window $window: $log"
+    grep -q "^<6>dimmscrub: pass 1: tested .*; a restart continued it from $window\$" <<< "$log" || fail "the coverage line didn't say that pass 1 was continued from window $window: $log"
+    guest "python3 -c 'import sys; bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read(); sys.exit(not any(bitmap[:$window // 4096 // 8]))'" ||
+        fail "the continued pass forgot what it had tested below $window"
     # The pass after that starts at once, as --every was 0 until now, and puts the next start 24 h
     # after its own.
     log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
-    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the next pass didn't run at once: $log"
+    grep -q '^<6>dimmscrub: pass 2: tested' <<< "$log" || fail "the next pass didn't run at once as pass 2: $log"
     # With --within 0, every window is due at once, so a short hold's windows don't wait for an
     # idle watch, and one pageblock is enough.
     grep -qE '^<6>dimmscrub: windows of 2 MiB; a pass takes about [0-9]+ s on ' <<< "$log" ||
         fail "the windows aren't one pageblock, or the estimate isn't one of seconds: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
+    log=$(guest "$binary status")
+    grep -qE '^Pass +2, ' <<< "$log" && grep -qE '^ +0x[0-9a-f]+ .*[█▓▒]' <<< "$log" || fail "status didn't show pass 2 after a restart: $log"
+    [[ $(guest "ls $state/passes | tr '\n' ' '") == '1 2 ' ]] || fail "the state directory doesn't have a record of passes 1 and 2: $(guest "ls -l $state/passes")"
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
     log=$(guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 --every 24 2>&1; true")
     next=$(guest "cut -d ' ' -f 2 $state/progress")

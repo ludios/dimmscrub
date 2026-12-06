@@ -220,18 +220,14 @@ impl Seen {
 }
 
 /// What each character of the map means, and its style, in two groups: what the pass has done
-/// with a cell, and what the scanner is doing there now. `restarted` adds the character that
-/// only a pass continued by a restart has.
-fn legend(restarted: bool) -> [Vec<(&'static str, &'static str, &'static str)>; 2] {
-    let mut pass = vec![
+/// with a cell, and what the scanner is doing there now.
+fn legend() -> [Vec<(&'static str, &'static str, &'static str)>; 2] {
+    let pass = vec![
         ("█ ▓ ▒", GREEN, "tested: all of the cell, half or more, less"),
         ("x", DIM, "not tested"),
         ("░", DIM, "not reached yet"),
-        ("B", ALARM, "flip since the scanner started"),
+        ("B", ALARM, "flip found in the pass"),
     ];
-    if restarted {
-        pass.push(("?", DIM, "visited before the restart"));
-    }
     let now = vec![
         ("W", YELLOW, "being written"),
         ("H", CYAN, "held"),
@@ -298,8 +294,6 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
         ('▒', GREEN)
     } else if in_turn {
         (':', BOLD)
-    } else if last < status.first / PAGE as u64 {
-        ('?', DIM)
     } else if last < status.next / PAGE as u64 {
         ('x', DIM)
     } else {
@@ -343,7 +337,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     }
     facts.push(("Now", PLAIN, doing));
 
-    let mut pass = "none yet since the scanner started".to_string();
+    let mut pass = "none yet".to_string();
     if status.pass > 0 {
         let mut when = format!("started {} ({} ago)", clock(status.started), ago(status.started));
         if resting {
@@ -361,14 +355,13 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     if status.pass > 0 {
         // Whether the picture is of a pass that goes on is otherwise for the reader to work out.
         tested += &format!(" {} pass {}", if seen.running && !halted { "so far in" } else { "in" }, status.pass);
-        if status.first > 0 {
-            tested += ", since the restart";
-        }
     }
-    // How long this scanner has been at the pass, which a scanner that was killed leaves unknown.
+    // How long this scanner has been at the pass, which a scanner that was killed leaves unknown,
+    // and what it has tested meanwhile: what a restart continued is from where it continued.
     let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
-    if bytes > 0 && counted >= Duration::from_secs(1) && (halted || seen.running) {
-        tested += &format!(", at {}/h", size((bytes as f64 * 3600.0 / counted.as_secs_f64()) as u64));
+    let counted_bytes = seen.tested.count(status.first / PAGE as u64..u64::MAX) * PAGE as u64;
+    if counted_bytes > 0 && counted >= Duration::from_secs(1) && (halted || seen.running) {
+        tested += &format!(", at {}/h", size((counted_bytes as f64 * 3600.0 / counted.as_secs_f64()) as u64));
     }
     facts.push(("Tested", PLAIN, tested));
 
@@ -395,10 +388,10 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     facts.push(("Machine", PLAIN, machine));
 
     if status.flips == 0 {
-        facts.push(("Flips", PLAIN, "none since the scanner started".to_string()));
+        facts.push(("Flips", PLAIN, if status.pass > 0 { format!("none in pass {}", status.pass) } else { "none".to_string() }));
     } else {
         let latest: Vec<String> = status.flip_addresses.iter().rev().take(4).map(|address| format!("{address:#x}")).collect();
-        facts.push(("Flips", RED, format!("{} since the scanner started, the latest at {}; see journalctl -u dimmscrub -p crit", status.flips, latest.join(", "))));
+        facts.push(("Flips", RED, format!("{} in pass {}, the latest at {}; see journalctl -u dimmscrub -p crit", status.flips, status.pass, latest.join(", "))));
     }
     facts
 }
@@ -429,7 +422,7 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
             below.push(fact);
         }
     }
-    for group in legend(seen.status.as_ref().is_some_and(|status| status.first > 0)) {
+    for group in legend() {
         // Each group begins a row.
         below.push(row());
         for (characters, style, meaning) in group {
@@ -683,11 +676,9 @@ mod tests {
         // Between scans, the last window doesn't show.
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingIdle;
-        status.first = 16 * PAGE as u64;
-        assert_eq!(map(&seen, 8, 4), "████████|██??????|::::::::|█░░░░░░░");
+        assert_eq!(map(&seen, 8, 4), "████████|██xxxxxx|::::::::|█░░░░░░░");
         // A window of half a block.
         let status = seen.status.as_mut().unwrap();
-        status.first = 0;
         status.window_bytes = 4 * PAGE as u64;
         status.next = 20 * PAGE as u64;
         assert_eq!(map(&seen, 8, 4), "████████|██xxxxxx|xxxx::::|█░░░░░░░");
@@ -712,7 +703,7 @@ mod tests {
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) so far in pass 1, at 44 KiB/h");
         assert!(text("Ends").starts_with("about ") && text("Ends").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Ends"));
         assert_eq!(text("Machine"), "not watched yet");
-        assert_eq!(text("Flips"), "1 since the scanner started, the latest at 0x21008; see journalctl -u dimmscrub -p crit");
+        assert_eq!(text("Flips"), "1 in pass 1, the latest at 0x21008; see journalctl -u dimmscrub -p crit");
         // A scanner that was killed in the middle of a pass.
         seen.running = false;
         let facts = super::facts(&seen, now);
@@ -733,10 +724,10 @@ mod tests {
         assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 4 of 4 windows of 32 KiB visited"), "{}", text("Pass"));
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) in pass 1, at 52 KiB/h");
         assert!(facts.iter().all(|fact| fact.0 != "Ends"));
-        // A restart continued the pass, and forgot what it had tested before.
+        // A restart continued the pass at frame 16, and this scanner has tested only frame 32 since.
         seen.status.as_mut().unwrap().first = 16 * PAGE as u64;
         let facts = super::facts(&seen, now);
-        assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1, since the restart, at 52 KiB/h");
+        assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1, at 4 KiB/h");
     }
 
     #[test]
@@ -784,7 +775,7 @@ mod tests {
         };
         assert_eq!(starts(200), ["█", "W"]);
         let lines = draw(&seen, 200, 40, false, SystemTime::now());
-        assert!(lines.iter().any(|line| line.starts_with("█ ▓ ▒ tested") && line.ends_with("B flip since the scanner started")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("█ ▓ ▒ tested") && line.ends_with("B flip found in the pass")), "{lines:?}");
         assert!(lines.iter().any(|line| line.starts_with("W being written") && line.ends_with(": also in window")), "{lines:?}");
         // A narrow picture breaks the groups further, at entries.
         assert!(draw(&seen, 60, 40, false, SystemTime::now()).iter().all(|line| line.chars().count() <= 60));
