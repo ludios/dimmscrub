@@ -11,4 +11,4 @@
 
 What a real pass in the VM showed (2026-12-05): the window's cells are a solid run of `H` (or `W`, `R`) where its claimed frames are; a cell with a pageblock that couldn't be claimed is `▓` once tested.
 
-README shows the viewer twice: the text picture from the VM under "Watching", and `docs/watch.png` at the top (`dimmscrub watch` on aclank, which the user captured on 2026-12-06 and which went through `pngquant --speed 1 --strip`). A change to the viewer's wording or colors makes both stale.
+README shows the viewer as `docs/watch.png` at the top (`dimmscrub watch` on aclank, which the user captured on 2026-12-06 and which went through `pngquant --speed 1 --strip`), and explains its legend under "Watching". A change to the viewer's wording or colors makes both stale. Since 2026-12-06 README doesn't have the text picture from the VM any more: the screenshot shows the same.
