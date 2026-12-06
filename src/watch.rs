@@ -95,7 +95,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// `duration` in the unit that suits its length, such as "42 min".
-fn span(duration: Duration) -> String {
+pub fn span(duration: Duration) -> String {
     let seconds = duration.as_secs_f64();
     if seconds < 100.0 {
         format!("{seconds:.0} s")

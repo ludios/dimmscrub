@@ -298,23 +298,28 @@ test_progress() {
     local next log window scanned
     local state=/tmp/dimmscrub-test-state
     guest "rm -rf $state; mkdir $state"
-    guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 > /dev/null 2>&1; true"
+    guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 --max-window 30 > /dev/null 2>&1; true"
     next=$(guest "cut -d ' ' -f 2 $state/progress")
     ((next > 0)) || fail "dimmscrub didn't scan a window in 10 s"
     next=$(printf '0x%x' "$next")
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
-    # With --hold 0 and --every 24, the windows are smaller than the ones that the progress was
-    # saved with, so the saved address can fall inside a window, which is then scanned from its
-    # start.
-    log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
+    # Below 420 MiB, a window of 28 MiB doesn't begin where one of 30 MiB ends, and 10 s are too
+    # short for 14 windows of 30 MiB, so the saved address falls inside a window, which is then
+    # scanned from its start.
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --max-window 28 2>&1")
     grep -q "^<6>dimmscrub: continuing the current pass from $next\$" <<< "$log" || fail "the pass didn't continue from $next: $log"
     window=$(window_of "$next" "$log")
+    ((window < next)) || fail "the saved address $next didn't fall inside a window: $log"
     [[ $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log" | head -n 1) == "$window" ]] ||
         fail "window $window, which has $next in it, wasn't the first one scanned: $log"
     for scanned in $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log"); do
         ((scanned >= window)) || fail "window $scanned, below $window, was scanned again: $log"
     done
     grep -q "counted from $window on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued from window $window: $log"
+    # The pass after that starts at once, as --every was 0 until now, and puts the next start 24 h
+    # after its own.
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
+    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the next pass didn't run at once: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"

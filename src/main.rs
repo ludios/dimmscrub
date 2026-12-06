@@ -680,28 +680,27 @@ fn windows(online: &[Block], block_bytes: u64, window_bytes: u64) -> Vec<u64> {
     windows
 }
 
-/// Seconds that each window waits on a machine that stays idle: two holds of `hold`, and, for a
-/// hold under a second, which is too short to tell whether the machine is idle, a watch of
-/// IDLE_SAMPLE before the window's turn.
-fn waits_per_window(hold: Duration) -> f64 {
-    let mut seconds = 2.0 * hold.as_secs_f64();
-    if hold < Duration::from_secs(1) {
-        seconds += IDLE_SAMPLE.as_secs_f64();
-    }
-    seconds
-}
-
 /// Seconds that claiming, writing twice and comparing twice `ram` bytes take at PACE.
 fn paced(ram: u64) -> f64 {
     5.0 * ram as f64 / PACE
 }
 
 /// About how many seconds a pass over `ram` bytes of RAM, in windows of `window_bytes` each, takes
-/// on a machine that stays idle: `waits_per_window(hold)` for each window, plus `paced(ram)`,
-/// which doesn't depend on the window size. It counts `ram / window_bytes` windows, a few fewer
-/// than a pass visits where windows have parts of gaps.
-fn idle_pass(ram: u64, hold: Duration, window_bytes: u64) -> f64 {
-    ram as f64 / window_bytes as f64 * waits_per_window(hold) + paced(ram)
+/// on a machine that stays idle: two holds of `hold` for each window, plus `paced(ram)`, which
+/// doesn't depend on the window size. A hold under a second is too short to tell whether the
+/// machine is idle, so each window then also waits for a watch of IDLE_SAMPLE before its turn, or
+/// until it is due, if that comes first. The windows are due evenly until `within` after the
+/// pass's start, so the watches don't make a pass take longer than `within`.
+/// It counts `ram / window_bytes` windows, a few fewer than a pass visits where windows have
+/// parts of gaps. A larger window never makes the result larger.
+fn idle_pass(ram: u64, hold: Duration, within: Duration, window_bytes: u64) -> f64 {
+    let windows = ram as f64 / window_bytes as f64;
+    let work = windows * 2.0 * hold.as_secs_f64() + paced(ram);
+    if hold >= Duration::from_secs(1) {
+        return work;
+    }
+    let watched = work + windows * IDLE_SAMPLE.as_secs_f64();
+    watched.min(within.as_secs_f64()).max(work)
 }
 
 /// Bytes per window: the fewest whole pageblocks with which `idle_pass` takes at most half of
@@ -709,20 +708,24 @@ fn idle_pass(ram: u64, hold: Duration, window_bytes: u64) -> f64 {
 /// But at most `max`, the most RAM that the machine is to give up for a window (rounded down to
 /// whole pageblocks), and at least one pageblock.
 /// `ram`: bytes of RAM. `hold`: how long each of a scan's patterns sits in a window. `every`: how
-/// often a pass starts at most. `pageblock`: bytes per pageblock.
-fn window_bytes(ram: u64, hold: Duration, every: Duration, max: u64, pageblock: u64) -> u64 {
+/// often a pass starts at most. `within`: how long after its start a pass is to end.
+/// `pageblock`: bytes per pageblock.
+fn window_bytes(ram: u64, hold: Duration, every: Duration, within: Duration, max: u64, pageblock: u64) -> u64 {
     assert!(pageblock > 0, "pageblocks of 0 bytes");
-    let largest = (max / pageblock).max(1) * pageblock;
-    // What half of `every` leaves for the waits, which take
-    // ram / window_bytes * waits_per_window(hold).
-    let for_waits = every.as_secs_f64() / 2.0 - paced(ram);
-    if for_waits <= 0.0 {
-        return largest;
+    // The answer is from `fewest` to `most` pageblocks. A larger window never makes `idle_pass`
+    // larger, so the range can be halved until one count is left: the cap, if no count meets the
+    // target.
+    let mut fewest = 1;
+    let mut most = (max / pageblock).max(1);
+    while fewest < most {
+        let middle = fewest + (most - fewest) / 2;
+        if idle_pass(ram, hold, within, middle * pageblock) <= every.as_secs_f64() / 2.0 {
+            most = middle;
+        } else {
+            fewest = middle + 1;
+        }
     }
-    let smallest = ram as f64 * waits_per_window(hold) / for_waits;
-    // The cast saturates.
-    let pageblocks = (smallest / pageblock as f64).ceil() as u64;
-    pageblocks.max(1).saturating_mul(pageblock).min(largest)
+    fewest * pageblock
 }
 
 /// What a scan writes into each 64-bit word of a window: a hash of the word's position, so that
@@ -1655,12 +1658,12 @@ fn check() -> io::Result<(u64, u64)> {
 fn pick_window(config: &Config, pageblock: u64) -> io::Result<u64> {
     let ram = meminfo("MemTotal");
     let max = config.max_window.unwrap_or((512 << 20).min(ram / 100));
-    let window_bytes = window_bytes(ram, config.hold, config.every, max, pageblock);
+    let window_bytes = window_bytes(ram, config.hold, config.every, config.within, max, pageblock);
     if window_bytes + ram / 10 > ram {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("windows of {} MiB would never leave a tenth of RAM available; lower --max-window", window_bytes >> 20)));
     }
-    let hours = idle_pass(ram, config.hold, window_bytes) / 3600.0;
-    log(INFO, &format!("windows of {} MiB; a pass takes about {hours:.1} h on a machine that stays idle", window_bytes >> 20));
+    let pass = Duration::from_secs_f64(idle_pass(ram, config.hold, config.within, window_bytes));
+    log(INFO, &format!("windows of {} MiB; a pass takes about {} on a machine that stays idle", window_bytes >> 20, watch::span(pass)));
     Ok(window_bytes)
 }
 
@@ -1855,21 +1858,41 @@ mod tests {
         let ram = 128 << 30;
         let hold = Duration::from_secs(30);
         let every = Duration::from_secs(11 * 3600);
-        let window = window_bytes(ram, hold, every, 512 * MIB, 2 * MIB);
+        let within = Duration::from_secs(72 * 3600);
+        let window = window_bytes(ram, hold, every, within, 512 * MIB, 2 * MIB);
         assert_eq!(window, 426 * MIB);
-        assert!(idle_pass(ram, hold, window) <= every.as_secs_f64() / 2.0);
-        assert!(idle_pass(ram, hold, window - 2 * MIB) > every.as_secs_f64() / 2.0);
+        assert!(idle_pass(ram, hold, within, window) <= every.as_secs_f64() / 2.0);
+        assert!(idle_pass(ram, hold, within, window - 2 * MIB) > every.as_secs_f64() / 2.0);
         // At most `max`, in whole pageblocks, but at least one pageblock.
-        assert_eq!(window_bytes(ram, hold, every, 301 * MIB, 2 * MIB), 300 * MIB);
-        assert_eq!(window_bytes(ram, hold, every, MIB, 2 * MIB), 2 * MIB);
-        // A hold under a second adds a watch of IDLE_SAMPLE (60 s) to each window.
-        assert_eq!(window_bytes(ram, Duration::ZERO, every, 512 * MIB, 2 * MIB), 426 * MIB);
-        assert_eq!(window_bytes(ram, Duration::from_millis(500), every, 512 * MIB, 2 * MIB), 432 * MIB);
+        assert_eq!(window_bytes(ram, hold, every, within, 301 * MIB, 2 * MIB), 300 * MIB);
+        assert_eq!(window_bytes(ram, hold, every, within, MIB, 2 * MIB), 2 * MIB);
         // Claiming, writing and comparing 128 GiB take 1280 s at PACE, so a window can't be large
         // enough.
         for every in [Duration::ZERO, Duration::from_secs(2560)] {
-            assert_eq!(window_bytes(ram, hold, every, 512 * MIB, 2 * MIB), 512 * MIB, "{every:?}");
+            assert_eq!(window_bytes(ram, hold, every, within, 512 * MIB, 2 * MIB), 512 * MIB, "{every:?}");
         }
+    }
+
+    #[test]
+    fn a_short_hold_adds_a_watch_to_each_window_until_the_windows_are_due() {
+        const MIB: u64 = 1 << 20;
+        let ram = 128 << 30;
+        let every = Duration::from_secs(11 * 3600);
+        let within = Duration::from_secs(72 * 3600);
+        // A watch of IDLE_SAMPLE (60 s) for each window.
+        assert_eq!(window_bytes(ram, Duration::ZERO, every, within, 512 * MIB, 2 * MIB), 426 * MIB);
+        assert_eq!(window_bytes(ram, Duration::from_millis(500), every, within, 512 * MIB, 2 * MIB), 432 * MIB);
+        assert_eq!(idle_pass(ram, Duration::ZERO, within, 512 * MIB), 256.0 * 60.0 + 1280.0);
+        // The watches end `within` after the pass's start, so they can't make a pass take longer.
+        let half = every / 2;
+        assert_eq!(idle_pass(ram, Duration::ZERO, half, 2 * MIB), half.as_secs_f64());
+        assert_eq!(window_bytes(ram, Duration::ZERO, every, half, 512 * MIB, 2 * MIB), 2 * MIB);
+        assert_eq!(window_bytes(ram, Duration::ZERO, every, half + Duration::from_secs(1), 512 * MIB, 2 * MIB), 426 * MIB);
+        // With `within` 0, every window is due at once, and none waits for a watch.
+        assert_eq!(idle_pass(ram, Duration::ZERO, Duration::ZERO, 2 * MIB), 1280.0);
+        assert_eq!(window_bytes(ram, Duration::ZERO, every, Duration::ZERO, 512 * MIB, 2 * MIB), 2 * MIB);
+        // A hold of a second or more tells whether the machine is idle, so no window waits.
+        assert_eq!(idle_pass(ram, Duration::from_secs(1), within, 512 * MIB), 256.0 * 2.0 + 1280.0);
     }
 
     #[test]
