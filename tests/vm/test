@@ -143,9 +143,9 @@ test_sigterm() {
 }
 
 # A dimmscrub that is killed holds nothing afterwards: the kernel takes its frames back, and the next
-# dimmscrub tests them.
+# dimmscrub tests them. Its last status, which can't say that it stopped, shows it as gone.
 test_sigkill() {
-    local window log
+    local window picture log
     window=$(guest "$dimmscrub --hold 4 > /dev/null 2>&1 & pid=\$!
         python3 /dimmscrub/tests/vm/window.py > /dev/null; status=\$?
         sed -n 's/^next //p' /run/dimmscrub.status
@@ -153,6 +153,8 @@ test_sigkill() {
         exit \$status") || fail "window.py failed"
     [[ -n $window ]] || fail "the status didn't say which window the killed dimmscrub had"
     window=$(printf '0x%x' "$window")
+    picture=$(guest "$binary status")
+    grep -q "isn't running" <<< "$picture" || fail "status took the killed scanner for running: $picture"
     log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1")
     grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of " <<< "$log" || fail "window $window, whose frames a killed dimmscrub held, wasn't tested: $log"
 }

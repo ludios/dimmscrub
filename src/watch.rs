@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::io::{self, IsTerminal, Read, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -143,15 +143,26 @@ fn clock(time: SystemTime) -> String {
     String::from_utf8_lossy(&text[..length]).into_owned()
 }
 
-/// Whether a process with the ID `pid` exists.
-fn alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // Signal 0 isn't sent; the kernel only says whether we could send one, and it refuses us
-    // (EPERM) only for a process that exists. Unlike a look in /proc, this doesn't depend on how
-    // /proc is mounted, or for which PID namespace.
-    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+/// The text of the status at `path`, and whether the scanner that wrote it still runs. A running
+/// scanner holds a lock on the status that it published last (see `Status::publish`).
+fn read_status(path: &Path) -> io::Result<(String, bool)> {
+    loop {
+        let mut file = fs::File::open(path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        // Shared, so that one viewer doesn't take another for the scanner. Our lock doesn't keep
+        // the scanner from publishing, because the scanner locks only files that it has just made.
+        let running = match file.try_lock_shared() {
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        };
+        // A status that we could lock, and that has lost its name, was replaced after we opened
+        // it; the newer one is read instead.
+        if running || file.metadata()?.nlink() > 0 {
+            return Ok((text, running));
+        }
+    }
 }
 
 /// What there is to draw.
@@ -183,14 +194,14 @@ impl Seen {
     fn read() -> io::Result<Seen> {
         // Read before the frames, which the scanner writes first: frames older than the status
         // could show a window in the step of the next one.
-        let text = match fs::read_to_string(STATUS_FILE) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => Some(String::new()),
+        let (text, running) = match read_status(Path::new(STATUS_FILE)) {
+            Ok((text, running)) => (Some(text), running),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, false),
+            Err(_) => (Some(String::new()), false),
         };
         let status = text.as_deref().and_then(Status::parse);
-        // Not by a try at LOCK_FILE: a scanner that starts just then would find it locked, and exit.
-        let running = status.as_ref().is_some_and(|status| status.step != Step::Stopped && alive(status.pid));
+        // A scanner holds the lock for a moment after it publishes that it has stopped.
+        let running = running && status.as_ref().is_some_and(|status| status.step != Step::Stopped);
         let frames = |file: &str| Coverage::from_bytes(&fs::read(file).unwrap_or_default());
         Ok(Seen {
             host: read_trimmed("/proc/sys/kernel/hostname")?,
@@ -780,8 +791,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_process_that_exists_is_alive() {
-        assert!(alive(std::process::id()));
-        assert!(!alive(0) && !alive(u32::MAX));
+    fn a_status_tells_of_a_running_scanner_until_its_writer_lets_go() {
+        let file = std::env::temp_dir().join(format!("dimmscrub-status-{}", std::process::id()));
+        let first = crate::replace(&file, b"first").unwrap();
+        assert_eq!(read_status(&file).unwrap(), ("first".to_string(), true));
+        // The scanner lets go of a status once a newer one has replaced it.
+        let second = crate::replace(&file, b"second").unwrap();
+        drop(first);
+        assert_eq!(read_status(&file).unwrap(), ("second".to_string(), true));
+        drop(second);
+        assert_eq!(read_status(&file).unwrap(), ("second".to_string(), false));
+        fs::remove_file(&file).unwrap();
     }
 }

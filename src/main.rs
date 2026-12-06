@@ -20,6 +20,7 @@ use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -72,6 +73,8 @@ const CRITICAL: u8 = 2;
 
 /// Set by SIGTERM, SIGINT and SIGHUP: finish the current step, give the window back, exit.
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The status that we published last, kept open so that it stays locked (see `Status::publish`).
+static PUBLISHED_STATUS: Mutex<Option<fs::File>> = Mutex::new(None);
 
 /// Run-time settings, from the command line.
 struct Config {
@@ -148,7 +151,9 @@ fn invalid(message: String) -> io::Error {
 /// reader can't get half of them, and if we die halfway, `file` keeps what it had. (A power cut
 /// can still lose them: nothing is synced to disk.) We must be the only writer of `file`.
 /// Only the file's owner may read or write it, whatever our umask.
-fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Returns the new `file`, open, with an exclusive lock (flock) on it that lasts until it is
+/// closed.
+fn replace(file: &Path, bytes: &[u8]) -> io::Result<fs::File> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
     // A dimmscrub that died here left the temporary file behind; it may be open elsewhere, so it
@@ -159,16 +164,18 @@ fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let mut staged = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
     staged.write_all(bytes)?;
-    fs::rename(&temporary, file)
+    // Before it gets the name, so that whoever opens `file` finds it locked.
+    staged.try_lock()?;
+    fs::rename(&temporary, file)?;
+    Ok(staged)
 }
 
 /// Give `file`, which viewers read, the contents `bytes`. Only root may read it (see `replace`),
 /// because the kernel keeps physical frame numbers, which some of these files tell, from other
 /// users. A failure leaves viewers with old news and nothing worse, so it is only logged.
-fn publish(file: &str, bytes: &[u8]) {
-    if let Err(error) = replace(Path::new(file), bytes) {
-        log(DEBUG, &format!("{file}: not written: {error}"));
-    }
+/// Returns the new file, locked until it is closed (see `replace`); None if it wasn't written.
+fn publish(file: &str, bytes: &[u8]) -> Option<fs::File> {
+    replace(Path::new(file), bytes).inspect_err(|error| log(DEBUG, &format!("{file}: not written: {error}"))).ok()
 }
 
 /// A small text file's contents; errors name the file.
@@ -475,9 +482,6 @@ fn field<T: std::str::FromStr>(fields: &BTreeMap<&str, &str>, name: &str) -> Opt
 /// What the scanner tells viewers through STATUS_FILE.
 #[derive(Clone, Debug, PartialEq)]
 struct Status {
-    /// The scanner's process; once it's gone, the rest is old news. A scanner that is killed
-    /// can't publish `Step::Stopped`.
-    pid: u32,
     /// The pass in progress, or the last one while resting, counted from 1 since the scanner
     /// started; 0 before its first pass.
     pass: u32,
@@ -519,7 +523,6 @@ impl Status {
     fn new() -> Status {
         let now = SystemTime::now();
         Status {
-            pid: std::process::id(),
             pass: 0,
             started: now,
             deadline: now,
@@ -544,7 +547,6 @@ impl Status {
     fn to_text(&self) -> String {
         let seconds = |time: SystemTime| format!("{:.3}", time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
         let mut fields = vec![
-            ("pid",            self.pid.to_string()),
             ("pass",           self.pass.to_string()),
             ("started",        seconds(self.started)),
             ("deadline",       seconds(self.deadline)),
@@ -591,7 +593,6 @@ impl Status {
             flip_addresses.push(u64::from_str_radix(address.strip_prefix("0x")?, 16).ok()?);
         }
         Some(Status {
-            pid:            field(&fields, "pid")?,
             pass:           field(&fields, "pass")?,
             started:        time("started")?,
             deadline:       time("deadline")?,
@@ -611,9 +612,14 @@ impl Status {
         })
     }
 
-    /// Write this to STATUS_FILE.
+    /// Write this to STATUS_FILE, and keep the file open, and so locked, until a newer status has
+    /// replaced it. The kernel lets go of the lock when we die, however we die, so a viewer that
+    /// can lock the status that it read knows that the scanner that wrote it is gone, even where
+    /// the scanner couldn't publish `Step::Stopped`.
     fn publish(&self) {
-        publish(STATUS_FILE, self.to_text().as_bytes());
+        if let Some(file) = publish(STATUS_FILE, self.to_text().as_bytes()) {
+            *PUBLISHED_STATUS.lock().unwrap() = Some(file);
+        }
     }
 
     /// Go on to `step`, which is expected to end at `until`, and publish that.
@@ -2021,7 +2027,7 @@ mod tests {
         status.load = Some(Load { idle: true, text: "DRAM traffic 812 MB/s (idle below 2000)".to_string() });
         status.flip_addresses = vec![0x1234_5678, 0xf_0000_0008];
         assert_eq!(Status::parse(&status.to_text()), Some(status.clone()));
-        for damaged in ["", "pid 1\n", &status.to_text().replace("Holding", "Dozing"), &status.to_text().replace("0x1234", "1234")] {
+        for damaged in ["", "pass 1\n", &status.to_text().replace("Holding", "Dozing"), &status.to_text().replace("0x1234", "1234")] {
             assert_eq!(Status::parse(damaged), None, "{damaged:?}");
         }
     }
