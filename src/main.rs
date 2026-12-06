@@ -492,8 +492,9 @@ struct Status {
     pass: u32,
     /// When that pass started (before the scanner did, if a restart continued the pass).
     started: SystemTime,
-    /// When that pass should be over: --within after `started`.
-    deadline: SystemTime,
+    /// When that pass should be over: --within after it started, or after the restart that found
+    /// it overdue; None with --within 0, which gives a pass no deadline.
+    deadline: Option<SystemTime>,
     /// When this process began that pass or continued it.
     counted_since: SystemTime,
     /// The frames that this process has tested in that pass since then, each as often as it
@@ -535,7 +536,7 @@ impl Status {
         Status {
             pass: 0,
             started: now,
-            deadline: now,
+            deadline: None,
             counted_since: now,
             counted_frames: 0,
             window_bytes: 0,
@@ -561,7 +562,6 @@ impl Status {
         let mut fields = vec![
             ("pass",           self.pass.to_string()),
             ("started",        seconds(self.started)),
-            ("deadline",       seconds(self.deadline)),
             ("counted_since",  seconds(self.counted_since)),
             ("counted_frames", self.counted_frames.to_string()),
             ("window_bytes",   self.window_bytes.to_string()),
@@ -574,6 +574,9 @@ impl Status {
             ("pattern",        self.pattern.to_string()),
             ("flips",          self.flips.to_string()),
         ];
+        if let Some(deadline) = self.deadline {
+            fields.push(("deadline", seconds(deadline)));
+        }
         if let Some(until) = self.until {
             fields.push(("until", seconds(until)));
         }
@@ -595,11 +598,9 @@ impl Status {
     fn parse(text: &str) -> Option<Status> {
         let fields: BTreeMap<&str, &str> = text.lines().filter_map(|line| line.split_once(' ')).collect();
         let time = |name: &str| UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(field(&fields, name)?).ok()?);
+        // Some(None) for a time that is left out; None for one that is there but isn't a time.
+        let optional_time = |name: &str| if fields.contains_key(name) { time(name).map(Some) } else { Some(None) };
         let step: String = field(&fields, "step")?;
-        let mut until = None;
-        if fields.contains_key("until") {
-            until = Some(time("until")?);
-        }
         let mut load = None;
         if let Some(text) = fields.get("load") {
             load = Some(Load { idle: field(&fields, "idle")?, text: text.to_string() });
@@ -611,7 +612,7 @@ impl Status {
         Some(Status {
             pass:           field(&fields, "pass")?,
             started:        time("started")?,
-            deadline:       time("deadline")?,
+            deadline:       optional_time("deadline")?,
             counted_since:  time("counted_since")?,
             counted_frames: field(&fields, "counted_frames")?,
             window_bytes:   field(&fields, "window_bytes")?,
@@ -621,7 +622,7 @@ impl Status {
             visited:        field(&fields, "visited")?,
             step:           *Step::ALL.iter().find(|known| format!("{known:?}") == step)?,
             since:          time("since")?,
-            until,
+            until:          optional_time("until")?,
             pattern:        field(&fields, "pattern")?,
             load,
             flips:          field(&fields, "flips")?,
@@ -1633,7 +1634,7 @@ impl Scanner<'_> {
         // Where this process begins the pass: 0, unless a restart continued it.
         let continued_from = windows.first().map_or(progress.next, |&first| first.min(progress.next));
         let mut previous = SystemTime::now();
-        self.status.deadline      = deadline;
+        self.status.deadline      = (!self.config.within.is_zero()).then_some(deadline);
         self.status.counted_since = previous;
         self.status.counted_frames = 0;
         self.status.window_bytes  = window_bytes;
@@ -2278,12 +2279,13 @@ mod tests {
     fn status_survives_publishing() {
         let time = |seconds: f64| UNIX_EPOCH + Duration::from_secs_f64(seconds);
         let mut status = Status::new();
-        for at in [&mut status.started, &mut status.deadline, &mut status.counted_since, &mut status.since] {
+        for at in [&mut status.started, &mut status.counted_since, &mut status.since] {
             *at = time(1_800_000_000.25);
         }
         assert_eq!(Status::parse(&status.to_text()), Some(status.clone()));
         status.step = Step::Holding;
         status.until = Some(time(1_800_000_030.5));
+        status.deadline = Some(time(1_800_003_600.0));
         status.load = Some(Load { idle: true, text: "DRAM traffic 812 MB/s (idle below 2000)".to_string() });
         status.flip_addresses = vec![0x1234_5678, 0xf_0000_0008];
         status.records = Some(PathBuf::from("/var/lib/dimmscrub/passes"));

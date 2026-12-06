@@ -434,11 +434,10 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
             let left = counted.mul_f64(status.windows.saturating_sub(status.visited) as f64 / status.visited as f64);
             done = format!("about {} (in {}) at this pass's pace so far", clock(now + left), span(left));
         }
-        // With --within 0, a pass doesn't have a deadline.
-        if status.deadline > status.started {
-            done += &match ahead(status.deadline) {
-                Some(left) => format!("; deadline {} (in {})", clock(status.deadline), span(left)),
-                None => format!("; deadline {} ({} ago)", clock(status.deadline), ago(status.deadline)),
+        if let Some(deadline) = status.deadline {
+            done += &match ahead(deadline) {
+                Some(left) => format!("; deadline {} (in {})", clock(deadline), span(left)),
+                None => format!("; deadline {} ({} ago)", clock(deadline), ago(deadline)),
             };
         }
         facts.push(("Ends", PLAIN, done));
