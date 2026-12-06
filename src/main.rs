@@ -690,8 +690,10 @@ fn paced(ram: u64) -> f64 {
 /// on a machine that stays idle: two holds of `hold` for each window, plus `paced(ram)`, which
 /// doesn't depend on the window size. A hold under a second is too short to tell whether the
 /// machine is idle, so each window then also waits for a watch of IDLE_SAMPLE before its turn, or
-/// until it is due, if that comes first. The windows are due evenly until `within` after the
-/// pass's start, so the watches don't make a pass take longer than `within`.
+/// until it is due, if that comes first. Where the watches would take the pass beyond `within`,
+/// the windows are scanned as they come due instead, and the estimate is `within`, or the holds
+/// and `paced(ram)` alone if those take longer. The real pass then ends near `within`: earlier
+/// with few windows, later where the holds and `paced(ram)` are a large part of `within`.
 /// It counts `ram / window_bytes` windows, a few fewer than a pass visits where windows have
 /// parts of gaps. A larger window never makes the result larger.
 fn idle_pass(ram: u64, hold: Duration, within: Duration, window_bytes: u64) -> f64 {
@@ -714,12 +716,12 @@ fn idle_pass(ram: u64, hold: Duration, within: Duration, window_bytes: u64) -> f
 fn window_bytes(ram: u64, hold: Duration, every: Duration, within: Duration, max: u64, pageblock: u64) -> u64 {
     assert!(pageblock > 0, "pageblocks of 0 bytes");
     // The answer is from `fewest` to `most` pageblocks. A larger window never makes `idle_pass`
-    // larger, so the range can be halved until one count is left: the cap, if no count meets the
-    // target.
+    // larger, so the range can be halved until one count is left; that is the cap if even the cap
+    // doesn't meet the target.
     let mut fewest = 1;
     let mut most = (max / pageblock).max(1);
     while fewest < most {
-        let middle = fewest + (most - fewest) / 2;
+        let middle = fewest.midpoint(most);
         if idle_pass(ram, hold, within, middle * pageblock) <= every.as_secs_f64() / 2.0 {
             most = middle;
         } else {
@@ -1879,15 +1881,16 @@ mod tests {
         assert_eq!(window_bytes(ram, Duration::ZERO, every, within, 512 * MIB, 2 * MIB), 426 * MIB);
         assert_eq!(window_bytes(ram, Duration::from_millis(500), every, within, 512 * MIB, 2 * MIB), 432 * MIB);
         assert_eq!(idle_pass(ram, Duration::ZERO, within, 512 * MIB), 256.0 * 60.0 + 1280.0);
-        // The watches end `within` after the pass's start, so they can't make a pass take longer.
+        // Where the watches would take the pass beyond `within`, the estimate is `within`.
         let half = every / 2;
         assert_eq!(idle_pass(ram, Duration::ZERO, half, 2 * MIB), half.as_secs_f64());
         assert_eq!(window_bytes(ram, Duration::ZERO, every, half, 512 * MIB, 2 * MIB), 2 * MIB);
         assert_eq!(window_bytes(ram, Duration::ZERO, every, half + Duration::from_secs(1), 512 * MIB, 2 * MIB), 426 * MIB);
-        // With `within` 0, every window is due at once, and none waits for a watch.
+        // With `within` 0, every window is due at once, and windows don't wait for a watch.
         assert_eq!(idle_pass(ram, Duration::ZERO, Duration::ZERO, 2 * MIB), 1280.0);
         assert_eq!(window_bytes(ram, Duration::ZERO, every, Duration::ZERO, 512 * MIB, 2 * MIB), 2 * MIB);
-        // A hold of a second or more tells whether the machine is idle, so no window waits.
+        // A hold of a second or more tells whether the machine is idle, so the model doesn't count
+        // watches.
         assert_eq!(idle_pass(ram, Duration::from_secs(1), within, 512 * MIB), 256.0 * 2.0 + 1280.0);
     }
 
