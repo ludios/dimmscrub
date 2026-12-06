@@ -261,8 +261,9 @@ test_pinned() {
 # show that it still is, so the other windows don't wait.
 test_idle() {
     local log
-    # A window that waits until it's due waits several minutes, so the timeout catches that.
-    log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 1 --within 24 2>&1; true")
+    # Windows of 128 MiB (24 in the VM) keep the pass to about two minutes. A window that waits
+    # until it's due waits about an hour, so the timeout catches that.
+    log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 1 --within 24 --max-window 128 2>&1; true")
     grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "dimmscrub didn't log its coverage: $log"
     [[ $(grep -c 'waiting until the machine is idle' <<< "$log") == 1 ]] && grep -q '^<7>dimmscrub: window 0x0: waiting until the machine is idle' <<< "$log" ||
         fail "it wasn't window 0x0 alone that waited for the machine to be idle: $log"
