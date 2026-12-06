@@ -1,6 +1,6 @@
 //! `dimmscrub watch` and `dimmscrub status`: a map of physical RAM that shows what the scanner has
 //! tested in its pass and what it is testing now, drawn from what the scanner publishes in
-//! STATUS_FILE, TESTED_FILE and WINDOW_FILE.
+//! STATUS_FILE, TESTED_FILE and WINDOW_FILE; or what an earlier pass did, from its `Record`.
 
 use std::fs;
 use std::os::fd::{AsFd, AsRawFd};
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Coverage, PAGE, RESCAN_FILE, STATUS_FILE, STOP, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, read_trimmed};
+use super::{Coverage, PAGE, RESCAN_FILE, Record, STATUS_FILE, STOP, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, read_trimmed, recorded_passes};
 
 // How text is drawn on a terminal, as the parameters of an SGR escape sequence.
 const PLAIN:   &str = "";
@@ -133,13 +133,16 @@ fn share(part: u64, whole: u64) -> String {
     }
 }
 
-/// `time` as the day of the week and the time of day here, such as "Thu 04:12".
-fn clock(time: SystemTime) -> String {
+/// `time` as the time of day here, after the day of the week, such as "Thu 04:12", if `time` is
+/// within 6 days of `now`, or else after the date, such as "2026-11-20 04:12".
+fn clock(time: SystemTime, now: SystemTime) -> String {
+    let distance = time.duration_since(now).or_else(|_| now.duration_since(time)).unwrap_or_default();
+    let format = if distance < Duration::from_secs(6 * 86400) { c"%a %H:%M" } else { c"%Y-%m-%d %H:%M" };
     let seconds = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
     let mut parts: libc::tm = unsafe { std::mem::zeroed() };
     let mut text = [0u8; 32];
     unsafe { libc::localtime_r(&seconds, &mut parts) };
-    let length = unsafe { libc::strftime(text.as_mut_ptr().cast(), text.len(), c"%a %H:%M".as_ptr(), &parts) };
+    let length = unsafe { libc::strftime(text.as_mut_ptr().cast(), text.len(), format.as_ptr(), &parts) };
     String::from_utf8_lossy(&text[..length]).into_owned()
 }
 
@@ -186,13 +189,30 @@ struct Seen {
     tested: Coverage,
     /// The frames of the window that the scanner's last scan began on.
     window: Coverage,
+    /// The numbers of the passes that the scanner keeps records of (see `Status::records`), in
+    /// order.
+    passes: Vec<u32>,
+    /// Those of them whose records tell of flips.
+    flipped: Vec<u32>,
+    /// The record of the pass to draw instead of the one that `status` tells of.
+    record: Option<Record>,
+}
+
+/// Whether the record of pass `number` in `directory` tells of flips. Only the flips' line is
+/// read, so that a viewer doesn't build the bitmap of every record every second.
+fn found_flips(directory: &Path, number: u32) -> bool {
+    let text = fs::read_to_string(directory.join(number.to_string())).unwrap_or_default();
+    let count = text.lines().find_map(|line| line.strip_prefix("flips "));
+    count.and_then(|count| count.parse::<usize>().ok()).is_some_and(|count| count > 0)
 }
 
 impl Seen {
-    /// What the scanner has published, and the machine's memory blocks. Fails only where the
-    /// status is there but can't be read or locked, or where the kernel doesn't tell of memory
-    /// blocks, or of its host name. Whatever the scanner hasn't published is taken as empty.
-    fn read() -> io::Result<Seen> {
+    /// What the scanner has published, the passes' records, and the machine's memory blocks,
+    /// with the record of pass `shown`, if that is given and there is one that can be read. Fails
+    /// only where the status is there but can't be read or locked, or where the kernel doesn't
+    /// tell of memory blocks, or of its host name. Whatever the scanner hasn't published is taken
+    /// as empty.
+    fn read(shown: Option<u32>) -> io::Result<Seen> {
         // Read before the frames, which the scanner writes first: frames older than the status
         // could show a window in the step of the next one.
         let (text, running) = match read_status(Path::new(STATUS_FILE)) {
@@ -204,6 +224,14 @@ impl Seen {
         // A scanner holds the lock for a moment after it publishes that it has stopped.
         let running = running && status.as_ref().is_some_and(|status| status.step != Step::Stopped);
         let frames = |file: &str| Coverage::from_bytes(&fs::read(file).unwrap_or_default());
+        let mut passes = Vec::new();
+        let mut flipped = Vec::new();
+        let mut record = None;
+        if let Some(directory) = status.as_ref().and_then(|status| status.records.as_deref()) {
+            passes = recorded_passes(directory);
+            flipped = passes.iter().copied().filter(|&number| found_flips(directory, number)).collect();
+            record = shown.and_then(|number| Record::load(directory, number));
+        }
         Ok(Seen {
             host: read_trimmed("/proc/sys/kernel/hostname")?,
             // Before the blocks, because its error names what a kernel without memory blocks lacks.
@@ -215,7 +243,38 @@ impl Seen {
             running,
             tested: frames(TESTED_FILE),
             window: frames(WINDOW_FILE),
+            passes,
+            flipped,
+            record,
         })
+    }
+
+    /// The status of the pass to draw, and the frames that it tested: `record`'s, or else the
+    /// scanner's.
+    fn pass(&self) -> Option<(&Status, &Coverage)> {
+        match &self.record {
+            Some(record) => Some((&record.status, &record.tested)),
+            None => Some((self.status.as_ref()?, &self.tested)),
+        }
+    }
+
+    /// Whether the pass drawn is the one that the scanner is at now.
+    fn live(&self) -> bool {
+        self.running && self.record.is_none()
+    }
+
+    /// The latest pass before the one drawn that has a record; None if there isn't one.
+    fn earlier(&self) -> Option<u32> {
+        let drawn = self.pass()?.0.pass;
+        self.passes.iter().rev().copied().find(|&number| number < drawn)
+    }
+
+    /// The record to draw after `record`: that of the next pass that has one, before the
+    /// scanner's current pass; None for the current pass.
+    fn later(&self) -> Option<u32> {
+        let drawn = self.record.as_ref()?.status.pass;
+        let current = self.status.as_ref()?.pass;
+        self.passes.iter().copied().find(|&number| drawn < number && number < current)
     }
 }
 
@@ -242,12 +301,12 @@ fn legend() -> [Vec<(&'static str, &'static str, &'static str)>; 2] {
 /// a range of frames as counted along the memory blocks laid end to end, without the gaps
 /// between them.
 fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
-    let Some(status) = &seen.status else {
+    let Some((status, coverage)) = seen.pass() else {
         return ('░', DIM);
     };
-    // A scanner that has gone has left what it tested, and nothing in RAM.
+    // A scanner that has gone has left what it tested, and nothing in RAM; so has an earlier pass.
     let scanning = match status.step {
-        _ if !seen.running => None,
+        _ if !seen.live() => None,
         Step::Writing => Some(('W', 'w', YELLOW)),
         Step::Holding => Some(('H', 'h', CYAN)),
         Step::Comparing => Some(('R', 'r', MAGENTA)),
@@ -270,7 +329,7 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
         let end = block * seen.block_frames + cell.end.min(laid + seen.block_frames) - laid;
         frames += end - first;
         last = end - 1;
-        tested += seen.tested.count(first..end);
+        tested += coverage.count(first..end);
         // Between scans, WINDOW_FILE still has the last scan's window.
         if scanning.is_some() {
             in_window += seen.window.count(first..end);
@@ -278,7 +337,7 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
         flipped |= status.flip_addresses.iter().any(|address| (first..end).contains(&(address / PAGE as u64)));
         in_turn |= first < turn.end && turn.start < end;
     }
-    in_turn &= status.step != Step::Resting && seen.running;
+    in_turn &= status.step != Step::Resting && seen.live();
     if flipped {
         return ('B', ALARM);
     }
@@ -302,35 +361,37 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
 }
 
 /// What the lines under the map say at time `now`: for each, its label, its style, and its text.
+/// "Now" and "Machine" tell of the scanner; the others, of the pass drawn (see `Seen::pass`).
 fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, String)> {
-    let Some(status) = &seen.status else {
+    let (Some(scanner), Some((status, coverage))) = (&seen.status, seen.pass()) else {
         return Vec::new();
     };
     let ahead = |time: SystemTime| time.duration_since(now).ok().filter(|left| !left.is_zero());
     let ago = |time: SystemTime| span(now.duration_since(time).unwrap_or_default());
+    let clock = |time: SystemTime| clock(time, now);
     let resting = status.step == Step::Resting;
     // The scanner isn't at the pass any more, or not for now; then `status.since` says since when.
     let halted = resting || status.step == Step::Stopped;
     let mut facts = Vec::new();
 
-    let window = format!("window {:#x}", status.next);
-    let mut doing = match status.step {
+    let window = format!("window {:#x}", scanner.next);
+    let mut doing = match scanner.step {
         Step::Resting => "resting between passes".to_string(),
-        Step::AwaitingIdle => format!("{window} has waited {} for the machine to be idle", ago(status.since)),
-        Step::AwaitingMemory => format!("{window} has waited {} for the machine to have memory to spare", ago(status.since)),
+        Step::AwaitingIdle => format!("{window} has waited {} for the machine to be idle", ago(scanner.since)),
+        Step::AwaitingMemory => format!("{window} has waited {} for the machine to have memory to spare", ago(scanner.since)),
         Step::Preparing => format!("{window}: claiming the frames that the kernel can empty"),
-        Step::Writing => format!("{window}: writing pattern {} of 2 to its claimed frames", status.pattern),
-        Step::Holding => format!("{window}: holding pattern {} of 2 in its claimed frames", status.pattern),
-        Step::Comparing => format!("{window}: comparing its claimed frames with pattern {} of 2", status.pattern),
+        Step::Writing => format!("{window}: writing pattern {} of 2 to its claimed frames", scanner.pattern),
+        Step::Holding => format!("{window}: holding pattern {} of 2 in its claimed frames", scanner.pattern),
+        Step::Comparing => format!("{window}: comparing its claimed frames with pattern {} of 2", scanner.pattern),
         Step::Releasing => format!("{window}: giving its claimed frames back"),
         Step::Stopped => "stopped".to_string(),
     };
     if !seen.running {
         // Whatever step a scanner was at when it was killed, it isn't at it now.
         doing = "the scanner isn't running".to_string();
-    } else if let Some((until, left)) = status.until.and_then(|until| Some((until, ahead(until)?))) {
-        doing += &match status.step {
-            Step::Resting => format!("; pass {} starts {} (in {})", status.pass.saturating_add(1), clock(until), span(left)),
+    } else if let Some((until, left)) = scanner.until.and_then(|until| Some((until, ahead(until)?))) {
+        doing += &match scanner.step {
+            Step::Resting => format!("; pass {} starts {} (in {})", scanner.pass.saturating_add(1), clock(until), span(left)),
             Step::AwaitingIdle => format!("; it stops waiting for that {} (in {})", clock(until), span(left)),
             _ => format!("; {} left", span(left)),
         };
@@ -350,22 +411,22 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     }
     facts.push(("Pass", PLAIN, pass));
 
-    let bytes = seen.tested.frames() * PAGE as u64;
+    let bytes = coverage.frames() * PAGE as u64;
     let mut tested = format!("{} of {} ({})", size(bytes), size(seen.total.max(1)), share(bytes, seen.total.max(1)));
     if status.pass > 0 {
         // Whether the picture is of a pass that goes on is otherwise for the reader to work out.
-        tested += &format!(" {} pass {}", if seen.running && !halted { "so far in" } else { "in" }, status.pass);
+        tested += &format!(" {} pass {}", if seen.live() && !halted { "so far in" } else { "in" }, status.pass);
     }
     // How long this scanner has been at the pass, which a scanner that was killed leaves unknown,
     // and what it has tested meanwhile: what a restart continued is from where it continued.
     let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
-    let counted_bytes = seen.tested.count(status.first / PAGE as u64..u64::MAX) * PAGE as u64;
-    if counted_bytes > 0 && counted >= Duration::from_secs(1) && (halted || seen.running) {
+    let counted_bytes = coverage.count(status.first / PAGE as u64..u64::MAX) * PAGE as u64;
+    if counted_bytes > 0 && counted >= Duration::from_secs(1) && (halted || seen.live()) {
         tested += &format!(", at {}/h", size((counted_bytes as f64 * 3600.0 / counted.as_secs_f64()) as u64));
     }
     facts.push(("Tested", PLAIN, tested));
 
-    if status.pass > 0 && !halted && seen.running {
+    if status.pass > 0 && !halted && seen.live() {
         let mut done = "not known before the first window is visited".to_string();
         if status.visited > 0 {
             let left = counted.mul_f64(status.windows.saturating_sub(status.visited) as f64 / status.visited as f64);
@@ -382,17 +443,26 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     }
 
     let mut machine = "not watched yet".to_string();
-    if let Some(load) = &status.load {
+    if let Some(load) = &scanner.load {
         machine = format!("{} when last watched: {}", if load.idle { "idle" } else { "busy" }, load.text);
     }
     facts.push(("Machine", PLAIN, machine));
 
-    if status.flips == 0 {
-        facts.push(("Flips", PLAIN, if status.pass > 0 { format!("none in pass {}", status.pass) } else { "none".to_string() }));
-    } else {
+    let mut flips = if status.pass > 0 { format!("none in pass {}", status.pass) } else { "none".to_string() };
+    if status.flips > 0 {
         let latest: Vec<String> = status.flip_addresses.iter().rev().take(4).map(|address| format!("{address:#x}")).collect();
-        facts.push(("Flips", RED, format!("{} in pass {}, the latest at {}; see journalctl -u dimmscrub -p crit", status.flips, status.pass, latest.join(", "))));
+        flips = format!("{} in pass {}, the latest at {}", status.flips, status.pass, latest.join(", "));
     }
+    // So that a flip of an earlier pass isn't out of sight once the next pass begins.
+    let others: Vec<String> = seen.flipped.iter().filter(|&&number| number != status.pass).map(u32::to_string).collect();
+    if !others.is_empty() {
+        flips += &format!("; other passes with flips: {}", others.join(", "));
+    }
+    let alarming = status.flips > 0 || !others.is_empty();
+    if alarming {
+        flips += "; see journalctl -u dimmscrub -p crit";
+    }
+    facts.push(("Flips", if alarming { RED } else { PLAIN }, flips));
     facts
 }
 
@@ -404,7 +474,10 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
     let mut title = row();
     title.put(BOLD, "dimmscrub");
     title.put(PLAIN, &format!(" on {}", seen.host));
-    if seen.foreign {
+    // "Now" says whether the scanner runs, also while the picture is of a record.
+    if let Some(record) = &seen.record {
+        title.put(YELLOW, &format!("  pass {}, from its record", record.status.pass));
+    } else if seen.foreign {
         title.put(RED, "  can't read what the scanner published: is it another version?");
     } else if seen.status.is_none() {
         title.put(RED, "  hasn't published anything: is the scanner running?");
@@ -496,7 +569,7 @@ pub fn status() -> io::Result<()> {
     let size = terminal_size();
     let (width, height) = size.unwrap_or((80, 24));
     // On a terminal, the last line is left to the shell's prompt.
-    let lines = draw(&Seen::read()?, width, height - 1, size.is_some(), SystemTime::now());
+    let lines = draw(&Seen::read(None)?, width, height - 1, size.is_some(), SystemTime::now());
     let mut stdout = io::stdout().lock();
     for line in lines {
         match writeln!(stdout, "{line}") {
@@ -550,21 +623,28 @@ extern "C" fn on_resize(_signal: libc::c_int) {}
 /// What the line of keys under the picture of `seen` at time `now` says, and whether r is one of
 /// the keys: it is while the scanner rests until a time that is still to come, and hasn't been
 /// asked already. `asked` says whether RESCAN_FILE is there, which it is from a request until the
-/// scanner takes it.
+/// scanner takes it. < and > are there while there is a pass to go to (see `Seen::earlier` and
+/// `Seen::later`).
 fn keys(seen: &Seen, asked: bool, now: SystemTime) -> (String, bool) {
+    let mut text = "q quits".to_string();
+    if let Some(earlier) = seen.earlier() {
+        text += &format!("   < pass {earlier}");
+    }
+    if seen.record.is_some() && let Some(status) = &seen.status {
+        text += &format!("   > pass {}", seen.later().unwrap_or(status.pass));
+    }
     let resting = seen.running && seen.status.as_ref().is_some_and(|status| status.step == Step::Resting && status.until.is_some_and(|until| until > now));
     if resting && asked {
-        ("q quits   the scanner has been asked to start the next pass now".to_string(), false)
+        text += "   the scanner has been asked to start the next pass now";
     } else if resting {
-        ("q quits   r starts the next pass now".to_string(), true)
-    } else {
-        ("q quits".to_string(), false)
+        text += "   r starts the next pass now";
     }
+    (text, resting && !asked)
 }
 
 /// Show the picture on the terminal, drawn anew every second, until q is pressed or a signal
-/// asks us to stop; r asks a resting scanner for its next pass at once. Fails unless we are root
-/// and have a terminal.
+/// asks us to stop; r asks a resting scanner for its next pass at once, and < and > go to an
+/// earlier or later pass. Fails unless we are root and have a terminal.
 pub fn watch() -> io::Result<()> {
     require_root()?;
     let _terminal = Terminal::take()?;
@@ -575,9 +655,15 @@ pub fn watch() -> io::Result<()> {
     // Unlike io::stdin(), which reads ahead into a buffer that `poll` can't see, this reads only
     // what it is asked for.
     let mut input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    // The earlier pass to draw instead of the scanner's current one.
+    let mut shown = None;
     while !STOP.load(Ordering::Relaxed) {
         let (width, height) = terminal_size().unwrap_or((80, 24));
-        let seen = Seen::read()?;
+        let seen = Seen::read(shown)?;
+        // A record that has been deleted, or can't be read, gives way to the current pass.
+        if seen.record.is_none() {
+            shown = None;
+        }
         let now = SystemTime::now();
         let mut lines = draw(&seen, width, height - 1, true, now);
         lines.truncate(height - 1);
@@ -603,6 +689,11 @@ pub fn watch() -> io::Result<()> {
             Ok(count) => count,
         };
         let pressed = &pressed[..count];
+        if pressed.contains(&b'<') && let Some(earlier) = seen.earlier() {
+            shown = Some(earlier);
+        } else if pressed.contains(&b'>') && seen.record.is_some() {
+            shown = seen.later();
+        }
         // Before q, which may come in the same read.
         if may_ask && pressed.contains(&b'r') {
             // Several viewers may ask at once, and whichever file is there asks.
@@ -636,7 +727,7 @@ mod tests {
         status.flip_addresses = vec![33 * PAGE as u64 + 8];
         let tested = (0..10).chain([32]).collect();
         let window = [9, 16, 17, 18].into_iter().collect();
-        Seen { host: "host".to_string(), block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, tested, window }
+        Seen { host: "host".to_string(), block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, tested, window, passes: Vec::new(), flipped: Vec::new(), record: None }
     }
 
     /// The map that `draw` makes of `seen` where `columns` by `rows` cells fit, its rows joined
@@ -728,6 +819,56 @@ mod tests {
         seen.status.as_mut().unwrap().first = 16 * PAGE as u64;
         let facts = super::facts(&seen, now);
         assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1, at 4 KiB/h");
+    }
+
+    #[test]
+    fn an_earlier_pass_is_drawn_from_its_record() {
+        let mut seen = seen();
+        let now = SystemTime::now();
+        seen.status.as_mut().unwrap().pass = 3;
+        seen.passes = vec![1, 2, 3];
+        seen.flipped = vec![1, 3];
+        // Pass 2 went over all four blocks a day ago, in 2 h, and found a flip in frame 2.
+        let mut status = Status::new();
+        status.pass = 2;
+        status.step = Step::Resting;
+        status.window_bytes = 8 * PAGE as u64;
+        status.next = 40 * PAGE as u64;
+        status.windows = 4;
+        status.visited = 4;
+        status.started = now - Duration::from_secs(26 * 3600);
+        status.since = now - Duration::from_secs(24 * 3600);
+        status.flips = 1;
+        status.flip_addresses = vec![2 * PAGE as u64];
+        seen.record = Some(Record { status, tested: (0..8).chain(16..20).collect() });
+        // Neither the window that is being written nor the current pass's flip shows.
+        assert_eq!(map(&seen, 8, 4), "██B█████|xxxxxxxx|████xxxx|xxxxxxxx");
+        let facts = facts(&seen, now);
+        let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
+        assert_eq!(text("Now"), "window 0x10000: writing pattern 1 of 2 to its claimed frames");
+        assert!(text("Pass").starts_with("2, finished ") && text("Pass").ends_with(", after 2.0 h; 4 of 4 windows of 32 KiB visited"), "{}", text("Pass"));
+        assert_eq!(text("Tested"), "48 KiB of 128 KiB (37%) in pass 2");
+        assert!(facts.iter().all(|fact| fact.0 != "Ends"));
+        assert_eq!(text("Flips"), "1 in pass 2, the latest at 0x2000; other passes with flips: 1, 3; see journalctl -u dimmscrub -p crit");
+        assert!(draw(&seen, 100, 40, false, now)[0].ends_with("  pass 2, from its record"));
+        assert_eq!(keys(&seen, false, now).0, "q quits   < pass 1   > pass 3");
+        seen.record.as_mut().unwrap().status.pass = 1;
+        assert_eq!(keys(&seen, false, now).0, "q quits   > pass 2");
+        // The current pass, which hasn't any flips of its own.
+        seen.record = None;
+        seen.status.as_mut().unwrap().flips = 0;
+        assert_eq!(keys(&seen, false, now).0, "q quits   < pass 2");
+        let facts = super::facts(&seen, now);
+        assert_eq!(facts.last().unwrap(), &("Flips", RED, "none in pass 3; other passes with flips: 1; see journalctl -u dimmscrub -p crit".to_string()));
+    }
+
+    #[test]
+    fn a_time_far_from_now_gets_its_date() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let near = clock(now - Duration::from_secs(5 * 86400), now);
+        assert!(near.chars().count() == 9 && near.as_bytes()[6] == b':', "{near}");
+        let far = clock(now + Duration::from_secs(7 * 86400), now);
+        assert!(far.chars().count() == 16 && far.starts_with("2027-01-") && far.as_bytes()[13] == b':', "{far}");
     }
 
     #[test]

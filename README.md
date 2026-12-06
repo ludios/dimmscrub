@@ -88,7 +88,7 @@ dimmscrub exits with status 1 when a check at start fails (for example, on a ker
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
 
-Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color, as in the [screenshot](#dimmscrub) at the top. While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does.
+Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color, as in the [screenshot](#dimmscrub) at the top. While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does. `<` and `>` in `dimmscrub watch` go to an earlier or a later pass of those that dimmscrub keeps a record of; the map and the lines about the pass then tell what that pass did, and "Now" still tells what dimmscrub is doing.
 
 The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
 
@@ -99,7 +99,7 @@ The map is physical RAM in address order, one memory block after another, withou
 - `x`: the pass got past the cell and couldn't claim any of its frames.
 - `░`: the pass hasn't reached the cell yet.
 
-Below the map, "Ends" guesses when the pass will end from its pace so far, and gives the pass's deadline if it has one. "Machine" is what dimmscrub measured during its last hold or wait. Between passes, the picture is of the pass that ended (even after a restart), and "Now" says when the next one starts. After the scanner has stopped, the picture keeps what it had tested, and says that it isn't running.
+Below the map, "Ends" guesses when the pass will end from its pace so far, and gives the pass's deadline if it has one. "Machine" is what dimmscrub measured during its last hold or wait. "Flips" also names the other kept passes that found flips. Between passes, the picture is of the pass that ended (even after a restart), and "Now" says when the next one starts. After the scanner has stopped, the picture keeps what it had tested, and says that it isn't running.
 
 ## When it finds a flip
 
