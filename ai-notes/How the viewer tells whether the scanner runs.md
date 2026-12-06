@@ -1,6 +1,6 @@
 Decided by the user on 2026-12-06, after Astra (`gpt-6.2-astra`) and Fable (Claude Fable 5.2) surveyed other projects: a status is "running" while its writer holds a lock on it, as Open vSwitch does with its pidfile (lib/daemon-unix.c: it locks the pidfile before renaming it into place; readers ask F_GETLK).
 
-- `replace()` in src/main.rs takes an exclusive flock on each new file before renaming it into place, and returns the file. `Status::publish` keeps the latest status open in `PUBLISHED_STATUS`, so it stays locked until a newer one has replaced it; the kernel lets go of the lock however the scanner dies.
+- `Status::publish` in src/main.rs has `replace()` take an exclusive flock on each new status before renaming it into place (only the status: progress and the bitmaps don't depend on flock), and keeps the latest status open in `PUBLISHED_STATUS`, so it stays locked until a newer one has replaced it; the kernel lets go of the lock however the scanner dies.
 - `read_status()` in src/watch.rs reads the status, then tries a shared flock on that same open file: refused means that its writer runs; granted means that its writer is gone, unless the file has lost its name (nlink 0), which means that a newer status replaced it meanwhile, so it reads again. A viewer's lock doesn't delay the scanner, which always locks a new file; a shared lock keeps one viewer from taking another for the scanner. `Seen::read` also counts a status that says Stopped as not running, because the scanner holds the lock for a moment after it publishes that.
 
 Rejected:

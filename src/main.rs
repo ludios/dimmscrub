@@ -150,10 +150,10 @@ fn invalid(message: String) -> io::Error {
 /// Give `file` the contents `bytes` all at once, by way of `file` with ".new" after its name: a
 /// reader can't get half of them, and if we die halfway, `file` keeps what it had. (A power cut
 /// can still lose them: nothing is synced to disk.) We must be the only writer of `file`.
-/// Only the file's owner may read or write it, whatever our umask.
-/// Returns the new `file`, open, with an exclusive lock (flock) on it that lasts until it is
-/// closed.
-fn replace(file: &Path, bytes: &[u8]) -> io::Result<fs::File> {
+/// Only the file's owner may read or write it, whatever our umask. If `lock`, the new file gets
+/// an exclusive lock (flock) that lasts until it is closed.
+/// Returns the new `file`, open.
+fn replace(file: &Path, bytes: &[u8], lock: bool) -> io::Result<fs::File> {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".new");
     // A dimmscrub that died here left the temporary file behind; it may be open elsewhere, so it
@@ -164,8 +164,10 @@ fn replace(file: &Path, bytes: &[u8]) -> io::Result<fs::File> {
     }
     let mut staged = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
     staged.write_all(bytes)?;
-    // Before it gets the name, so that whoever opens `file` finds it locked.
-    staged.try_lock()?;
+    if lock {
+        // Before it gets the name, so that whoever opens `file` finds it locked until we close it.
+        staged.try_lock()?;
+    }
     fs::rename(&temporary, file)?;
     Ok(staged)
 }
@@ -173,9 +175,10 @@ fn replace(file: &Path, bytes: &[u8]) -> io::Result<fs::File> {
 /// Give `file`, which viewers read, the contents `bytes`. Only root may read it (see `replace`),
 /// because the kernel keeps physical frame numbers, which some of these files tell, from other
 /// users. A failure leaves viewers with old news and nothing worse, so it is only logged.
-/// Returns the new file, locked until it is closed (see `replace`); None if it wasn't written.
-fn publish(file: &str, bytes: &[u8]) -> Option<fs::File> {
-    replace(Path::new(file), bytes).inspect_err(|error| log(DEBUG, &format!("{file}: not written: {error}"))).ok()
+fn publish(file: &str, bytes: &[u8]) {
+    if let Err(error) = replace(Path::new(file), bytes, false) {
+        log(DEBUG, &format!("{file}: not written: {error}"));
+    }
 }
 
 /// A small text file's contents; errors name the file.
@@ -441,7 +444,7 @@ impl Progress {
         };
         assert!(!self.boot.is_empty() && !self.boot.contains(char::is_whitespace), "the boot must be one word, for `parse`: {:?}", self.boot);
         let started = self.started.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        if let Err(error) = replace(file, format!("{started} {} {}\n", self.next, self.boot).as_bytes()) {
+        if let Err(error) = replace(file, format!("{started} {} {}\n", self.next, self.boot).as_bytes(), false) {
             log(WARNING, &format!("{}: progress not saved: {error}", file.display()));
         }
     }
@@ -612,13 +615,14 @@ impl Status {
         })
     }
 
-    /// Write this to STATUS_FILE, and keep the file open, and so locked, until a newer status has
-    /// replaced it. The kernel lets go of the lock when we die, however we die, so a viewer that
-    /// can lock the status that it read knows that the scanner that wrote it is gone, even where
-    /// the scanner couldn't publish `Step::Stopped`.
+    /// Write this to STATUS_FILE, as `publish` would, and keep the file open, and so locked, until
+    /// a newer status has replaced it. The kernel lets go of the lock when we die, however we die,
+    /// so a viewer that can lock the file that has the name STATUS_FILE knows that the scanner
+    /// that wrote it is gone, even where the scanner couldn't publish `Step::Stopped`.
     fn publish(&self) {
-        if let Some(file) = publish(STATUS_FILE, self.to_text().as_bytes()) {
-            *PUBLISHED_STATUS.lock().unwrap() = Some(file);
+        match replace(Path::new(STATUS_FILE), self.to_text().as_bytes(), true) {
+            Ok(file) => *PUBLISHED_STATUS.lock().unwrap() = Some(file),
+            Err(error) => log(DEBUG, &format!("{STATUS_FILE}: not written: {error}")),
         }
     }
 

@@ -793,10 +793,10 @@ mod tests {
     #[test]
     fn a_status_tells_of_a_running_scanner_until_its_writer_lets_go() {
         let file = std::env::temp_dir().join(format!("dimmscrub-status-{}", std::process::id()));
-        let first = crate::replace(&file, b"first").unwrap();
+        let first = crate::replace(&file, b"first", true).unwrap();
         assert_eq!(read_status(&file).unwrap(), ("first".to_string(), true));
         // The scanner lets go of a status once a newer one has replaced it.
-        let second = crate::replace(&file, b"second").unwrap();
+        let second = crate::replace(&file, b"second", true).unwrap();
         drop(first);
         assert_eq!(read_status(&file).unwrap(), ("second".to_string(), true));
         drop(second);
