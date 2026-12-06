@@ -796,11 +796,15 @@ mod tests {
         let file = std::env::temp_dir().join(format!("dimmscrub-status-{}", std::process::id()));
         let first = crate::replace(&file, b"first", true).unwrap();
         assert_eq!(read_status(&file).unwrap(), ("first".to_string(), true));
-        // The scanner lets go of a status once a newer one has replaced it.
+        // The scanner lets go of a status after a newer one has replaced it.
         let second = crate::replace(&file, b"second", true).unwrap();
         drop(first);
         assert_eq!(read_status(&file).unwrap(), ("second".to_string(), true));
         drop(second);
+        assert_eq!(read_status(&file).unwrap(), ("second".to_string(), false));
+        // Another viewer's lock doesn't make the scanner look alive.
+        let viewer = fs::File::open(&file).unwrap();
+        viewer.try_lock_shared().unwrap();
         assert_eq!(read_status(&file).unwrap(), ("second".to_string(), false));
         fs::remove_file(&file).unwrap();
     }
