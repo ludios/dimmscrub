@@ -1504,6 +1504,10 @@ impl Scanner<'_> {
         if scanned.flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", scanned.flips - MAX_FLIPS_LOGGED));
         }
+        // At once, so that the pass keeps them even if we stop, or the scan doesn't count.
+        if scanned.flips > 0 {
+            self.save_record();
+        }
         self.idle = scanned.waits == Waits::Idle;
         // While the frames are still ours, so that nothing else can get a bad one meanwhile.
         retire_bad_pages(&window, &scanned.bad_pages);
