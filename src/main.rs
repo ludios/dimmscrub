@@ -806,7 +806,7 @@ impl BadPages {
 /// `bytes` at `start` must all be valid for reads.
 unsafe fn evict_from_cache(start: *const u8, bytes: usize) {
     // Where `start` isn't at the start of a line, the loop below would flush the line of `start`,
-    // which needn't be mapped when there are 0 bytes.
+    // which needn't be valid for reads when there are 0 bytes.
     if bytes == 0 {
         return;
     }
