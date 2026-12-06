@@ -668,10 +668,11 @@ impl Record {
         text
     }
 
-    /// The record that `Record::text` gave as `text`; None if `text` is anything else.
-    fn parse(text: &str) -> Option<Record> {
+    /// The record that `Record::text` gave as `text`; None if `text` is anything else, or tells
+    /// of a frame from `frames` on (frames that the machine doesn't have).
+    fn parse(text: &str, frames: u64) -> Option<Record> {
         let ranges = text.lines().find_map(|line| line.strip_prefix("tested ")).unwrap_or("");
-        Some(Record { status: Status::parse(text)?, tested: Coverage::from_ranges(ranges)? })
+        Some(Record { status: Status::parse(text)?, tested: Coverage::from_ranges(ranges, frames)? })
     }
 
     /// Whether the pass ended. A scanner that stops in the middle of a pass leaves it to a restart.
@@ -680,9 +681,9 @@ impl Record {
     }
 
     /// The record of pass `number` in `directory`; None if there isn't one that this version of
-    /// dimmscrub can read.
-    fn load(directory: &Path, number: u32) -> Option<Record> {
-        Record::parse(&fs::read_to_string(directory.join(number.to_string())).ok()?)
+    /// dimmscrub can read, and that tells only of frames below `frames`.
+    fn load(directory: &Path, number: u32, frames: u64) -> Option<Record> {
+        Record::parse(&fs::read_to_string(directory.join(number.to_string())).ok()?, frames)
     }
 }
 
@@ -1414,14 +1415,16 @@ impl Coverage {
         runs.join(" ")
     }
 
-    /// The coverage that `to_ranges` gave as `text`; None if `text` is anything else.
-    fn from_ranges(text: &str) -> Option<Coverage> {
+    /// The coverage that `to_ranges` gave as `text`; None if `text` is anything else, or marks a
+    /// frame from `frames` on, which a damaged record could do with a number big enough to make
+    /// the bitmap take all of RAM.
+    fn from_ranges(text: &str, frames: u64) -> Option<Coverage> {
         let mut coverage = Coverage::default();
         for run in text.split_whitespace() {
             let (first, last) = run.split_once('-')?;
             let first: u64 = first.parse().ok()?;
             let last: u64 = last.parse().ok()?;
-            if last < first || last == u64::MAX {
+            if last < first || last >= frames {
                 return None;
             }
             coverage.mark(first..last + 1);
@@ -1724,7 +1727,8 @@ impl Scanner<'_> {
             && let Some(&latest) = recorded_passes(&directory).last()
         {
             number = latest;
-            if let Some(record) = Record::load(&directory, latest) {
+            let frames = all_blocks()?.last().map_or(0, |block| (block.index + 1) * self.block_bytes / PAGE as u64);
+            if let Some(record) = Record::load(&directory, latest, frames) {
                 if record.ended() {
                     // A stop between the pass's last record and its last progress leaves the
                     // progress to be finished as the pass's end would have finished it.
@@ -2228,14 +2232,15 @@ mod tests {
         coverage.mark(1000..1300);
         assert_eq!(coverage.frames(), 304);
         assert_eq!(coverage.to_ranges(), "5-5 63-64 200-200 1000-1299");
-        assert_eq!(Coverage::from_ranges(&coverage.to_ranges()).unwrap().bits, coverage.bits);
+        assert_eq!(Coverage::from_ranges(&coverage.to_ranges(), 1344).unwrap().bits, coverage.bits);
+        assert!(Coverage::from_ranges(&coverage.to_ranges(), 1299).is_none());
         // The runs end where the bitmap does, even in its last slot.
         coverage.mark(1300..1344);
         assert_eq!(coverage.to_ranges(), "5-5 63-64 200-200 1000-1343");
         assert_eq!(Coverage::from_bytes(&[0; 16]).to_ranges(), "");
-        assert_eq!(Coverage::from_ranges("").unwrap().frames(), 0);
+        assert_eq!(Coverage::from_ranges("", 0).unwrap().frames(), 0);
         for damaged in ["5", "7-3", "a-b", "1-2-3", "0-18446744073709551615"] {
-            assert!(Coverage::from_ranges(damaged).is_none(), "{damaged:?}");
+            assert!(Coverage::from_ranges(damaged, u64::MAX).is_none(), "{damaged:?}");
         }
     }
 
@@ -2250,14 +2255,15 @@ mod tests {
         let tested: Coverage = (512..1024).collect();
         let text = Record::text(&status, &tested);
         assert!(text.ends_with("\ntested 512-1023\n"), "{text}");
-        let record = Record::parse(&text).unwrap();
+        assert!(Record::parse(&text, 1023).is_none());
+        let record = Record::parse(&text, 1024).unwrap();
         assert_eq!(record.status.to_text(), status.to_text());
         assert_eq!(record.tested.to_ranges(), "512-1023");
         assert!(record.ended());
         // An empty coverage doesn't get a line.
         assert_eq!(Record::text(&status, &Coverage::default()), status.to_text());
-        assert_eq!(Record::parse(&status.to_text()).unwrap().tested.frames(), 0);
-        assert!(Record::parse(&format!("{}tested 5\n", status.to_text())).is_none());
+        assert_eq!(Record::parse(&status.to_text(), 0).unwrap().tested.frames(), 0);
+        assert!(Record::parse(&format!("{}tested 5\n", status.to_text()), 1024).is_none());
     }
 
     #[test]

@@ -224,19 +224,22 @@ impl Seen {
         // A scanner holds the lock for a moment after it publishes that it has stopped.
         let running = running && status.as_ref().is_some_and(|status| status.step != Step::Stopped);
         let frames = |file: &str| Coverage::from_bytes(&fs::read(file).unwrap_or_default());
+        // Before the blocks, because its error names what a kernel without memory blocks lacks.
+        let block_frames = block_size()? / PAGE as u64;
+        let blocks: Vec<u64> = all_blocks()?.iter().map(|block| block.index).collect();
         let mut passes = Vec::new();
         let mut flipped = Vec::new();
         let mut record = None;
         if let Some(directory) = status.as_ref().and_then(|status| status.records.as_deref()) {
             passes = recorded_passes(directory);
             flipped = passes.iter().copied().filter(|&number| found_flips(directory, number)).collect();
-            record = shown.and_then(|number| Record::load(directory, number));
+            let end = blocks.last().map_or(0, |index| (index + 1) * block_frames);
+            record = shown.and_then(|number| Record::load(directory, number, end));
         }
         Ok(Seen {
             host: read_trimmed("/proc/sys/kernel/hostname")?,
-            // Before the blocks, because its error names what a kernel without memory blocks lacks.
-            block_frames: block_size()? / PAGE as u64,
-            blocks: all_blocks()?.iter().map(|block| block.index).collect(),
+            block_frames,
+            blocks,
             total: meminfo("MemTotal"),
             foreign: text.is_some() && status.is_none(),
             status,
