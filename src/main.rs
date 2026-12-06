@@ -89,7 +89,8 @@ struct Config {
     max_pressure: f64,
     /// The most bytes that a window may have; None for the lesser of 512 MiB and 1% of RAM.
     max_window: Option<u64>,
-    /// Flip one bit in the first window, to exercise everything that happens after a real flip.
+    /// Flip one bit in the first window that is tested, to exercise everything that happens after
+    /// a real flip.
     inject: bool,
 }
 
@@ -1515,9 +1516,9 @@ impl Scanner<'_> {
         !STOP.load(Ordering::Relaxed)
     }
 
-    /// Make passes over all windows until stopped or `config.passes` is reached. A pass
-    /// starts at most every `config.every`, except that a boot, or a viewer's request, ends the
-    /// wait for the next one.
+    /// Make passes over all windows until stopped or `config.passes` is reached. Passes start
+    /// at least `config.every` apart, except that a boot, or a viewer's request, ends the wait
+    /// for the next one.
     fn run(&mut self) -> io::Result<()> {
         let mut progress = Progress::load(self.progress_file.as_deref());
         let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
