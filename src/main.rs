@@ -932,8 +932,8 @@ impl Window {
     fn claim(first_frame: u64, bytes: usize) -> io::Result<Window> {
         let claims = open_ramclaim()?;
         let pageblock = pageblock_bytes(&claims)?;
-        assert!(bytes > 0 && bytes % pageblock == 0, "window of {bytes} bytes, pageblocks of {pageblock}");
-        assert!((first_frame * PAGE as u64) % pageblock as u64 == 0, "window at frame {first_frame}, pageblocks of {pageblock} bytes");
+        assert!(bytes > 0 && bytes.is_multiple_of(pageblock), "window of {bytes} bytes, pageblocks of {pageblock}");
+        assert!((first_frame * PAGE as u64).is_multiple_of(pageblock as u64), "window at frame {first_frame}, pageblocks of {pageblock} bytes");
         // Address space only: nothing can be read or written here until a claim is mapped over it.
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_NONE, flags, -1, 0) };
@@ -1111,10 +1111,10 @@ impl Window {
         let address = frame * PAGE as u64;
         let exclude = format!("to exclude it at boot: memmap=4K$0x{address:x}");
         let mut result = Ok(());
-        if let Some(claims) = &self.claims {
-            if unsafe { libc::ioctl(claims.as_raw_fd(), RAMCLAIM_IOC_RETIRE as _, &frame) } != 0 {
-                result = Err(io::Error::last_os_error());
-            }
+        if let Some(claims) = &self.claims
+            && unsafe { libc::ioctl(claims.as_raw_fd(), RAMCLAIM_IOC_RETIRE as _, &frame) } != 0
+        {
+            result = Err(io::Error::last_os_error());
         }
         match result {
             Ok(()) => log(CRITICAL, &format!("physical 0x{address:x} retired until reboot; {exclude}")),
@@ -1286,7 +1286,7 @@ impl Coverage {
 
     /// The coverage that `to_bytes` gave as `bytes`.
     fn from_bytes(bytes: &[u8]) -> Coverage {
-        Coverage { bits: bytes.chunks_exact(8).map(|bits| u64::from_le_bytes(bits.try_into().unwrap())).collect() }
+        Coverage { bits: bytes.as_chunks::<8>().0.iter().map(|bits| u64::from_le_bytes(*bits)).collect() }
     }
 }
 
