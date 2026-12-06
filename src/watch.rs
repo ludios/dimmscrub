@@ -144,12 +144,13 @@ fn clock(time: SystemTime) -> String {
 }
 
 /// The text of the status at `path`, and whether the scanner that wrote it still runs. A running
-/// scanner holds a lock on the status that it published last (see `Status::publish`).
+/// scanner holds a lock on the status that it published last (see `Status::publish`). Bytes that
+/// aren't UTF-8 are replaced, which makes the status one that can't be parsed.
 fn read_status(path: &Path) -> io::Result<(String, bool)> {
     loop {
         let mut file = fs::File::open(path)?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         // Shared, so that one viewer doesn't take another for the scanner. Our lock doesn't keep
         // the scanner from publishing, because the scanner locks only files that it has just made.
         let running = match file.try_lock_shared() {
@@ -160,7 +161,7 @@ fn read_status(path: &Path) -> io::Result<(String, bool)> {
         // A status that we could lock, and that has lost its name, was replaced after we opened
         // it; the newer one is read instead.
         if running || file.metadata()?.nlink() > 0 {
-            return Ok((text, running));
+            return Ok((String::from_utf8_lossy(&bytes).into_owned(), running));
         }
     }
 }
@@ -189,15 +190,15 @@ struct Seen {
 
 impl Seen {
     /// What the scanner has published, and the machine's memory blocks. Fails only where the
-    /// kernel doesn't tell of memory blocks, or of its host name. Whatever the scanner hasn't
-    /// published is taken as empty, and a status that can't be read as one that can't be parsed.
+    /// status is there but can't be read or locked, or where the kernel doesn't tell of memory
+    /// blocks, or of its host name. Whatever the scanner hasn't published is taken as empty.
     fn read() -> io::Result<Seen> {
         // Read before the frames, which the scanner writes first: frames older than the status
         // could show a window in the step of the next one.
         let (text, running) = match read_status(Path::new(STATUS_FILE)) {
             Ok((text, running)) => (Some(text), running),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (None, false),
-            Err(_) => (Some(String::new()), false),
+            Err(error) => return Err(io::Error::new(error.kind(), format!("{STATUS_FILE}: {error}"))),
         };
         let status = text.as_deref().and_then(Status::parse);
         // A scanner holds the lock for a moment after it publishes that it has stopped.
