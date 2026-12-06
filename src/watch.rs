@@ -371,7 +371,7 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
                 None => format!("; deadline {} ({} ago)", clock(status.deadline), ago(status.deadline)),
             };
         }
-        facts.push(("Done", PLAIN, done));
+        facts.push(("Ends", PLAIN, done));
     }
 
     let mut machine = "not watched yet".to_string();
@@ -696,7 +696,7 @@ mod tests {
         let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
         assert_eq!(text("Now"), "window 0x10000: writing pattern 1 of 2 to its claimed frames; 3 s left");
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) so far in pass 1, at 44 KiB/h");
-        assert!(text("Done").starts_with("about ") && text("Done").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Done"));
+        assert!(text("Ends").starts_with("about ") && text("Ends").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Ends"));
         assert_eq!(text("Machine"), "not watched yet");
         assert_eq!(text("Flips"), "1 since the scanner started, the latest at 0x21008; see journalctl -u dimmscrub -p crit");
         // A scanner that was killed in the middle of a pass.
@@ -704,7 +704,7 @@ mod tests {
         let facts = super::facts(&seen, now);
         assert_eq!(facts[0], ("Now", PLAIN, "the scanner isn't running".to_string()));
         assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1");
-        assert!(facts.iter().all(|fact| fact.0 != "Done"));
+        assert!(facts.iter().all(|fact| fact.0 != "Ends"));
         seen.running = true;
         // The pass ended 10 min ago, after 50 min, and the next one starts in 2 h.
         let status = seen.status.as_mut().unwrap();
@@ -718,7 +718,7 @@ mod tests {
         assert!(text("Now").starts_with("resting between passes; pass 2 starts ") && text("Now").ends_with(" (in 2.0 h)"), "{}", text("Now"));
         assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 4 of 4 windows of 32 KiB visited"), "{}", text("Pass"));
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) in pass 1, at 52 KiB/h");
-        assert!(facts.iter().all(|fact| fact.0 != "Done"));
+        assert!(facts.iter().all(|fact| fact.0 != "Ends"));
         // A restart continued the pass, and forgot what it had tested before.
         seen.status.as_mut().unwrap().first = 16 * PAGE as u64;
         let facts = super::facts(&seen, now);

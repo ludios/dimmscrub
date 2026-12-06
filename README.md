@@ -123,7 +123,7 @@ Both need root, because the picture is made of physical frame numbers, which the
     Now      window 0xe000000: holding pattern 2 of 2 in its claimed frames; 0 s left
     Pass     1, started Sun 00:17 (20 s ago); 8 of 111 windows of 28 MiB visited
     Tested   220 MiB of 2.8 GiB (7.5%) so far in pass 1, at 38.7 GiB/h
-    Done     about Sun 00:22 (in 4 min) at this pass's pace so far
+    Ends     about Sun 00:22 (in 4 min) at this pass's pace so far
     Machine  idle when last watched: 0.0% of CPU time busy (idle below 5%)
     Flips    none since the scanner started
     █ ▓ ▒ tested: all of the cell, half or more, less   x not tested   ░ not reached yet   B flip since the scanner started
@@ -143,7 +143,7 @@ The map is physical RAM in address order, one memory block after another, withou
 - `x`: the pass got past the cell and couldn't claim any of its frames.
 - `░`: the pass hasn't reached the cell yet.
 
-"Done" extrapolates from the windows that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the test VM's pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
+"Ends" extrapolates from the windows that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the test VM's pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
 
 ## When it finds something
 
