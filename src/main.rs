@@ -1005,7 +1005,7 @@ impl Window {
     /// whose first frame is `first_frame`.
     #[cfg(test)]
     fn anonymous(first_frame: u64, bytes: usize) -> Window {
-        assert!(bytes > 0 && bytes % PAGE == 0, "window of {bytes} bytes");
+        assert!(bytes > 0 && bytes.is_multiple_of(PAGE), "window of {bytes} bytes");
         let protection = libc::PROT_READ | libc::PROT_WRITE;
         let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, protection, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
         assert_ne!(start, libc::MAP_FAILED, "mmap failed");
