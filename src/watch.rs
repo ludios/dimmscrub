@@ -5,7 +5,7 @@
 use std::fs;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -190,7 +190,7 @@ struct Seen {
     /// The frames of the window that the scanner's last scan began on.
     window: Coverage,
     /// The numbers of the passes that the scanner keeps records of (see `Status::records`), in
-    /// order.
+    /// order, without those whose records can't be read.
     passes: Vec<u32>,
     /// Those of them whose records tell of flips.
     flipped: Vec<u32>,
@@ -198,17 +198,28 @@ struct Seen {
     record: Option<Record>,
 }
 
-/// Whether the record of pass `number` in `directory` tells of flips. Only the flips' line is
-/// read, so that a viewer doesn't build the bitmap of every record every second.
-fn found_flips(directory: &Path, number: u32) -> bool {
-    let text = fs::read_to_string(directory.join(number.to_string())).unwrap_or_default();
-    let count = text.lines().find_map(|line| line.strip_prefix("flips "));
-    count.and_then(|count| count.parse::<usize>().ok()).is_some_and(|count| count > 0)
+/// The status in the record of pass `number` in `directory`; None if there isn't one that this
+/// version of dimmscrub can read, or it tells of another pass. The record is read only up to the
+/// frames that the pass tested, which can be long, so that a viewer can afford to read every
+/// record every second.
+fn recorded_status(directory: &Path, number: u32) -> Option<Status> {
+    let file = fs::File::open(directory.join(number.to_string())).ok()?;
+    let mut text = String::new();
+    for line in io::BufReader::new(file).lines() {
+        let line = line.ok()?;
+        if line.starts_with("tested ") {
+            break;
+        }
+        text += &line;
+        text.push('\n');
+    }
+    let status = Status::parse(&text)?;
+    (status.pass == number).then_some(status)
 }
 
 impl Seen {
-    /// What the scanner has published, the passes' records, and the machine's memory blocks,
-    /// with the record of pass `shown`, if that is given and there is one that can be read. Fails
+    /// What the scanner has published, which passes have records, and the machine's memory
+    /// blocks, with the record of pass `shown`, if that is given and there is one that can be read. Fails
     /// only where the status is there but can't be read or locked, or where the kernel doesn't
     /// tell of memory blocks, or of its host name. Whatever the scanner hasn't published is taken
     /// as empty.
@@ -224,6 +235,8 @@ impl Seen {
         // A scanner holds the lock for a moment after it publishes that it has stopped.
         let running = running && status.as_ref().is_some_and(|status| status.step != Step::Stopped);
         let frames = |file: &str| Coverage::from_bytes(&fs::read(file).unwrap_or_default());
+        let tested = frames(TESTED_FILE);
+        let window = frames(WINDOW_FILE);
         // Before the blocks, because its error names what a kernel without memory blocks lacks.
         let block_frames = block_size()? / PAGE as u64;
         let blocks: Vec<u64> = all_blocks()?.iter().map(|block| block.index).collect();
@@ -231,8 +244,16 @@ impl Seen {
         let mut flipped = Vec::new();
         let mut record = None;
         if let Some(directory) = status.as_ref().and_then(|status| status.records.as_deref()) {
-            passes = recorded_passes(directory);
-            flipped = passes.iter().copied().filter(|&number| found_flips(directory, number)).collect();
+            for number in recorded_passes(directory) {
+                // Left out, so that < and > go past it.
+                let Some(recorded) = recorded_status(directory, number) else {
+                    continue;
+                };
+                passes.push(number);
+                if recorded.flips > 0 {
+                    flipped.push(number);
+                }
+            }
             let end = blocks.last().map_or(0, |index| (index + 1) * block_frames);
             record = shown.and_then(|number| Record::load(directory, number, end));
         }
@@ -244,8 +265,8 @@ impl Seen {
             foreign: text.is_some() && status.is_none(),
             status,
             running,
-            tested: frames(TESTED_FILE),
-            window: frames(WINDOW_FILE),
+            tested,
+            window,
             passes,
             flipped,
             record,
@@ -862,6 +883,21 @@ mod tests {
         assert_eq!(keys(&seen, false, now).0, "q quits   < pass 2");
         let facts = super::facts(&seen, now);
         assert_eq!(facts.last().unwrap(), &("Flips", RED, "none in pass 3; other passes with flips: 1; see journalctl -u dimmscrub -p crit".to_string()));
+    }
+
+    #[test]
+    fn a_record_gives_its_status_without_its_frames() {
+        let directory = std::env::temp_dir().join(format!("dimmscrub-recorded-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let mut status = Status::new();
+        status.pass = 4;
+        status.flips = 2;
+        // Lines after the frames' aren't read.
+        fs::write(directory.join("4"), format!("{}tested 0-511\npass 9\n", status.to_text())).unwrap();
+        assert_eq!(recorded_status(&directory, 4).map(|recorded| recorded.to_text()), Some(status.to_text()));
+        fs::rename(directory.join("4"), directory.join("5")).unwrap();
+        assert_eq!(recorded_status(&directory, 5), None, "pass 5's file tells of pass 4");
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
