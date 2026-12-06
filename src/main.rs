@@ -802,8 +802,9 @@ impl BadPages {
     }
 }
 
-/// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM.
-fn evict_from_cache(start: *const u8, bytes: usize) {
+/// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM. The
+/// `bytes` at `start` must all be mapped.
+unsafe fn evict_from_cache(start: *const u8, bytes: usize) {
     // A non-temporal store isn't ordered before a later clflush of its line without a fence, and
     // a store that went to a cached line could otherwise stay in the cache.
     unsafe { std::arch::x86_64::_mm_mfence() };
@@ -1061,7 +1062,7 @@ impl Window {
             for index in words.clone() {
                 unsafe { store(start.add(index), pattern.word(index)) };
             }
-            evict_from_cache(unsafe { start.add(words.start) }.cast(), words.len() * WORD);
+            unsafe { evict_from_cache(start.add(words.start).cast(), words.len() * WORD) };
         });
     }
 
@@ -1093,7 +1094,7 @@ impl Window {
                     continue;
                 }
                 // The first read left the line in the cache.
-                evict_from_cache(pointer.cast(), WORD);
+                unsafe { evict_from_cache(pointer.cast(), WORD) };
                 let reread = unsafe { pointer.read_volatile() };
                 if reread != pattern.word(word) {
                     bad_pages.note(word * WORD / PAGE);
