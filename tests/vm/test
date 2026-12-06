@@ -285,7 +285,7 @@ test_busy() {
 # resting, unless the machine has booted since. Another boot's ID in the progress file stands for a
 # boot.
 test_progress() {
-    local next log window
+    local next log window scanned
     local state=/tmp/dimmscrub-test-state
     guest "rm -rf $state; mkdir $state"
     guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 > /dev/null 2>&1; true"
@@ -293,13 +293,16 @@ test_progress() {
     ((next > 0)) || fail "dimmscrub didn't scan a window in 10 s"
     next=$(printf '0x%x' "$next")
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
-    # With --hold 0 and --every 24, the windows are smaller (a pageblock) than the ones that the
-    # progress was saved with.
+    # With --hold 0 and --every 24, the windows are smaller than the ones that the progress was
+    # saved with, so the saved address can fall inside a window, which is then scanned from its
+    # start.
     log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
     grep -q "^<6>dimmscrub: continuing the current pass from $next\$" <<< "$log" || fail "the pass didn't continue from $next: $log"
-    [[ $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log" | head -n 1) == "$next" ]] || fail "window $next wasn't the first one scanned: $log"
-    for window in $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log"); do
-        ((window >= next)) || fail "window $window, below $next, was scanned again: $log"
+    window=$(window_of "$next" "$log")
+    [[ $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log" | head -n 1) == "$window" ]] ||
+        fail "window $window, which has $next in it, wasn't the first one scanned: $log"
+    for scanned in $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log"); do
+        ((scanned >= window)) || fail "window $scanned, below $window, was scanned again: $log"
     done
     grep -q "counted from $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")

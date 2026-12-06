@@ -679,11 +679,28 @@ fn windows(online: &[Block], block_bytes: u64, window_bytes: u64) -> Vec<u64> {
     windows
 }
 
-/// How many seconds a pass over `ram` bytes of RAM, in windows of `window_bytes` each, takes on a
-/// machine that stays idle: two holds of `hold` for each window, plus what claiming, writing
-/// twice and comparing twice all of RAM take at PACE, which doesn't depend on the window size.
+/// Seconds that each window waits on a machine that stays idle: two holds of `hold`, and, for a
+/// hold under a second, which is too short to tell whether the machine is idle, a watch of
+/// IDLE_SAMPLE before the window's turn.
+fn waits_per_window(hold: Duration) -> f64 {
+    let mut seconds = 2.0 * hold.as_secs_f64();
+    if hold < Duration::from_secs(1) {
+        seconds += IDLE_SAMPLE.as_secs_f64();
+    }
+    seconds
+}
+
+/// Seconds that claiming, writing twice and comparing twice `ram` bytes take at PACE.
+fn paced(ram: u64) -> f64 {
+    5.0 * ram as f64 / PACE
+}
+
+/// About how many seconds a pass over `ram` bytes of RAM, in windows of `window_bytes` each, takes
+/// on a machine that stays idle: `waits_per_window(hold)` for each window, plus `paced(ram)`,
+/// which doesn't depend on the window size. It counts `ram / window_bytes` windows, a few fewer
+/// than a pass visits where windows have parts of gaps.
 fn idle_pass(ram: u64, hold: Duration, window_bytes: u64) -> f64 {
-    ram as f64 / window_bytes as f64 * 2.0 * hold.as_secs_f64() + 5.0 * ram as f64 / PACE
+    ram as f64 / window_bytes as f64 * waits_per_window(hold) + paced(ram)
 }
 
 /// Bytes per window: the fewest whole pageblocks with which `idle_pass` takes at most half of
@@ -695,12 +712,13 @@ fn idle_pass(ram: u64, hold: Duration, window_bytes: u64) -> f64 {
 fn window_bytes(ram: u64, hold: Duration, every: Duration, max: u64, pageblock: u64) -> u64 {
     assert!(pageblock > 0, "pageblocks of 0 bytes");
     let largest = (max / pageblock).max(1) * pageblock;
-    // What half of `every` leaves for the holds, which take ram / window_bytes * 2 * hold.
-    let for_holds = every.as_secs_f64() / 2.0 - idle_pass(ram, Duration::ZERO, pageblock);
-    if for_holds <= 0.0 {
+    // What half of `every` leaves for the waits, which take
+    // ram / window_bytes * waits_per_window(hold).
+    let for_waits = every.as_secs_f64() / 2.0 - paced(ram);
+    if for_waits <= 0.0 {
         return largest;
     }
-    let smallest = ram as f64 * 2.0 * hold.as_secs_f64() / for_holds;
+    let smallest = ram as f64 * waits_per_window(hold) / for_waits;
     // The cast saturates.
     let pageblocks = (smallest / pageblock as f64).ceil() as u64;
     pageblocks.max(1).saturating_mul(pageblock).min(largest)
@@ -1826,8 +1844,11 @@ mod tests {
         // At most `max`, in whole pageblocks, but at least one pageblock.
         assert_eq!(window_bytes(ram, hold, every, 301 * MIB, 2 * MIB), 300 * MIB);
         assert_eq!(window_bytes(ram, hold, every, MIB, 2 * MIB), 2 * MIB);
-        assert_eq!(window_bytes(ram, Duration::ZERO, every, 512 * MIB, 2 * MIB), 2 * MIB, "holds that take no time");
-        // Claiming, writing and comparing 128 GiB take 1280 s at PACE: no window is large enough.
+        // A hold under a second adds a watch of IDLE_SAMPLE (60 s) to each window.
+        assert_eq!(window_bytes(ram, Duration::ZERO, every, 512 * MIB, 2 * MIB), 426 * MIB);
+        assert_eq!(window_bytes(ram, Duration::from_millis(500), every, 512 * MIB, 2 * MIB), 432 * MIB);
+        // Claiming, writing and comparing 128 GiB take 1280 s at PACE, so a window can't be large
+        // enough.
         for every in [Duration::ZERO, Duration::from_secs(2560)] {
             assert_eq!(window_bytes(ram, hold, every, 512 * MIB, 2 * MIB), 512 * MIB, "{every:?}");
         }
