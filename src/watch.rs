@@ -287,18 +287,18 @@ impl Seen {
         self.running && self.record.is_none()
     }
 
-    /// The latest pass before the one drawn that has a record; None if there isn't one.
-    fn earlier(&self) -> Option<u32> {
-        let drawn = self.pass()?.0.pass;
+    /// The latest pass that has a record before pass `shown` (None for the scanner's current
+    /// pass); None if there isn't one.
+    fn earlier(&self, shown: Option<u32>) -> Option<u32> {
+        let drawn = shown.or(self.status.as_ref().map(|status| status.pass))?;
         self.passes.iter().rev().copied().find(|&number| number < drawn)
     }
 
-    /// The record to draw after `record`: that of the next pass that has one, before the
+    /// The pass to draw after pass `shown`: the next that has a record, if that is before the
     /// scanner's current pass; None for the current pass.
-    fn later(&self) -> Option<u32> {
-        let drawn = self.record.as_ref()?.status.pass;
+    fn later(&self, shown: u32) -> Option<u32> {
         let current = self.status.as_ref()?.pass;
-        self.passes.iter().copied().find(|&number| drawn < number && number < current)
+        self.passes.iter().copied().find(|&number| shown < number && number < current)
     }
 }
 
@@ -649,17 +649,19 @@ extern "C" fn on_resize(_signal: libc::c_int) {}
 /// `Seen::later`).
 fn keys(seen: &Seen, asked: bool, now: SystemTime) -> (String, bool) {
     let mut text = "q quits".to_string();
-    if let Some(earlier) = seen.earlier() {
-        text += &format!("   < pass {earlier}");
-    }
-    if seen.record.is_some() && let Some(status) = &seen.status {
-        text += &format!("   > pass {}", seen.later().unwrap_or(status.pass));
-    }
+    // Before < and >, so that a narrow terminal cuts them off rather than this.
     let resting = seen.running && seen.status.as_ref().is_some_and(|status| status.step == Step::Resting && status.until.is_some_and(|until| until > now));
     if resting && asked {
         text += "   the scanner has been asked to start the next pass now";
     } else if resting {
         text += "   r starts the next pass now";
+    }
+    let shown = seen.record.as_ref().map(|record| record.status.pass);
+    if let Some(earlier) = seen.earlier(shown) {
+        text += &format!("   < pass {earlier}");
+    }
+    if let Some(shown) = shown && let Some(status) = &seen.status {
+        text += &format!("   > pass {}", seen.later(shown).unwrap_or(status.pass));
     }
     (text, resting && !asked)
 }
@@ -711,10 +713,13 @@ pub fn watch() -> io::Result<()> {
             Ok(count) => count,
         };
         let pressed = &pressed[..count];
-        if pressed.contains(&b'<') && let Some(earlier) = seen.earlier() {
-            shown = Some(earlier);
-        } else if pressed.contains(&b'>') && seen.record.is_some() {
-            shown = seen.later();
+        // Each in turn, so that keys pressed quickly all count.
+        for &key in pressed {
+            if key == b'<' && let Some(earlier) = seen.earlier(shown) {
+                shown = Some(earlier);
+            } else if key == b'>' && let Some(number) = shown {
+                shown = seen.later(number);
+            }
         }
         // Before q, which may come in the same read.
         if may_ask && pressed.contains(&b'r') {
@@ -877,6 +882,8 @@ mod tests {
         assert_eq!(keys(&seen, false, now).0, "q quits   < pass 1   > pass 3");
         seen.record.as_mut().unwrap().status.pass = 1;
         assert_eq!(keys(&seen, false, now).0, "q quits   > pass 2");
+        assert_eq!([seen.earlier(None), seen.earlier(Some(2)), seen.earlier(Some(1))], [Some(2), Some(1), None]);
+        assert_eq!([seen.later(1), seen.later(2)], [Some(2), None]);
         // The current pass, which hasn't any flips of its own.
         seen.record = None;
         seen.status.as_mut().unwrap().flips = 0;
