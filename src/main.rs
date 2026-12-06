@@ -1721,25 +1721,36 @@ impl Scanner<'_> {
         {
             number = latest;
             if let Some(record) = Record::load(&directory, latest) {
-                continuing = !record.ended();
-                if continuing {
+                if record.ended() {
+                    // A stop between the pass's last record and its last progress leaves the
+                    // progress to be finished as the pass's end would have finished it.
+                    if progress.next > 0 {
+                        progress.started = record.status.since.max(progress.started + self.config.every);
+                        progress.next = 0;
+                    }
+                    // Viewers see the pass as it was when it ended, until the next one begins.
+                    self.status = Status { load: None, records: Some(directory), ..record.status };
+                    self.coverage = record.tested;
+                } else if progress.next > 0 {
+                    continuing = true;
+                    // A window that the progress counts as done, and the record lacks (because
+                    // its save failed), is scanned again.
+                    progress.next = progress.next.min(record.status.next);
                     // `pass` sets the rest as it continues the pass.
                     self.status.pass           = latest;
                     self.status.started        = record.status.started;
                     self.status.flips          = record.status.flips;
                     self.status.flip_addresses = record.status.flip_addresses;
-                } else {
-                    // Viewers see the pass as it was when it ended, until the next one begins.
-                    self.status = Status { load: None, records: Some(directory), ..record.status };
+                    self.coverage              = record.tested;
                 }
-                self.coverage = record.tested;
             }
         }
         // A pass in progress without a record, such as one that a dimmscrub which kept none began,
-        // gives way to a new pass, whose record will tell all that it tested.
+        // gives way to a new pass, which starts now, so that its record tells all that it tested.
         if progress.next > 0 && !continuing {
-            log(INFO, "starting a new pass, as the one in progress has no record");
+            log(INFO, "starting a new pass, as the pass in progress doesn't have a record");
             progress.next = 0;
+            progress.started = SystemTime::now();
         }
         let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
         let now = SystemTime::now();
