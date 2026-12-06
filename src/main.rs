@@ -1621,8 +1621,8 @@ fn parse_args() -> Config {
 fn lock() -> io::Result<fs::File> {
     // Whoever can open the file can lock it, and so keep dimmscrub from starting.
     let file = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(LOCK_FILE)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
+    if let Err(error) = file.try_lock() {
+        let error = io::Error::from(error);
         return Err(io::Error::new(error.kind(), format!("{LOCK_FILE}: {error}; is another dimmscrub running?")));
     }
     Ok(file)
