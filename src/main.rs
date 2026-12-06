@@ -688,19 +688,24 @@ impl Record {
     }
 
     /// The record of pass `number` in `directory`; None if there isn't one that this version of
-    /// dimmscrub can read, and that tells only of frames below `frames`.
+    /// dimmscrub can read, that tells of that pass, and only of frames below `frames`.
     fn load(directory: &Path, number: u32, frames: u64) -> Option<Record> {
-        Record::parse(&fs::read_to_string(directory.join(number.to_string())).ok()?, frames)
+        let record = Record::parse(&fs::read_to_string(directory.join(number.to_string())).ok()?, frames)?;
+        (record.status.pass == number).then_some(record)
     }
 }
 
 /// The numbers of the passes whose records `directory` has, in order; none if it can't be read.
 fn recorded_passes(directory: &Path) -> Vec<u32> {
-    let mut numbers: Vec<u32> = fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .collect();
+    let mut numbers = Vec::new();
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.parse::<u32>().ok());
+        // Only a name such as `Scanner::save_record` gives, so that "05" or "+5" isn't pass 5.
+        if let Some(number) = number && name.to_str() == Some(&number.to_string()) {
+            numbers.push(number);
+        }
+    }
     numbers.sort_unstable();
     numbers
 }
@@ -2273,6 +2278,22 @@ mod tests {
         assert_eq!(Record::text(&status, &Coverage::default()), status.to_text());
         assert_eq!(Record::parse(&status.to_text(), 0).unwrap().tested.frames(), 0);
         assert!(Record::parse(&format!("{}tested 5\n", status.to_text()), 1024).is_none());
+    }
+
+    #[test]
+    fn a_record_is_found_by_its_pass_number() {
+        let directory = std::env::temp_dir().join(format!("dimmscrub-records-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let mut status = Status::new();
+        status.pass = 3;
+        for name in ["3", "12", "05", "+7", "x", "12.new"] {
+            fs::write(directory.join(name), Record::text(&status, &Coverage::default())).unwrap();
+        }
+        assert_eq!(recorded_passes(&directory), [3, 12]);
+        assert!(Record::load(&directory, 3, 0).is_some());
+        assert!(Record::load(&directory, 12, 0).is_none(), "pass 12's file tells of pass 3");
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(recorded_passes(&directory).is_empty());
     }
 
     #[test]
