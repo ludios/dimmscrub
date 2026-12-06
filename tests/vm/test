@@ -300,8 +300,8 @@ test_busy() {
 
 # A restart continues the pass where it stopped, even after a boot, and keeps what the pass tested.
 # After a pass, a restart keeps resting, and shows the pass that ended, unless the machine has
-# booted since. Passes are numbered across restarts. Another boot's ID in the progress file stands
-# for a boot.
+# booted since. Passes are numbered across restarts, and < in `dimmscrub watch` goes to an earlier
+# one. Another boot's ID in the progress file stands for a boot.
 test_progress() {
     local next log window scanned
     local state=/tmp/dimmscrub-test-state
@@ -334,10 +334,12 @@ test_progress() {
     # idle watch, and one pageblock is enough.
     grep -qE '^<6>dimmscrub: windows of 2 MiB; a pass takes about [0-9]+ s on ' <<< "$log" ||
         fail "the windows aren't one pageblock, or the estimate isn't one of seconds: $log"
+    # So that the map shows only what the restart publishes.
+    guest "rm /run/dimmscrub.tested"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
     log=$(guest "$binary status")
-    grep -qE '^Pass +2, ' <<< "$log" && grep -qE '^ +0x[0-9a-f]+ .*[█▓▒]' <<< "$log" || fail "status didn't show pass 2 after a restart: $log"
+    grep -qE '^Pass +2, ' <<< "$log" && grep -qE '^ +0x[0-9a-f]+ .*(█|▓|▒)' <<< "$log" || fail "status didn't show pass 2 after a restart: $log"
     [[ $(guest "ls $state/passes | tr '\n' ' '") == '1 2 ' ]] || fail "the state directory doesn't have a record of passes 1 and 2: $(guest "ls -l $state/passes")"
     log=$(guest "(sleep 2; printf '<'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null")
     [[ $log == *'pass 1, from its record'*'> pass 2'* ]] || fail "< in watch didn't go to pass 1: $log"
