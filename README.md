@@ -54,6 +54,8 @@ dimmscrub hasn't been run on a machine with several [NUMA nodes](https://docs.ke
 
 ## Running
 
+Building dimmscrub takes Rust 1.89 or later (Debian 13's rustc 1.85 is too old):
+
     cargo build --release
     install -m 755 target/release/dimmscrub /usr/local/bin/
     install -m 644 docs/dimmscrub.service /etc/systemd/system/
