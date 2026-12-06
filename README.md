@@ -17,7 +17,8 @@ dimmscrub goes through RAM one window at a time: a stretch of physical addresses
 1. Claim the window's frames, a pageblock (2 MiB) at a time. The kernel moves other programs' pages, and cached pages of files, out of the pageblock. It refuses a pageblock in which something can't be moved, and dimmscrub leaves that one out.
 2. Map the claimed frames.
 3. For a pattern (a hash of each word's position, seeded anew in each pass) and then for its
-   complement: write, `clflush`, wait `--hold` seconds, compare.
+   complement: write, `clflush`, wait `--hold` seconds, compare (see "Its patterns, compared
+   with MemTest86's").
 4. Give the frames back.
 
 The claimed frames are dimmscrub's alone, and stay where they are, until it gives them back; if dimmscrub is killed, the kernel takes them back.
@@ -183,8 +184,38 @@ Flips that recur at one address point at a bad cell. Single flips scattered over
 addresses point at unstable settings (timings, voltage, temperature), which retiring frames
 doesn't fix.
 
-The kernel parameter `memtest=N` (with `CONFIG_MEMTEST`) makes the kernel test free memory at
-boot in N passes, each with another pattern, and reserve what fails.
+## Its patterns, compared with MemTest86's
+
+Each scan of a window writes two patterns, one after the other. The first gives each 64-bit word a hash (splitmix64) of the word's position in the window and of a seed that changes in every pass; the second is the complement of the first. dimmscrub writes a pattern with non-temporal stores, flushes it from the CPU's caches with `clflush`, waits `--hold` seconds, and then reads every word once. A word that reads wrong is flushed and read again (see "When it finds something").
+
+The patterns are made this way because software can't choose the charge that a cell holds. The memory controller XORs the data with a keystream that depends on the address (data scrambling), and a DRAM chip stores a 1 as a charged cell in some places and as an empty cell in others (true cells and anti cells), so 0xAA in every byte doesn't put a checkerboard of charge in the chips. But both preserve complements: where a pattern leaves a cell charged, its complement leaves the cell empty. So the two patterns together put both values in every cell, and find every stuck bit. Because each word's value depends on its position, two addresses in a window that the hardware wrongly sends to the same cell get different values, and the second write to the cell shows up as a wrong word at the first address. The new seed of each pass puts new values around every cell.
+
+MemTest86 (from PassMark) and Memtest86+ (open source) both descend from the original memtest86. They boot in place of an operating system and test nearly all of RAM:
+
+| | MemTest86, Memtest86+ | dimmscrub |
+|---|---|---|
+| Patterns | about a dozen tests: address tests (walking ones, each word's own address), moving inversions (ones and zeros, 8-bit, 32-bit, random), random sequences, modulo 20, block moves, bit fade, and row hammer (off by default in Memtest86+) | one hash of each word's position, and its complement |
+| Order of reads and writes | moving inversions read, check and write every word going up through memory, and then going down, as a march test does | one write and one read of each word for each pattern |
+| Time between a word's write and its read | minutes in the bit fade test; in the other tests, as long as a sweep through memory takes | `--hold` (30 s) |
+| Load | as fast as the CPU can write and read | 512 MiB/s, while the machine is idle where it can (see "When it scans") |
+| RAM tested | nearly all of it | the pageblocks that the kernel can empty (see "How it reaches RAM it does not own") |
+| When | once, while the machine does nothing else | a pass at most once every 11 hours (`--every`), day and night, for as long as the machine runs |
+
+How much the choice of patterns matters depends on the fault:
+
+- A stuck bit, or a row, column or chip that fails as a whole, is found by any pattern followed by its complement. Such hard faults dominate the errors seen in the field: in a study of DRAM errors in several large fleets of computers ([Hwang et al., ASPLOS 2012](https://www.cs.toronto.edu/~bianca/papers/ASPLOS2012.pdf)), as many as 95% of the errors in some systems came from them.
+- A weak cell that loses its charge sooner when the cells around it hold certain values is found only by some patterns. Which ones depends on how the chip lays out cells and data, which software doesn't know. In a study of 248 DDR3 chips ([Liu et al., ISCA 2013](https://users.ece.cmu.edu/~omutlu/pub/dram-retention-time-characterization_isca13.pdf)), no single pattern found all of the weak cells in any chip, and testing with only all 0s and all 1s would have missed about 90% of them in one family of chips. Repeating a fixed pattern found few new weak cells, while patterns that changed in every round kept finding more, and the authors point out that random patterns, unlike fixed ones, don't depend on how a chip maps data. Each of dimmscrub's passes is a round with new random-looking values, and dimmscrub can run hundreds of passes a year. That study let cells go seconds without a refresh, though. In a running machine, every cell is refreshed every 64 ms on DDR4 and every 32 ms on DDR5 (twice as often when hot), so a cell has to be much weaker before any test sees it fail. The hold doesn't keep a cell from being refreshed: it gives a cell that weakens only now and then (variable retention time, which the study found to be common) hundreds of refreshes in which to fail.
+- Errors caused by settings that are too tight (XMP/EXPO timings, voltage) depend much more on load and heat than on the patterns (see "What it can't find").
+
+What MemTest86 and Memtest86+ test and dimmscrub doesn't:
+
+- A march test, such as moving inversions, orders its reads and writes to find a cell that can't change in one direction (from 0 to 1, or from 1 to 0), and a cell that changes when a neighbour is written. In each of dimmscrub's scans, the second write changes every cell's value. The first write changes about half of the cells, which the second write then changes back, so these cells change in both directions; new seeds cover the other cells in later passes. dimmscrub doesn't try to reach a cell's neighbours in a particular order: the CPU's caches and the memory controller reorder writes, the controller spreads consecutive addresses over channels and banks, and scrambling changes the data, so the order of addresses in a program says little about the order in which cells change.
+- dimmscrub fills only one window at a time, so its patterns don't reveal two addresses in different windows that the hardware sends to the same cell; their address tests do. Such a fault tends to crash a machine soon anyway.
+- dimmscrub doesn't hammer rows: on a running machine, the rows next to a hammered row can hold the kernel's or other programs' data, which a flip would corrupt.
+
+Neither dimmscrub nor MemTest86 finds a weak cell that the on-die ECC of DDR5 corrects (see "What it can't find"). For new RAM, and after a change to memory settings, MemTest86 or Memtest86+ is the better test; dimmscrub keeps testing afterwards, while the machine is in use.
+
+The kernel parameter `memtest=N` (with `CONFIG_MEMTEST`) makes the kernel test free memory at boot in N passes, each with another pattern, and reserve what fails.
 
 ## On a machine with ECC
 
