@@ -151,6 +151,7 @@ test_sigkill() {
         sed -n 's/^next //p' /run/dimmscrub.status
         kill -KILL \$pid; wait \$pid
         exit \$status") || fail "window.py failed"
+    [[ -n $window ]] || fail "the status didn't say which window the killed dimmscrub had"
     window=$(printf '0x%x' "$window")
     log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1")
     grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of " <<< "$log" || fail "window $window, whose frames a killed dimmscrub held, wasn't tested: $log"

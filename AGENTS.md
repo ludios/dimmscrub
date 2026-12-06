@@ -156,7 +156,7 @@ When changing the flags or the requirements, update README.md, and also `docs/di
 
 The code isn't formatted by rustfmt (some lines are longer than 100 columns); don't run `cargo fmt`, which would rewrite much of the file.
 
-Running the program for real requires root and a kernel with the ramclaim driver (see `ai-notes/How the ramclaim driver is developed and tested.md`), and takes RAM from other programs a memory block at a time, so don't run it on this machine; run it in the VM, where you are root:
+Running the program for real requires root and a kernel with the ramclaim driver (see `ai-notes/How the ramclaim driver is developed and tested.md`), and takes RAM from other programs a window (up to 512 MiB) at a time, so don't run it on this machine; run it in the VM, where you are root:
 
 	rejoin sh -c 'cargo build && tests/vm/vm up'
 	tests/vm/vm ssh /dimmscrub/target/debug/dimmscrub --passes 1 --hold 0 --within 0
