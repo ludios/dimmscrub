@@ -107,24 +107,24 @@ tenth during the wait.
 
 While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once (as `touch /run/dimmscrub.rescan` does).
 
-Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 20 s into a pass with `--hold 1 --within 0`:
+Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 20 s into a pass with `--hold 1 --every 0 --within 0` (with `--every 0`, the windows are as large as `--max-window` allows):
 
     dimmscrub on dimmscrub-vm
     24 memory blocks of 128 MiB; each cell is 8 MiB of physical RAM
-              0x0 ▓█▓█████████████████████████████████████████████████████████████
-       0x20000000 ████████████████████████████████HHHHHHHHHHHHHHHH░░░░░░░░░░░░░░░░
+              0x0 ▓█▓█████████████████████████HHHH░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+       0x20000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
        0x40000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
        0x60000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
       0x100000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
       0x120000000 ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
-    Now      block 6 at 0x30000000: holding pattern 1 of 2 in its claimed frames; 1 s left
-    Pass     1, started Sat 20:45 (20 s ago); 6 of 24 blocks visited
-    Tested   764 MiB of 2.8 GiB (26%) so far in pass 1, at 134.2 GiB/h
-    Done     about Sat 20:46 (in 60 s) at this pass's pace so far
+    Now      window 0xe000000: holding pattern 2 of 2 in its claimed frames; 0 s left
+    Pass     1, started Sun 00:17 (20 s ago); 8 of 111 windows of 28 MiB visited
+    Tested   220 MiB of 2.8 GiB (7.5%) so far in pass 1, at 38.7 GiB/h
+    Done     about Sun 00:22 (in 4 min) at this pass's pace so far
     Machine  idle when last watched: 0.0% of CPU time busy (idle below 5%)
     Flips    none since the scanner started
-    █ ▓ ▒ tested: all of the cell, half or more, less   x not tested   ░ not reached yet   B flip
-    W being written   H held   R being compared   w h r the same, in under half of the cell   : the block in turn
+    █ ▓ ▒ tested: all of the cell, half or more, less   x not tested   ░ not reached yet   B flip since the scanner started
+    W being written   H held   R being compared   w h r the same, in under half of the cell   : the window in turn
 
 Between passes, the picture is of the pass that ended: "Now" says when the next one starts, "Pass" when the last one finished and how long it took, and "Tested" how much of RAM it tested.
 
