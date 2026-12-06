@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Bytes per page, which on x86-64 is always 4 KiB.
 const PAGE: usize = 4096;
 const WORD: usize = 8;
 const CACHE_LINE: usize = 64;
@@ -1636,14 +1637,9 @@ fn progress_file() -> Option<PathBuf> {
     Some(Path::new(first).join("progress"))
 }
 
-/// Check what dimmscrub needs from the kernel: 4 KiB pages, the memory blocks' sysfs, and the
-/// ramclaim driver.
+/// Check what dimmscrub needs from the kernel: the memory blocks' sysfs, and the ramclaim driver.
 /// Returns the bytes per memory block and the bytes per pageblock, in that order.
 fn check() -> io::Result<(u64, u64)> {
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page != PAGE as libc::c_long {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but dimmscrub supports only 4 KiB pages")));
-    }
     let block_bytes = block_size()?;
     if block_bytes == 0 {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "the kernel says that memory blocks have 0 bytes"));
