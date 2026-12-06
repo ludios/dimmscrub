@@ -31,7 +31,8 @@ in
       # after any other failure, which a later start may get past (its log says why).
       RestartPreventExitStatus = "1 2";
       RestartSec = "5min";
-      # Gives dimmscrub /var/lib/dimmscrub, to keep the current pass's progress across restarts.
+      # Gives dimmscrub /var/lib/dimmscrub, to keep the current pass's progress, and a record of
+      # each of the last passes, across restarts.
       StateDirectory = "dimmscrub";
     };
   };

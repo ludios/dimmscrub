@@ -1834,7 +1834,8 @@ fn usage() -> ! {
         "usage: dimmscrub [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
          [--idle-cpu PERCENT] [--max-pressure PERCENT] [--max-window MIB] [--inject]\n       \
          dimmscrub watch     show what a running dimmscrub is doing, until q is pressed; while it rests\n                           \
-         between passes, r starts the next pass\n       \
+         between passes, r starts the next pass; < and > go to an earlier or a later\n                           \
+         pass, from its record\n       \
          dimmscrub status    print that once"
     );
     std::process::exit(2);
