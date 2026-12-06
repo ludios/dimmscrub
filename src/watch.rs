@@ -145,7 +145,13 @@ fn clock(time: SystemTime) -> String {
 
 /// Whether a process with the ID `pid` exists.
 fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 isn't sent; the kernel only says whether we could send one, and it refuses us
+    // (EPERM) only for a process that exists. Unlike a look in /proc, this doesn't depend on how
+    // /proc is mounted, or for which PID namespace.
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 /// What there is to draw.
