@@ -1,4 +1,4 @@
-dimmscrub claims frames through the ramclaim driver, which isn't in mainline: it is on branch `prime` of ~/code/system/linux (github.com/ludios/linux), as the commits on top of the stable tag, with `Documentation/misc-devices/ramclaim.rst` and selftests in `tools/testing/selftests/ramclaim/`. See "How the ramclaim driver is developed and tested.md". Checked against Linux 6.18.66 source, 2026-12-05.
+dimmscrub claims frames through the ramclaim driver, which isn't in mainline: it is on branch `prime` of ~/code/system/linux (github.com/ludios/linux), among the commits on top of the stable tag (`prime` has other commits too), with `Documentation/misc-devices/ramclaim.rst` and selftests in `tools/testing/selftests/ramclaim/`. See "How the ramclaim driver is developed and tested.md". Checked against Linux 6.18.66 source, 2026-12-05.
 
 What the driver gives, and its limits:
 
