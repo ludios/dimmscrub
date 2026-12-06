@@ -4,9 +4,9 @@ Background scanner that tests physical RAM on Linux and reports bits that unexpe
 
 (Where ECC works, the memory controller corrects a wrong bit on its way to dimmscrub, so dimmscrub's own log rarely shows a flip; "On a machine with ECC" says where to look instead.)
 
-`dimmscrub watch` on a machine with 64 GiB of RAM, 4.9 hours into a pass (see "Watching"):
+`dimmscrub watch` on a real machine, 4.9 hours into a pass (see [Watching](#watching)):
 
-![dimmscrub watch: a map of physical RAM, mostly green where tested, with the window being held in cyan](docs/watch.png)
+![A map of physical RAM in rows of cells: green where this pass has tested the RAM, x where it couldn't, dark where it hasn't reached the RAM yet, and cyan H where it holds a pattern in the RAM now. Below the map: 45.1 GiB of 60.5 GiB tested so far, and no flips.](docs/watch.png)
 
 ## How it reaches RAM it does not own
 
