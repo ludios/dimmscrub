@@ -725,13 +725,15 @@ fn window_bytes(ram: u64, hold: Duration, every: Duration, max: u64, pageblock: 
 }
 
 /// What a scan writes into each 64-bit word of a window: a hash of the word's position, so that
-/// two addresses decoding to one cell disagree, or the complement of that hash.
+/// two addresses decoding to the same cells mostly disagree, or the complement of that hash.
 /// Memory controllers scramble data on its way to the DIMM, so a pattern written here doesn't
 /// put a known layout of charge in the cells. But scrambling XORs, so a pattern and its
-/// complement still put both values in every cell.
+/// complement still put both values in every cell. Memory encryption (Intel TME, AMD SME)
+/// doesn't preserve complements: there, a scan puts both values in a given cell only half the
+/// time, and later passes, with new seeds, make up for it.
 #[derive(Clone, Copy, Debug)]
 struct Pattern {
-    /// Changes every word's hash, so that each cell and its neighbours hold new data.
+    /// Changes every word's hash, so that cells and their neighbours get new data.
     seed: u64,
     inverted: bool,
 }

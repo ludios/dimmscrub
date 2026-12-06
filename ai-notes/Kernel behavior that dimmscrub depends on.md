@@ -15,7 +15,7 @@ What the driver gives, and its limits:
 
 About RAM itself:
 
-- Memory controllers XOR data with an address-dependent keystream, so 0xAA/0x55 don't make a checkerboard of charge; a pattern and its complement still put both values in every cell.
+- Memory controllers XOR data with an address-dependent keystream, so 0xAA/0x55 don't make a checkerboard of charge; a pattern and its complement still put both values in every cell. Memory encryption (Intel TME, AMD SME/TSME) doesn't preserve complements: a scan then puts both values in a given cell only half the time.
 - DDR5 on-die ECC corrects one bit per 128-bit word inside the chip, so one weak cell stays invisible to software.
 - With working ECC between DIMM and memory controller, the controller corrects a single wrong bit during dimmscrub's read, so dimmscrub reads the right value and doesn't report a flip; that read is what makes the kernel record the error. EDAC counts it (`/sys/devices/system/edac/mc/mc*/ce_count`), with one exception: on Intel with CONFIG_RAS_CEC, `cec_notifier()` takes each page's first corrected error (it sets `MCE_HANDLED_CEC`, and `skx_mce_check_error()` then returns early), and soft-offlines the page at the second (`action_threshold = 2` in `cec_init()`). AMD Zen is spared: `amd_mce_usable_address()` is false for a corrected error, so the collector skips it. dimmscrub doesn't read any of these records.
 - Untested: an uncorrectable error under dimmscrub's read should arrive as SIGBUS, which dimmscrub doesn't handle, so dimmscrub dies. The kernel marks the frame poisoned, and the driver then doesn't free it with the window's other frames.
