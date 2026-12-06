@@ -502,8 +502,8 @@ struct Status {
     counted_frames: u64,
     /// Bytes per window.
     window_bytes: u64,
-    /// The physical address from which this process visits windows in that pass: above 0 if a
-    /// restart continued it.
+    /// The physical address from which the process that is at the pass (or ended it) visits
+    /// windows: above 0 if a restart continued the pass.
     first: u64,
     /// The physical address of the window that the pass is at; it has visited every window below.
     next: u64,
@@ -651,63 +651,6 @@ impl Status {
         self.until = until;
         self.publish();
     }
-}
-
-/// What a pass did: the status that the scanner published last while at the pass, and the frames
-/// that the pass tested. The state directory keeps one for each of the latest PASSES_KEPT passes,
-/// as `Status::records` / the pass's number, for viewers, and so that a restart can continue the
-/// pass.
-struct Record {
-    status: Status,
-    tested: Coverage,
-}
-
-impl Record {
-    /// The text of the record of `status` and `tested`: the lines of `status` (see
-    /// `Status::to_text`), then, unless `tested` is empty, "tested", a space, and its ranges (see
-    /// `Coverage::to_ranges`).
-    fn text(status: &Status, tested: &Coverage) -> String {
-        let mut text = status.to_text();
-        let ranges = tested.to_ranges();
-        if !ranges.is_empty() {
-            text += &format!("tested {ranges}\n");
-        }
-        text
-    }
-
-    /// The record that `Record::text` gave as `text`; None if `text` is anything else, or tells
-    /// of a frame from `frames` on (frames that the machine doesn't have).
-    fn parse(text: &str, frames: u64) -> Option<Record> {
-        let ranges = text.lines().find_map(|line| line.strip_prefix("tested ")).unwrap_or("");
-        Some(Record { status: Status::parse(text)?, tested: Coverage::from_ranges(ranges, frames)? })
-    }
-
-    /// Whether the pass ended. A scanner that stops in the middle of a pass leaves it to a restart.
-    fn ended(&self) -> bool {
-        self.status.step == Step::Resting
-    }
-
-    /// The record of pass `number` in `directory`; None if there isn't one that this version of
-    /// dimmscrub can read, that tells of that pass, and only of frames below `frames`.
-    fn load(directory: &Path, number: u32, frames: u64) -> Option<Record> {
-        let record = Record::parse(&fs::read_to_string(directory.join(number.to_string())).ok()?, frames)?;
-        (record.status.pass == number).then_some(record)
-    }
-}
-
-/// The numbers of the passes whose records `directory` has, in order; none if it can't be read.
-fn recorded_passes(directory: &Path) -> Vec<u32> {
-    let mut numbers = Vec::new();
-    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let number = name.to_str().and_then(|name| name.parse::<u32>().ok());
-        // Only a name such as `Scanner::save_record` gives, so that "05" or "+5" isn't pass 5.
-        if let Some(number) = number && name.to_str() == Some(&number.to_string()) {
-            numbers.push(number);
-        }
-    }
-    numbers.sort_unstable();
-    numbers
 }
 
 /// One hot-pluggable unit of physical RAM: /sys/devices/system/memory/memory<index>.
@@ -1353,7 +1296,7 @@ fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &
 }
 
 /// Which physical frames have been through a complete scan.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Coverage {
     /// One bit per frame number.
     bits: Vec<u64>,
@@ -1397,7 +1340,14 @@ impl Coverage {
 
     /// How many of `frames` are marked.
     fn count(&self, frames: Range<u64>) -> u64 {
-        masks(frames).map_while(|(slot, mask)| Some(u64::from((self.bits.get(slot)? & mask).count_ones()))).sum()
+        let mut count = 0;
+        for (slot, mask) in masks(frames) {
+            let Some(&bits) = self.bits.get(slot) else {
+                break;
+            };
+            count += u64::from((bits & mask).count_ones());
+        }
+        count
     }
 
     /// The first frame from `frame` on that is marked if `marked`, or unmarked if not. Frames past
@@ -1464,6 +1414,63 @@ impl FromIterator<u64> for Coverage {
         }
         coverage
     }
+}
+
+/// What a pass did: the scanner's status at the pass when it was saved (after a window, or when
+/// the pass ended), and the frames that the pass tested. The state directory keeps one for each of the latest PASSES_KEPT passes,
+/// as `Status::records` / the pass's number, for viewers, and so that a restart can continue the
+/// pass.
+struct Record {
+    status: Status,
+    tested: Coverage,
+}
+
+impl Record {
+    /// The text of the record of `status` and `tested`: the lines of `status` (see
+    /// `Status::to_text`), then, unless `tested` is empty, "tested", a space, and its ranges (see
+    /// `Coverage::to_ranges`).
+    fn text(status: &Status, tested: &Coverage) -> String {
+        let mut text = status.to_text();
+        let ranges = tested.to_ranges();
+        if !ranges.is_empty() {
+            text += &format!("tested {ranges}\n");
+        }
+        text
+    }
+
+    /// The record that `Record::text` gave as `text`; None if `text` is anything else, or tells
+    /// of a frame from `frames` on (frames that the machine doesn't have).
+    fn parse(text: &str, frames: u64) -> Option<Record> {
+        let ranges = text.lines().find_map(|line| line.strip_prefix("tested ")).unwrap_or("");
+        Some(Record { status: Status::parse(text)?, tested: Coverage::from_ranges(ranges, frames)? })
+    }
+
+    /// Whether the pass ended. A scanner that stops in the middle of a pass leaves it to a restart.
+    fn ended(&self) -> bool {
+        self.status.step == Step::Resting
+    }
+
+    /// The record of pass `number` in `directory`; None if there isn't one that this version of
+    /// dimmscrub can read, that tells of that pass, and only of frames below `frames`.
+    fn load(directory: &Path, number: u32, frames: u64) -> Option<Record> {
+        let record = Record::parse(&fs::read_to_string(directory.join(number.to_string())).ok()?, frames)?;
+        (record.status.pass == number).then_some(record)
+    }
+}
+
+/// The numbers of the passes whose records `directory` has, in order; none if it can't be read.
+fn recorded_passes(directory: &Path) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.parse::<u32>().ok());
+        // Only a name such as `Scanner::save_record` gives, so that "05" or "+5" isn't pass 5.
+        if let Some(number) = number && name.to_str() == Some(&number.to_string()) {
+            numbers.push(number);
+        }
+    }
+    numbers.sort_unstable();
+    numbers
 }
 
 /// The walk over all windows, and what it has learned so far.
@@ -1586,26 +1593,27 @@ impl Scanner<'_> {
         }
     }
 
-    /// Keep the record of the current pass (see `Record`), if we keep records. A failure is only
-    /// logged: after a restart, the pass then lacks what it found since the last record.
+    /// Keep the record of the current pass (see `Record`) in `directory`.
+    fn try_save_record(&self, directory: &Path) -> io::Result<()> {
+        fs::create_dir_all(directory)?;
+        replace(&directory.join(self.status.pass.to_string()), Record::text(&self.status, &self.coverage).as_bytes(), false)?;
+        Ok(())
+    }
+
+    /// Keep the record of the current pass, if we keep records. A failure is only logged: after a
+    /// restart, the pass then lacks what it found since its last record.
     fn save_record(&self) {
-        let Some(directory) = &self.status.records else {
-            return;
-        };
-        let file = directory.join(self.status.pass.to_string());
-        let saved = fs::create_dir_all(directory).and_then(|()| replace(&file, Record::text(&self.status, &self.coverage).as_bytes(), false));
-        if let Err(error) = saved {
-            log(WARNING, &format!("{}: record not saved: {error}", file.display()));
+        if let Some(directory) = &self.status.records
+            && let Err(error) = self.try_save_record(directory)
+        {
+            log(WARNING, &format!("{}: record of pass {} not saved: {error}", directory.display(), self.status.pass));
         }
     }
 
-    /// Begin pass `number`, which starts at `started`: forget what the last pass found, and delete
+    /// Begin pass `number`, which starts at `started`: forget what the last pass did, and delete
     /// the records of passes too old to keep.
     fn begin_pass(&mut self, number: u32, started: SystemTime) {
-        self.status.pass = number;
-        self.status.started = started;
-        self.status.flips = 0;
-        self.status.flip_addresses.clear();
+        self.status = Status { pass: number, started, records: self.status.records.take(), ..Status::new() };
         self.coverage = Coverage::default();
         publish(TESTED_FILE, &[]);
         let Some(directory) = &self.status.records else {
@@ -1793,7 +1801,7 @@ impl Scanner<'_> {
         if progress.next > 0 {
             log(INFO, &format!("continuing the current pass from {:#x}", progress.next));
         }
-        // What the pass that viewers see has tested, and no window: an earlier scanner's is gone.
+        // What the pass that viewers see has tested; the window of an earlier scanner is gone.
         publish(TESTED_FILE, &self.coverage.to_bytes());
         publish(WINDOW_FILE, &[]);
         // Passes that this process has finished.
