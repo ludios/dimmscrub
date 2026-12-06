@@ -34,7 +34,7 @@ One page that can't be moved costs dimmscrub its whole pageblock. Such pages are
 
 Passes start at least 11 hours apart (`--every`), except that a boot, or `r` in `dimmscrub watch`, ends the wait for the next one. Within a pass, dimmscrub scans whenever the machine is idle. On a busy machine, it spreads the remaining windows out, so that the pass still ends within 72 hours of its start (`--within`). Because 11 doesn't divide 24, the passes of a mostly idle machine start at a different time each day, and RAM gets tested in the warmth of the day as well as in the cool of the night.
 
-dimmscrub counts the machine as idle while its DRAM traffic stays under `--idle-traffic`. It reads the traffic from the CPU's memory bandwidth counters, through [resctrl](https://docs.kernel.org/filesystems/resctrl.html). Where those counters are missing or unusable, it goes by CPU time instead: the machine is idle while less than `--idle-cpu` percent of its CPU time is busy. dimmscrub measures only while it sleeps itself, during holds and while a window waits, so that its own work doesn't count.
+dimmscrub counts the machine as idle while its DRAM traffic stays under `--idle-traffic`. It reads the traffic from the CPU's memory bandwidth counters, through [resctrl](https://docs.kernel.org/filesystems/resctrl.html). Where those counters are missing or unusable, it goes by CPU time instead: the machine is idle while less than `--idle-cpu` percent of its CPU time is busy, or less than half of one CPU's time, which allows more on a machine with few CPUs. dimmscrub measures only while it sleeps itself, during holds and while a window waits, so that its own work doesn't count.
 
 A window also waits while memory is short, even past the pass's deadline. dimmscrub starts a window only when taking it leaves a tenth of RAM available ([`MemAvailable`](https://docs.kernel.org/filesystems/proc.html#meminfo)), and only while memory pressure is at most `--max-pressure`. Memory pressure here is `some avg10` of the kernel's [pressure stall information](https://docs.kernel.org/accounting/psi.html) (PSI) for memory: the share of time in which some task waited for memory, as a running average over about ten seconds. If available memory falls below a tenth during a hold, dimmscrub cuts the scan short, and tries the window again later.
 
@@ -74,7 +74,7 @@ On NixOS, import `docs/dimmscrub.nix` instead. It builds dimmscrub and loads the
 | `--every HOURS` | 11 | start a pass at most this often, except that a boot, or `r` in `dimmscrub watch`, ends the wait for the next one |
 | `--within HOURS` | 72 | aim to finish each pass this long after it started, scanning while the machine is busy if need be; `--every 0 --within 0` scans without pause |
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
-| `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
+| `--idle-cpu PERCENT` | 10 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy, or less than half of one CPU's time |
 | `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
 | `--max-window MIB` | 512, or 1% of RAM if less | the most RAM that a window may have, though a window always has at least one pageblock |
 | `--inject` | | flip one bit in the first window that dimmscrub tests, to test the alert and retirement path |

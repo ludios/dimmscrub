@@ -34,6 +34,9 @@ const PACE: f64 = 512.0 * 1024.0 * 1024.0;
 const CHUNK: usize = 256 * 1024;
 /// How long the machine is watched at a time while a window waits for it to be idle.
 const IDLE_SAMPLE: Duration = Duration::from_secs(60);
+/// However few CPUs the machine has, it counts as idle by CPU use while less than this many CPUs'
+/// worth of time is busy.
+const MIN_IDLE_CPUS: f64 = 0.5;
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
 const RESCTRL: &str = "/sys/fs/resctrl";
 /// The kernel's ramclaim driver, through which we claim frames by their number. It isn't in
@@ -83,7 +86,7 @@ struct Config {
     /// The machine is idle while DRAM traffic stays below this many bytes per second.
     idle_traffic: f64,
     /// Where DRAM traffic can't be counted: the machine is idle while less than this percentage
-    /// of its CPU time is busy.
+    /// of its CPU time is busy, or less than MIN_IDLE_CPUS CPUs' worth (`idle_cpus`).
     idle_cpu: f64,
     /// Don't start a window while the 10 s memory pressure average (PSI "some", in percent) is
     /// above this.
@@ -294,15 +297,32 @@ fn dram_traffic(root: &Path) -> Option<Traffic> {
     Some(traffic)
 }
 
-/// CPU time since boot in clock ticks, summed over all CPUs: (busy, total), where busy is
-/// neither idle nor waiting for IO.
-fn cpu_ticks() -> (u64, u64) {
+/// CPU time since boot, and the CPUs that it is shared among now.
+struct CpuTicks {
+    /// Clock ticks, summed over all CPUs, that were neither idle nor waiting for IO.
+    busy: u64,
+    /// Clock ticks, summed over all CPUs.
+    total: u64,
+    /// How many CPUs are online.
+    online: u64,
+}
+
+fn cpu_ticks() -> CpuTicks {
     let text = fs::read_to_string("/proc/stat").expect("cannot read /proc/stat");
     let line = text.lines().next().and_then(|line| line.strip_prefix("cpu ")).expect("bad /proc/stat");
     // user nice system idle iowait irq softirq steal
     let ticks: Vec<u64> = line.split_whitespace().take(8).map(|ticks| ticks.parse().expect("bad /proc/stat")).collect();
     let total = ticks.iter().sum::<u64>();
-    (total - ticks[3] - ticks[4], total)
+    // The sum is followed by a line for each online CPU, such as "cpu0 ...".
+    let online = text.lines().filter(|line| line.strip_prefix("cpu").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))).count();
+    assert!(online > 0, "/proc/stat doesn't list any online CPU");
+    CpuTicks { busy: total - ticks[3] - ticks[4], total, online: online as u64 }
+}
+
+/// How many CPUs' worth of time may be busy while a machine with `online` CPUs counts as idle by
+/// CPU use: `config.idle_cpu` percent of them, but at least MIN_IDLE_CPUS.
+fn idle_cpus(config: &Config, online: u64) -> f64 {
+    (config.idle_cpu / 100.0 * online as f64).max(MIN_IDLE_CPUS)
 }
 
 /// How busy the machine was for some time.
@@ -320,7 +340,7 @@ struct Activity {
     /// From `dram_traffic`.
     traffic: Option<Traffic>,
     /// From `cpu_ticks`.
-    cpu: (u64, u64),
+    cpu: CpuTicks,
 }
 
 impl Activity {
@@ -350,10 +370,12 @@ impl Activity {
             return Load { idle: rate < config.idle_traffic, text };
         }
         // The kernel's iowait can go down, and so can idle when a CPU goes offline.
-        let busy  = now.cpu.0.saturating_sub(self.cpu.0);
-        let total = now.cpu.1.saturating_sub(self.cpu.1);
-        let text = format!("{:.1}% of CPU time busy (idle below {}%)", busy as f64 * 100.0 / total.max(1) as f64, config.idle_cpu);
-        Load { idle: (busy as f64) < config.idle_cpu / 100.0 * total as f64, text }
+        let busy  = now.cpu.busy.saturating_sub(self.cpu.busy);
+        let total = now.cpu.total.saturating_sub(self.cpu.total);
+        let cpus  = busy as f64 / total.max(1) as f64 * now.cpu.online as f64;
+        let limit = idle_cpus(config, now.cpu.online);
+        let text = format!("{cpus:.2} of {} CPUs busy (idle below {limit:.2})", now.cpu.online);
+        Load { idle: cpus < limit, text }
     }
 }
 
@@ -1600,7 +1622,7 @@ fn parse_args() -> Config {
         every: Duration::from_secs(11 * 3600),
         within: Duration::from_secs(72 * 3600),
         idle_traffic: 2e9,
-        idle_cpu: 5.0,
+        idle_cpu: 10.0,
         max_pressure: 1.0,
         max_window: None,
         inject: false,
@@ -1682,7 +1704,8 @@ fn start(config: &Config, block_bytes: u64, window_bytes: u64) -> io::Result<()>
     if dram_traffic(Path::new(RESCTRL)).is_some() {
         log(INFO, &format!("the machine counts as idle while DRAM traffic stays under {} MB/s", config.idle_traffic / 1e6));
     } else {
-        log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while CPU use stays under {}%", config.idle_cpu));
+        let online = cpu_ticks().online;
+        log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while CPU use stays under {:.2} of its {online} CPUs", idle_cpus(config, online)));
     }
     let mut status = Status::new();
     status.window_bytes = window_bytes;
