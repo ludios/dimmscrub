@@ -105,6 +105,10 @@ tenth during the wait.
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
 
+This is `dimmscrub watch` on a machine with 64 GiB of RAM, 4.9 hours into a pass:
+
+![dimmscrub watch: a map of physical RAM, mostly green where tested, with the window being held in cyan](docs/watch.png)
+
 While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once (as `touch /run/dimmscrub.rescan` does).
 
 Both need root, because the picture is made of physical frame numbers, which the kernel keeps from other users. This is the test VM, 20 s into a pass with `--hold 1 --every 0 --within 0` (with `--every 0`, the windows are as large as `--max-window` allows):
