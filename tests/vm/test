@@ -320,6 +320,10 @@ test_progress() {
     # after its own.
     log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
     grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the next pass didn't run at once: $log"
+    # With --within 0, every window is due at once, so a short hold's windows don't wait for an
+    # idle watch, and one pageblock is enough.
+    grep -qE '^<6>dimmscrub: windows of 2 MiB; a pass takes about [0-9]+ s on ' <<< "$log" ||
+        fail "the windows aren't one pageblock, or the estimate isn't one of seconds: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
