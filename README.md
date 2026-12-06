@@ -4,6 +4,10 @@ Background scanner that tests physical RAM on Linux and reports bits that unexpe
 
 (Where ECC works, the memory controller corrects a wrong bit on its way to dimmscrub, so dimmscrub's own log rarely shows a flip; "On a machine with ECC" says where to look instead.)
 
+`dimmscrub watch` on a machine with 64 GiB of RAM, 4.9 hours into a pass (see "Watching"):
+
+![dimmscrub watch: a map of physical RAM, mostly green where tested, with the window being held in cyan](docs/watch.png)
+
 ## How it reaches RAM it does not own
 
 dimmscrub needs a kernel with the `ramclaim` driver, which mainline Linux doesn't have. The driver, and the small changes to the kernel's memory management that it needs, are the commits that the `prime` branch of https://github.com/ludios/linux has on top of the stable release it is based on (`git log --oneline v6.18.66..prime` lists them); `Documentation/misc-devices/ramclaim.rst` there describes it. Through `/dev/ramclaim`, root can claim RAM by frame number: the kernel moves whatever a run of frames holds to other frames and hands the run over, or refuses if something in it can't be moved. Without the driver, dimmscrub exits at start.
@@ -104,10 +108,6 @@ tenth during the wait.
 
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
-
-This is `dimmscrub watch` on a machine with 64 GiB of RAM, 4.9 hours into a pass:
-
-![dimmscrub watch: a map of physical RAM, mostly green where tested, with the window being held in cyan](docs/watch.png)
 
 While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once (as `touch /run/dimmscrub.rescan` does).
 
