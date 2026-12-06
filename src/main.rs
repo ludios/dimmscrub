@@ -1,10 +1,11 @@
 //! dimmscrub: test physical RAM in the background and report bits that unexpectedly flipped.
 //!
-//! RAM is visited one memory block (/sys/devices/system/memory/memoryN) at a time. The kernel's
-//! ramclaim driver lets us claim the block's frames a pageblock (2 MiB) at a time: it moves
-//! everyone else's pages out of the pageblock and hands us its frames, unless something in the
-//! pageblock can't be moved. The frames that we got, the window, are filled with a pattern,
-//! evicted from the CPU caches, left alone, and compared.
+//! RAM is visited one window at a time: a stretch of physical addresses, aligned to its size,
+//! that has a part of an online memory block (/sys/devices/system/memory/memoryN). The size is
+//! picked at start (`window_bytes`). The kernel's ramclaim driver lets us claim the window's
+//! frames a pageblock (2 MiB) at a time: it moves everyone else's pages out of the pageblock and
+//! hands us its frames, unless something in the pageblock can't be moved. The frames that we got
+//! are filled with a pattern, evicted from the CPU caches, left alone, and compared.
 
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("dimmscrub is for x86-64 only, as the kernel's ramclaim driver is");
@@ -30,7 +31,7 @@ const CACHE_LINE: usize = 64;
 const PACE: f64 = 512.0 * 1024.0 * 1024.0;
 /// Bytes of a window filled or compared between pauses that keep to PACE.
 const CHUNK: usize = 256 * 1024;
-/// How long the machine is watched at a time while a block waits for it to be idle.
+/// How long the machine is watched at a time while a window waits for it to be idle.
 const IDLE_SAMPLE: Duration = Duration::from_secs(60);
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
 const RESCTRL: &str = "/sys/fs/resctrl";
@@ -48,7 +49,7 @@ const LOCK_FILE: &str = "/run/dimmscrub.lock";
 const STATUS_FILE: &str = "/run/dimmscrub.status";
 /// The frames tested so far in the pass, as `Coverage::to_bytes` gives them.
 const TESTED_FILE: &str = "/run/dimmscrub.tested";
-/// The frames of the window that the last scan began on, in the same form.
+/// The claimed frames of the window that the last scan began on, in the same form.
 const WINDOW_FILE: &str = "/run/dimmscrub.window";
 /// A viewer makes this file to ask a scanner that rests between passes for its next pass at once.
 const RESCAN_FILE: &str = "/run/dimmscrub.rescan";
@@ -71,7 +72,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 struct Config {
     /// How long each pattern sits in RAM before it is compared.
     hold: Duration,
-    /// Exit after this many passes over all blocks; 0 means never.
+    /// Exit after this many passes over all windows; 0 means never.
     passes: u32,
     /// Start a pass at most this often, except that a boot, or a viewer's request, ends the wait
     /// for the next one.
@@ -86,6 +87,8 @@ struct Config {
     /// Don't start a window while the 10 s memory pressure average (PSI "some", in percent) is
     /// above this.
     max_pressure: f64,
+    /// The most bytes that a window may have; None for the lesser of 512 MiB and 1% of RAM.
+    max_window: Option<u64>,
     /// Flip one bit in the first window, to exercise everything that happens after a real flip.
     inject: bool,
 }
@@ -352,20 +355,21 @@ impl Activity {
     }
 }
 
-/// When the next block is due even if the machine is busy: the blocks still to scan, `left` of
+/// When the next window is due even if the machine is busy: the windows still to scan, `left` of
 /// them counting the next one, are spread evenly over the time from `previous`, when the last one
 /// ended, until `deadline`, so that the last one starts a share of that time before `deadline`.
 fn due(previous: SystemTime, deadline: SystemTime, left: usize) -> SystemTime {
-    assert!(left > 0, "a block must be left to be due");
+    assert!(left > 0, "a window must be left to be due");
     previous + deadline.duration_since(previous).unwrap_or_default() / (left as u32 + 1)
 }
 
-/// How far the walk over all blocks has got.
+/// How far the walk over all windows has got.
 #[derive(Debug, PartialEq)]
 struct Progress {
     /// When the pass started, or will start once the rest after the previous pass is over.
     started: SystemTime,
-    /// Every online block below this index has been scanned in this pass.
+    /// The physical address below which the pass has scanned every window. An address rather
+    /// than a window's number, so that it keeps its meaning when the window size changes.
     next: u64,
     /// The boot (as /proc/sys/kernel/random/boot_id names it) that this belongs to; empty if none
     /// does yet.
@@ -399,7 +403,7 @@ impl Progress {
             }
         };
         Progress::parse(&text).unwrap_or_else(|| {
-            log(WARNING, &format!("{}: {text:?} isn't a start time, a block and a boot; starting a new pass", file.display()));
+            log(WARNING, &format!("{}: {text:?} isn't a start time, an address and a boot; starting a new pass", file.display()));
             fresh
         })
     }
@@ -423,11 +427,11 @@ impl Progress {
 enum Step {
     /// Between passes, until `Status::until` if that is set.
     Resting,
-    /// The block at `Status::next` waits until the machine is idle, or until `Status::until`.
+    /// The window at `Status::next` waits until the machine is idle, or until `Status::until`.
     AwaitingIdle,
-    /// That block waits until the machine has memory to spare.
+    /// That window waits until the machine has memory to spare.
     AwaitingMemory,
-    /// Claiming what can be claimed of that block: the window.
+    /// Claiming what can be claimed of that window.
     Preparing,
     /// Writing pattern `Status::pattern` to the window.
     Writing,
@@ -465,12 +469,15 @@ struct Status {
     deadline: SystemTime,
     /// When this process began that pass or continued it; TESTED_FILE counts from then.
     counted_since: SystemTime,
-    /// The first block that this process visits in that pass: above 0 if a restart continued it.
+    /// Bytes per window.
+    window_bytes: u64,
+    /// The physical address from which this process visits windows in that pass: above 0 if a
+    /// restart continued it.
     first: u64,
-    /// The block that the pass is at; it has visited every block below this one.
+    /// The physical address of the window that the pass is at; it has visited every window below.
     next: u64,
-    /// How many blocks this process visits in that pass.
-    blocks: usize,
+    /// How many windows this process visits in that pass.
+    windows: usize,
     /// How many of them it has visited so far.
     visited: usize,
     step: Step,
@@ -499,9 +506,10 @@ impl Status {
             started: now,
             deadline: now,
             counted_since: now,
+            window_bytes: 0,
             first: 0,
             next: 0,
-            blocks: 0,
+            windows: 0,
             visited: 0,
             step: Step::Resting,
             since: now,
@@ -523,9 +531,10 @@ impl Status {
             ("started",        seconds(self.started)),
             ("deadline",       seconds(self.deadline)),
             ("counted_since",  seconds(self.counted_since)),
+            ("window_bytes",   self.window_bytes.to_string()),
             ("first",          self.first.to_string()),
             ("next",           self.next.to_string()),
-            ("blocks",         self.blocks.to_string()),
+            ("windows",        self.windows.to_string()),
             ("visited",        self.visited.to_string()),
             ("step",           format!("{:?}", self.step)),
             ("since",          seconds(self.since)),
@@ -569,9 +578,10 @@ impl Status {
             started:        time("started")?,
             deadline:       time("deadline")?,
             counted_since:  time("counted_since")?,
+            window_bytes:   field(&fields, "window_bytes")?,
             first:          field(&fields, "first")?,
             next:           field(&fields, "next")?,
-            blocks:         field(&fields, "blocks")?,
+            windows:        field(&fields, "windows")?,
             visited:        field(&fields, "visited")?,
             step:           *Step::ALL.iter().find(|known| format!("{known:?}") == step)?,
             since:          time("since")?,
@@ -649,6 +659,53 @@ fn online_blocks() -> io::Result<Vec<Block>> {
     Ok(blocks)
 }
 
+/// The windows that have a part of a memory block in `online` (blocks of `block_bytes` each, in
+/// address order), in address order, as their physical addresses. A window is `window_bytes` long
+/// and begins at a multiple of that, so it can have parts of several blocks, or of a block and a
+/// gap.
+fn windows(online: &[Block], block_bytes: u64, window_bytes: u64) -> Vec<u64> {
+    assert!(window_bytes > 0, "windows of 0 bytes");
+    assert!(online.is_sorted_by_key(|block| block.index), "blocks out of order");
+    let mut windows: Vec<u64> = Vec::new();
+    for block in online {
+        let start = block.index * block_bytes;
+        let mut window = start / window_bytes * window_bytes;
+        // An earlier block may have a part of this window too.
+        if windows.last() == Some(&window) {
+            window += window_bytes;
+        }
+        windows.extend((window..start + block_bytes).step_by(window_bytes as usize));
+    }
+    windows
+}
+
+/// How many seconds a pass over `ram` bytes of RAM, in windows of `window_bytes` each, takes on a
+/// machine that stays idle: two holds of `hold` for each window, plus what claiming, writing
+/// twice and comparing twice all of RAM take at PACE, which doesn't depend on the window size.
+fn idle_pass(ram: u64, hold: Duration, window_bytes: u64) -> f64 {
+    ram as f64 / window_bytes as f64 * 2.0 * hold.as_secs_f64() + 5.0 * ram as f64 / PACE
+}
+
+/// Bytes per window: the fewest whole pageblocks with which `idle_pass` takes at most half of
+/// `every`, so that a machine that is idle only half the time still gets a pass every `every`.
+/// But at most `max`, the most RAM that the machine is to give up for a window (rounded down to
+/// whole pageblocks), and at least one pageblock.
+/// `ram`: bytes of RAM. `hold`: how long each of a scan's patterns sits in a window. `every`: how
+/// often a pass starts at most. `pageblock`: bytes per pageblock.
+fn window_bytes(ram: u64, hold: Duration, every: Duration, max: u64, pageblock: u64) -> u64 {
+    assert!(pageblock > 0, "pageblocks of 0 bytes");
+    let largest = (max / pageblock).max(1) * pageblock;
+    // What half of `every` leaves for the holds, which take ram / window_bytes * 2 * hold.
+    let for_holds = every.as_secs_f64() / 2.0 - idle_pass(ram, Duration::ZERO, pageblock);
+    if for_holds <= 0.0 {
+        return largest;
+    }
+    let smallest = ram as f64 * 2.0 * hold.as_secs_f64() / for_holds;
+    // The cast saturates.
+    let pageblocks = (smallest / pageblock as f64).ceil() as u64;
+    pageblocks.max(1).saturating_mul(pageblock).min(largest)
+}
+
 /// What a scan writes into each 64-bit word of a window: a hash of the word's position, so that
 /// two addresses decoding to one cell disagree, or the complement of that hash.
 /// Memory controllers scramble data on its way to the DIMM, so a pattern written here doesn't
@@ -700,7 +757,7 @@ struct Flip {
 /// than MAX_RETIRED, further pages aren't noted.
 #[derive(Default)]
 struct BadPages {
-    /// Each page's position in the window's block; MAX_RETIRED + 1 of them at most.
+    /// Each page's position in the window; MAX_RETIRED + 1 of them at most.
     pages: BTreeSet<usize>,
 }
 
@@ -710,7 +767,7 @@ impl BadPages {
         self.pages.len() > MAX_RETIRED
     }
 
-    /// Note the page at position `page` in the window's block, unless there are `too_many` already.
+    /// Note the page at position `page` in the window, unless there are `too_many` already.
     fn note(&mut self, page: usize) {
         if !self.too_many() {
             self.pages.insert(page);
@@ -796,7 +853,7 @@ struct RamclaimRange {
     nr_pages: u64,
 }
 
-/// Why pageblocks of a block didn't become part of its window: how many for each reason.
+/// Why pageblocks of a window weren't claimed: how many for each reason.
 #[derive(Debug, Default, PartialEq)]
 struct Unclaimed {
     /// The kernel can't empty the pageblock now (EBUSY): something in it can't be moved, it has
@@ -821,28 +878,28 @@ impl std::fmt::Display for Unclaimed {
     }
 }
 
-/// The frames of one memory block that the kernel let us claim, addressed as 64-bit words by
-/// their position in the block. They are mapped at their place in a stretch of address space as
-/// long as the block; the rest of the stretch can't be accessed. The frames are ours alone, and
-/// stay where they are, until the window is dropped.
+/// The frames of a window that the kernel let us claim, addressed as 64-bit words by their
+/// position in the window. They are mapped at their place in a stretch of address space as long
+/// as the window; the rest of the stretch can't be accessed. The frames are ours alone, and stay
+/// where they are, until this is dropped.
 struct Window {
     /// The open RAMCLAIM that owns the frames: closing it gives them back. None for a test's
     /// window of anonymous memory.
     claims: Option<fs::File>,
-    /// Where the block's first word is mapped, or would be.
+    /// Where the window's first word is mapped, or would be.
     start: *mut u64,
-    /// How many words the block has.
+    /// How many words the window has.
     words: usize,
-    /// The number of the block's first frame.
+    /// The number of the window's first frame.
     first_frame: u64,
-    /// The mapped parts of the block, as ranges of word positions: in order, apart from one
+    /// The mapped parts of the window, as ranges of word positions: in order, apart from one
     /// another, and each made of whole pages.
     mapped: Vec<Range<usize>>,
     unclaimed: Unclaimed,
 }
 
 impl Window {
-    /// Claim what can be claimed of the block of `bytes` bytes whose first frame is
+    /// Claim what can be claimed of the window of `bytes` bytes whose first frame is
     /// `first_frame`, a pageblock at a time, and map it. The claims keep to PACE, because the
     /// kernel moves the old contents of a pageblock elsewhere, even of some that it then refuses.
     /// A stop request ends the claiming early, and so does a shortage of memory, which counts
@@ -851,7 +908,8 @@ impl Window {
     fn claim(first_frame: u64, bytes: usize) -> io::Result<Window> {
         let claims = open_ramclaim()?;
         let pageblock = pageblock_bytes(&claims)?;
-        assert!(bytes > 0 && bytes % pageblock == 0, "block of {bytes} bytes, pageblocks of {pageblock}");
+        assert!(bytes > 0 && bytes % pageblock == 0, "window of {bytes} bytes, pageblocks of {pageblock}");
+        assert!((first_frame * PAGE as u64) % pageblock as u64 == 0, "window at frame {first_frame}, pageblocks of {pageblock} bytes");
         // Address space only: nothing can be read or written here until a claim is mapped over it.
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         let start = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_NONE, flags, -1, 0) };
@@ -866,7 +924,8 @@ impl Window {
                 break;
             }
             let left = (bytes - offset) / pageblock;
-            // Other programs may have taken what the machine had to spare when the block's turn came.
+            // Other programs may have taken what the machine had to spare when the window's turn
+            // came.
             if !memory_to_spare(0) {
                 window.unclaimed.short += left;
                 break;
@@ -888,7 +947,7 @@ impl Window {
                     }
                     _ => {
                         if window.unclaimed.other == 0 {
-                            log(WARNING, &format!("claiming physical 0x{:x}: {error}; left out, as are others of its block that fail in unknown ways", range.pfn * PAGE as u64));
+                            log(WARNING, &format!("claiming physical 0x{:x}: {error}; left out, as are others of its window that fail in unknown ways", range.pfn * PAGE as u64));
                         }
                         window.unclaimed.other += 1;
                     }
@@ -915,7 +974,7 @@ impl Window {
     }
 
     /// A window of `bytes` (a multiple of the page size) of anonymous memory, all of it mapped,
-    /// for a block whose first frame is `first_frame`.
+    /// whose first frame is `first_frame`.
     #[cfg(test)]
     fn anonymous(first_frame: u64, bytes: usize) -> Window {
         assert!(bytes > 0 && bytes % PAGE == 0, "window of {bytes} bytes");
@@ -926,7 +985,7 @@ impl Window {
         Window { claims: None, start: start.cast(), words: bytes / WORD, first_frame, mapped: vec![all], unclaimed: Unclaimed::default() }
     }
 
-    /// How many bytes of the block are mapped.
+    /// How many bytes of the window are mapped.
     fn bytes(&self) -> usize {
         self.mapped.iter().map(|words| words.len() * WORD).sum()
     }
@@ -1020,7 +1079,7 @@ impl Window {
         (flips, count)
     }
 
-    /// Have the kernel keep the frame of the mapped page at position `page` in the block out of
+    /// Have the kernel keep the frame of the mapped page at position `page` in the window out of
     /// use until reboot, and log the outcome. The frame is ours until then, so nothing else can
     /// get it first. (A test's window of anonymous memory only logs.)
     fn retire(&self, page: usize) {
@@ -1218,10 +1277,13 @@ impl FromIterator<u64> for Coverage {
     }
 }
 
-/// The walk over all memory blocks, and what it has learned so far.
+/// The walk over all windows, and what it has learned so far.
 struct Scanner<'a> {
     config: &'a Config,
+    /// Bytes per memory block.
     block_bytes: u64,
+    /// Bytes per window.
+    window_bytes: u64,
     /// Frames scanned during the current pass.
     coverage: Coverage,
     /// What viewers are told; it also keeps the count of flips since start.
@@ -1233,30 +1295,31 @@ struct Scanner<'a> {
     /// `--inject` was given, and a window hasn't got the flip yet.
     inject_pending: bool,
     /// Whether the machine was idle when last watched: while the last window sat in RAM, or
-    /// while a block waited for its turn.
+    /// while a window waited for its turn.
     idle: bool,
 }
 
 impl Scanner<'_> {
-    /// Scan the frames of `block` that the kernel lets us claim.
-    /// Returns whether the block has had its turn: true if the scan was completed, or none of
-    /// the block's frames could be claimed; false if the window or its scan was abandoned,
+    /// Scan the frames that the kernel lets us claim of the window at physical address `address`.
+    /// Returns whether the window has had its turn: true if the scan was completed, or none of
+    /// the window's frames could be claimed; false if the claim or the scan was abandoned,
     /// because memory is wanted elsewhere or we are stopping.
-    fn scan_block(&mut self, block: Block) -> io::Result<bool> {
+    fn scan_window(&mut self, address: u64) -> io::Result<bool> {
         self.status.begin(Step::Preparing, None);
-        let mut window = Window::claim(block.index * self.block_bytes / PAGE as u64, self.block_bytes as usize)?;
+        let mut window = Window::claim(address / PAGE as u64, self.window_bytes as usize)?;
         // A stop request ends the claiming early, so the window may lack frames that it could have.
         if STOP.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        // A window that was cut short for lack of memory is given up while memory is still short,
-        // so that the block's turn comes again; if memory is back, its other pageblocks are tested.
-        if window.unclaimed.short > 0 && !memory_to_spare(self.block_bytes - window.bytes() as u64) {
-            log(DEBUG, &format!("block {}: window abandoned, memory is wanted elsewhere; {}", block.index, window.unclaimed));
+        // A claim that was cut short for lack of memory is given up while memory is still short,
+        // so that the window's turn comes again; if memory is back, the frames that it got are
+        // tested.
+        if window.unclaimed.short > 0 && !memory_to_spare(self.window_bytes - window.bytes() as u64) {
+            log(DEBUG, &format!("window {address:#x}: claim abandoned, memory is wanted elsewhere; {}", window.unclaimed));
             return Ok(false);
         }
         if window.mapped.is_empty() {
-            log(DEBUG, &format!("block {}: nothing to test; {}", block.index, window.unclaimed));
+            log(DEBUG, &format!("window {address:#x}: nothing to test; {}", window.unclaimed));
             return Ok(true);
         }
         // A temporary, so that the bitmap is freed before the scan rather than after it.
@@ -1276,9 +1339,9 @@ impl Scanner<'_> {
                 self.coverage.mark(frame);
             }
             publish(TESTED_FILE, &self.coverage.to_bytes());
-            log(DEBUG, &format!("block {}: tested {} of {} MiB, {} flips; {}", block.index, window.bytes() >> 20, self.block_bytes >> 20, scanned.flips, window.unclaimed));
+            log(DEBUG, &format!("window {address:#x}: tested {} of {} MiB, {} flips; {}", window.bytes() >> 20, self.window_bytes >> 20, scanned.flips, window.unclaimed));
         } else {
-            log(DEBUG, &format!("block {}: scan abandoned, memory is wanted elsewhere or we are stopping", block.index));
+            log(DEBUG, &format!("window {address:#x}: scan abandoned, memory is wanted elsewhere or we are stopping"));
         }
         self.status.begin(Step::Releasing, None);
         drop(window);
@@ -1287,11 +1350,11 @@ impl Scanner<'_> {
 
     /// Wait until the machine is idle or `due` has come, and has memory to spare for a window.
     /// Returns false if we were asked to stop, before or during the wait.
-    fn wait_for_turn(&mut self, block: Block, due: SystemTime) -> bool {
+    fn wait_for_turn(&mut self, address: u64, due: SystemTime) -> bool {
         let waits = !self.idle && SystemTime::now() < due;
         if waits {
             let minutes = due.duration_since(SystemTime::now()).unwrap_or_default().as_secs() / 60;
-            log(DEBUG, &format!("block {}: waiting until the machine is idle, for at most {minutes} min", block.index));
+            log(DEBUG, &format!("window {address:#x}: waiting until the machine is idle, for at most {minutes} min"));
         }
         let mut told = false;
         loop {
@@ -1301,14 +1364,14 @@ impl Scanner<'_> {
             }
             let now = SystemTime::now();
             if self.idle || now >= due {
-                if calm(self.config, self.block_bytes) {
+                if calm(self.config, self.window_bytes) {
                     if waits && !self.idle {
-                        log(DEBUG, &format!("block {}: due, so scanning although the machine is busy", block.index));
+                        log(DEBUG, &format!("window {address:#x}: due, so scanning although the machine is busy"));
                     }
                     return true;
                 }
                 if !told {
-                    log(INFO, &format!("block {}: waiting until the machine has memory to spare", block.index));
+                    log(INFO, &format!("window {address:#x}: waiting until the machine has memory to spare"));
                     told = true;
                 }
                 self.status.begin(Step::AwaitingMemory, None);
@@ -1329,10 +1392,10 @@ impl Scanner<'_> {
         }
     }
 
-    /// Scan each online block from `progress.next` on: as soon as the machine is idle, or else
-    /// when the block is due, the blocks left being spread evenly until `config.within` after
+    /// Scan each window that ends after `progress.next`: as soon as the machine is idle, or else
+    /// when the window is due, the windows left being spread evenly until `config.within` after
     /// `progress.started`. Then log the coverage of pass `number`. Returns false if we were asked
-    /// to stop. After an error, `progress` doesn't count the block that failed as done.
+    /// to stop. After an error, `progress` doesn't count the window that failed as done.
     fn pass(&mut self, number: u32, progress: &mut Progress) -> io::Result<bool> {
         self.coverage = Coverage::default();
         publish(TESTED_FILE, &self.coverage.to_bytes());
@@ -1342,23 +1405,27 @@ impl Scanner<'_> {
         self.status.load = None;
         let deadline = progress.started + self.config.within;
         let continued_from = progress.next;
-        let blocks: Vec<Block> = online_blocks()?.into_iter().filter(|block| block.index >= progress.next).collect();
+        let window_bytes = self.window_bytes;
+        let mut windows = windows(&online_blocks()?, self.block_bytes, window_bytes);
+        // `progress.next` can fall inside a window if it was saved with another window size; that
+        // window is scanned again.
+        windows.retain(|&address| address + window_bytes > progress.next);
         let mut previous = SystemTime::now();
         self.status.pass          = number;
         self.status.started       = progress.started;
         self.status.deadline      = deadline;
         self.status.counted_since = previous;
         self.status.first         = continued_from;
-        self.status.blocks        = blocks.len();
-        for (scanned, &block) in blocks.iter().enumerate() {
-            self.status.next = block.index;
+        self.status.windows       = windows.len();
+        for (scanned, &address) in windows.iter().enumerate() {
+            self.status.next = address;
             self.status.visited = scanned;
             loop {
-                if !self.wait_for_turn(block, due(previous, deadline, blocks.len() - scanned)) {
+                if !self.wait_for_turn(address, due(previous, deadline, windows.len() - scanned)) {
                     return Ok(false);
                 }
-                let result = self.scan_block(block);
-                // A stop request ends a window's claiming early, so a block scanned while we are
+                let result = self.scan_window(address);
+                // A stop request ends a window's claiming early, so a window scanned while we are
                 // stopping counts for nothing.
                 if STOP.load(Ordering::Relaxed) {
                     return Ok(false);
@@ -1367,16 +1434,16 @@ impl Scanner<'_> {
                     Ok(true) => break,
                     // Memory was wanted elsewhere: try again once there is some to spare.
                     Ok(false) => {}
-                    // Not saved as done, so that a restart tries the block again.
-                    Err(error) => return Err(io::Error::new(error.kind(), format!("block {}: {error}", block.index))),
+                    // Not saved as done, so that a restart tries the window again.
+                    Err(error) => return Err(io::Error::new(error.kind(), format!("window {address:#x}: {error}"))),
                 }
             }
-            progress.next = block.index + 1;
+            progress.next = address + window_bytes;
             progress.save(self.progress_file.as_deref());
             previous = SystemTime::now();
         }
         self.status.next = progress.next;
-        self.status.visited = blocks.len();
+        self.status.visited = windows.len();
         self.status.begin(Step::Resting, None);
         let tested = self.coverage.frames() * PAGE as u64;
         let total  = meminfo("MemTotal");
@@ -1391,12 +1458,12 @@ impl Scanner<'_> {
             self.status.flips
         );
         let late = now.duration_since(deadline).unwrap_or_default();
-        // With --within 0, every block is due at once, and a pass is late by design.
+        // With --within 0, every window is due at once, and a pass is late by design.
         if !self.config.within.is_zero() && hours(late) >= 0.1 {
             message += &format!("; {:.1} h past its deadline", hours(late));
         }
         if continued_from > 0 {
-            message += &format!("; counted from block {continued_from} on, where a restart continued the pass");
+            message += &format!("; counted from {continued_from:#x} on, where a restart continued the pass");
         }
         log(INFO, &message);
         Ok(true)
@@ -1427,7 +1494,7 @@ impl Scanner<'_> {
         !STOP.load(Ordering::Relaxed)
     }
 
-    /// Make passes over all online blocks until stopped or `config.passes` is reached. A pass
+    /// Make passes over all windows until stopped or `config.passes` is reached. A pass
     /// starts at most every `config.every`, except that a boot, or a viewer's request, ends the
     /// wait for the next one.
     fn run(&mut self) -> io::Result<()> {
@@ -1440,15 +1507,16 @@ impl Scanner<'_> {
         let max_rest = if progress.next > 0 || progress.boot != boot { Duration::ZERO } else { self.config.every };
         progress.started = progress.started.min(now + max_rest);
         progress.boot = boot;
-        // A deadline that went by while dimmscrub wasn't running would make all the blocks left due
-        // at once, on a machine that has just started; they get a whole `config.within` instead.
+        // A deadline that went by while dimmscrub wasn't running would make all the windows left
+        // due at once, on a machine that has just started; they get a whole `config.within`
+        // instead.
         if progress.started + self.config.within < now {
             progress.started = now;
         }
-        // Saved at once, so that a restart before the first block is done keeps the pass's start.
+        // Saved at once, so that a restart before the first window is done keeps the pass's start.
         progress.save(self.progress_file.as_deref());
         if progress.next > 0 {
-            log(INFO, &format!("continuing the current pass from block {}", progress.next));
+            log(INFO, &format!("continuing the current pass from {:#x}", progress.next));
         }
         // What an earlier scanner tested isn't part of any pass that `status` tells of, and its
         // window is gone.
@@ -1473,7 +1541,7 @@ impl Scanner<'_> {
 fn usage() -> ! {
     eprintln!(
         "usage: dimmscrub [--hold SECONDS] [--passes N] [--every HOURS] [--within HOURS] [--idle-traffic MB/S] \
-         [--idle-cpu PERCENT] [--max-pressure PERCENT] [--inject]\n       \
+         [--idle-cpu PERCENT] [--max-pressure PERCENT] [--max-window MIB] [--inject]\n       \
          dimmscrub watch     show what a running dimmscrub is doing, until q is pressed; while it rests\n                           \
          between passes, r starts the next pass\n       \
          dimmscrub status    print that once"
@@ -1498,6 +1566,7 @@ fn parse_args() -> Config {
         idle_traffic: 2e9,
         idle_cpu: 5.0,
         max_pressure: 1.0,
+        max_window: None,
         inject: false,
     };
     let mut args = std::env::args().skip(1);
@@ -1513,6 +1582,7 @@ fn parse_args() -> Config {
             "--idle-traffic" => config.idle_traffic = number(&value(), 1e9) * 1e6,
             "--idle-cpu"     => config.idle_cpu     = number(&value(), 100.0),
             "--max-pressure" => config.max_pressure = number(&value(), 100.0),
+            "--max-window"   => config.max_window   = Some((number(&value(), 1e6) * (1 << 20) as f64) as u64),
             "--inject"       => config.inject = true,
             _ => usage(),
         }
@@ -1542,23 +1612,21 @@ fn progress_file() -> Option<PathBuf> {
 }
 
 /// Check what dimmscrub needs from the kernel: 4 KiB pages, the memory blocks' sysfs, and the
-/// ramclaim driver, with pageblocks that a memory block is made of.
-/// Returns the bytes per memory block.
-fn check() -> io::Result<u64> {
+/// ramclaim driver.
+/// Returns the bytes per memory block and the bytes per pageblock, in that order.
+fn check() -> io::Result<(u64, u64)> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page != PAGE as libc::c_long {
         return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but dimmscrub supports only 4 KiB pages")));
     }
     let block_bytes = block_size()?;
     let pageblock = pageblock_bytes(&open_ramclaim()?)?;
-    if block_bytes == 0 || block_bytes % pageblock as u64 != 0 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("memory blocks of {block_bytes} bytes aren't made of pageblocks of {pageblock} bytes")));
-    }
-    Ok(block_bytes)
+    Ok((block_bytes, pageblock as u64))
 }
 
-/// Scan memory blocks of `block_bytes` each until stopped or `config.passes` is reached.
-fn start(config: &Config, block_bytes: u64) -> io::Result<()> {
+/// Scan the windows of the memory blocks (of `block_bytes` each) until stopped or `config.passes`
+/// is reached. `pageblock`: bytes per pageblock, of which a window has a whole number.
+fn start(config: &Config, block_bytes: u64, pageblock: u64) -> io::Result<()> {
     if let Err(error) = mount_resctrl() {
         log(WARNING, &format!("could not mount resctrl on {RESCTRL}: {error}"));
     }
@@ -1567,11 +1635,19 @@ fn start(config: &Config, block_bytes: u64) -> io::Result<()> {
     } else {
         log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while CPU use stays under {}%", config.idle_cpu));
     }
+    let ram = meminfo("MemTotal");
+    let max = config.max_window.unwrap_or((512 << 20).min(ram / 100));
+    let window_bytes = window_bytes(ram, config.hold, config.every, max, pageblock);
+    let hours = idle_pass(ram, config.hold, window_bytes) / 3600.0;
+    log(INFO, &format!("windows of {} MiB; a pass takes about {hours:.1} h on a machine that stays idle", window_bytes >> 20));
+    let mut status = Status::new();
+    status.window_bytes = window_bytes;
     let mut scanner = Scanner {
         config,
         block_bytes,
+        window_bytes,
         coverage: Coverage::default(),
-        status: Status::new(),
+        status,
         seed: 0,
         progress_file: progress_file(),
         inject_pending: config.inject,
@@ -1618,8 +1694,8 @@ fn main() {
     }
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
     let _lock = lock().unwrap_or_else(|error| stop_for_now(error));
-    let block_bytes = check().unwrap_or_else(|error| give_up(error));
-    start(&config, block_bytes).unwrap_or_else(|error| stop_for_now(error));
+    let (block_bytes, pageblock) = check().unwrap_or_else(|error| give_up(error));
+    start(&config, block_bytes, pageblock).unwrap_or_else(|error| stop_for_now(error));
 }
 
 #[cfg(test)]
@@ -1660,7 +1736,7 @@ mod tests {
 
     #[test]
     fn a_window_reads_and_writes_only_what_is_mapped() {
-        // A block of 8 pages at frame 100, of which pages 1, 2 and 5 are claimed.
+        // A window of 8 pages at frame 100, of which pages 1, 2 and 5 are claimed.
         let mut window = Window::anonymous(100, 8 * PAGE);
         let page = PAGE / WORD;
         window.mapped = vec![page..3 * page, 5 * page..6 * page];
@@ -1717,12 +1793,44 @@ mod tests {
     }
 
     #[test]
-    fn blocks_are_spread_evenly_until_the_deadline() {
+    fn windows_are_spread_evenly_until_the_deadline() {
         let previous = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         let deadline = previous + Duration::from_secs(300);
         assert_eq!(due(previous, deadline, 3), previous + Duration::from_secs(75));
         assert_eq!(due(previous, deadline, 1), previous + Duration::from_secs(150));
-        assert_eq!(due(deadline, previous, 5), deadline, "a late block is due at once");
+        assert_eq!(due(deadline, previous, 5), deadline, "a late window is due at once");
+    }
+
+    #[test]
+    fn each_window_with_a_part_of_an_online_block_is_visited_once() {
+        // Blocks of 8 bytes; block 2 is offline or missing.
+        let online = [0, 1, 3].map(|index| Block { index });
+        assert_eq!(windows(&online, 8, 4), [0, 4, 8, 12, 24, 28]);
+        // Windows at 6 and 15 have parts of two blocks, or of a block and the gap.
+        assert_eq!(windows(&online, 8, 3), [0, 3, 6, 9, 12, 15, 24, 27, 30]);
+        // Windows of four blocks.
+        assert_eq!(windows(&[0, 1, 3, 4].map(|index| Block { index }), 8, 32), [0, 32]);
+        assert!(windows(&[], 8, 4).is_empty());
+    }
+
+    #[test]
+    fn a_window_is_the_smallest_with_which_an_idle_pass_takes_half_of_every() {
+        const MIB: u64 = 1 << 20;
+        let ram = 128 << 30;
+        let hold = Duration::from_secs(30);
+        let every = Duration::from_secs(11 * 3600);
+        let window = window_bytes(ram, hold, every, 512 * MIB, 2 * MIB);
+        assert_eq!(window, 426 * MIB);
+        assert!(idle_pass(ram, hold, window) <= every.as_secs_f64() / 2.0);
+        assert!(idle_pass(ram, hold, window - 2 * MIB) > every.as_secs_f64() / 2.0);
+        // At most `max`, in whole pageblocks, but at least one pageblock.
+        assert_eq!(window_bytes(ram, hold, every, 301 * MIB, 2 * MIB), 300 * MIB);
+        assert_eq!(window_bytes(ram, hold, every, MIB, 2 * MIB), 2 * MIB);
+        assert_eq!(window_bytes(ram, Duration::ZERO, every, 512 * MIB, 2 * MIB), 2 * MIB, "holds that take no time");
+        // Claiming, writing and comparing 128 GiB take 1280 s at PACE: no window is large enough.
+        for every in [Duration::ZERO, Duration::from_secs(2560)] {
+            assert_eq!(window_bytes(ram, hold, every, 512 * MIB, 2 * MIB), 512 * MIB, "{every:?}");
+        }
     }
 
     #[test]

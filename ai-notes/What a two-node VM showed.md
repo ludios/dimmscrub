@@ -1,4 +1,4 @@
-dimmscrub hasn't been run on a machine or VM with several NUMA nodes since it claims frames through ramclaim (2026-12-05). Claims are by frame number, so the window is the block's own frames on any node; what isn't known is where the kernel moves the claimed frames' pages (`alloc_migration_target()` prefers the zone's node and falls back to the others), and how much that disturbs programs bound to a node.
+dimmscrub hasn't been run on a machine or VM with several NUMA nodes since it claims frames through ramclaim (2026-12-05). Claims are by frame number, so a window is the same frames on any node; what isn't known is where the kernel moves the claimed frames' pages (`alloc_migration_target()` prefers the zone's node and falls back to the others), and how much that disturbs programs bound to a node.
 
 How to make a two-node test VM (from a clone whose VM had two nodes, 2026-12-04, kernel 6.18.66): in tests/vm/default.nix, `qemu.enableSharedMemory = false` (its `-machine memory-backend=` can't be combined with `-numa node,memdev=`), and these `qemu.options`, beside `max-ram-below-4g=2G`:
 

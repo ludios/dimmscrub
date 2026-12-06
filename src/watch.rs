@@ -223,7 +223,7 @@ fn legend(restarted: bool) -> [Vec<(&'static str, &'static str, &'static str)>; 
         ("H", CYAN, "held"),
         ("R", MAGENTA, "being compared"),
         ("w h r", PLAIN, "the same, in under half of the cell"),
-        (":", BOLD, "the block in turn"),
+        (":", BOLD, "the window in turn"),
     ];
     [pass, now]
 }
@@ -248,23 +248,27 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
     let mut in_window = 0;
     let mut flipped = false;
     let mut in_turn = false;
-    // The last block that the cell has a part of.
-    let mut block = 0;
+    // The frames of the window in turn.
+    let turn = status.next / PAGE as u64..status.next.saturating_add(status.window_bytes) / PAGE as u64;
+    // The number of the cell's last frame.
+    let mut last = 0;
     for position in cell.start / seen.block_frames..=(cell.end - 1) / seen.block_frames {
-        block = seen.blocks[position as usize];
+        let block = seen.blocks[position as usize];
         // The cell's part of this block, as frame numbers.
         let laid = position * seen.block_frames;
         let first = block * seen.block_frames + cell.start.max(laid) - laid;
         let end = block * seen.block_frames + cell.end.min(laid + seen.block_frames) - laid;
         frames += end - first;
+        last = end - 1;
         tested += seen.tested.count(first..end);
         // Between scans, WINDOW_FILE still has the last scan's window.
         if scanning.is_some() {
             in_window += seen.window.count(first..end);
         }
         flipped |= status.flip_addresses.iter().any(|address| (first..end).contains(&(address / PAGE as u64)));
-        in_turn |= block == status.next && status.step != Step::Resting && seen.running;
+        in_turn |= first < turn.end && turn.start < end;
     }
+    in_turn &= status.step != Step::Resting && seen.running;
     if flipped {
         return ('B', ALARM);
     }
@@ -280,9 +284,9 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
         ('▒', GREEN)
     } else if in_turn {
         (':', BOLD)
-    } else if block < status.first {
+    } else if last < status.first / PAGE as u64 {
         ('?', DIM)
-    } else if block < status.next {
+    } else if last < status.next / PAGE as u64 {
         ('x', DIM)
     } else {
         ('░', DIM)
@@ -301,16 +305,16 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     let halted = resting || status.step == Step::Stopped;
     let mut facts = Vec::new();
 
-    let block = format!("block {} at {:#x}", status.next, status.next * seen.block_frames * PAGE as u64);
+    let window = format!("window {:#x}", status.next);
     let mut doing = match status.step {
         Step::Resting => "resting between passes".to_string(),
-        Step::AwaitingIdle => format!("{block} has waited {} for the machine to be idle", ago(status.since)),
-        Step::AwaitingMemory => format!("{block} has waited {} for the machine to have memory to spare", ago(status.since)),
-        Step::Preparing => format!("{block}: claiming the frames that the kernel can empty"),
-        Step::Writing => format!("{block}: writing pattern {} of 2 to its claimed frames", status.pattern),
-        Step::Holding => format!("{block}: holding pattern {} of 2 in its claimed frames", status.pattern),
-        Step::Comparing => format!("{block}: comparing its claimed frames with pattern {} of 2", status.pattern),
-        Step::Releasing => format!("{block}: giving its claimed frames back"),
+        Step::AwaitingIdle => format!("{window} has waited {} for the machine to be idle", ago(status.since)),
+        Step::AwaitingMemory => format!("{window} has waited {} for the machine to have memory to spare", ago(status.since)),
+        Step::Preparing => format!("{window}: claiming the frames that the kernel can empty"),
+        Step::Writing => format!("{window}: writing pattern {} of 2 to its claimed frames", status.pattern),
+        Step::Holding => format!("{window}: holding pattern {} of 2 in its claimed frames", status.pattern),
+        Step::Comparing => format!("{window}: comparing its claimed frames with pattern {} of 2", status.pattern),
+        Step::Releasing => format!("{window}: giving its claimed frames back"),
         Step::Stopped => "stopped".to_string(),
     };
     if !seen.running {
@@ -331,9 +335,9 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         if resting {
             when = format!("finished {}, after {}", clock(status.since), span(status.since.duration_since(status.started).unwrap_or_default()));
         }
-        pass = format!("{}, {when}; {} of {} blocks visited", status.pass, status.visited, status.blocks);
+        pass = format!("{}, {when}; {} of {} windows of {} visited", status.pass, status.visited, status.windows, size(status.window_bytes));
         if status.first > 0 {
-            pass += &format!("; a restart continued it at block {}", status.first);
+            pass += &format!("; a restart continued it at {:#x}", status.first);
         }
     }
     facts.push(("Pass", PLAIN, pass));
@@ -355,9 +359,9 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
     facts.push(("Tested", PLAIN, tested));
 
     if status.pass > 0 && !halted && seen.running {
-        let mut done = "not known before the first block is visited".to_string();
+        let mut done = "not known before the first window is visited".to_string();
         if status.visited > 0 {
-            let left = counted.mul_f64(status.blocks.saturating_sub(status.visited) as f64 / status.visited as f64);
+            let left = counted.mul_f64(status.windows.saturating_sub(status.visited) as f64 / status.visited as f64);
             done = format!("about {} (in {}) at this pass's pace so far", clock(now + left), span(left));
         }
         // With --within 0, a pass doesn't have a deadline.
@@ -612,12 +616,13 @@ mod tests {
     use super::*;
 
     /// Four blocks of 8 frames, the last one after a gap, with a pass that is writing a window
-    /// for block 2 and has found a flip in block 4.
+    /// as long as a block, in block 2, and has found a flip in block 4.
     fn seen() -> Seen {
         let mut status = Status::new();
         status.pass = 1;
-        status.next = 2;
-        status.blocks = 4;
+        status.window_bytes = 8 * PAGE as u64;
+        status.next = 16 * PAGE as u64;
+        status.windows = 4;
         status.visited = 2;
         status.step = Step::Writing;
         status.flips = 1;
@@ -657,19 +662,24 @@ mod tests {
         status.step = Step::Holding;
         assert_eq!(map(&seen, 4, 2), "██hx|H:▒░");
         assert_eq!(map(&seen, 2, 1), "hh");
-        // A scanner that has gone doesn't have a window, nor a block in turn.
+        // A scanner that has gone doesn't have claimed frames, nor a window in turn.
         seen.running = false;
         assert_eq!(map(&seen, 4, 2), "██▓x|░░▒░");
         seen.running = true;
         // Between scans, the last window doesn't show.
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingIdle;
-        status.first = 2;
+        status.first = 16 * PAGE as u64;
         assert_eq!(map(&seen, 8, 4), "████████|██??????|::::::::|█░░░░░░░");
+        // A window of half a block.
+        let status = seen.status.as_mut().unwrap();
+        status.first = 0;
+        status.window_bytes = 4 * PAGE as u64;
+        status.next = 20 * PAGE as u64;
+        assert_eq!(map(&seen, 8, 4), "████████|██xxxxxx|xxxx::::|█░░░░░░░");
         let status = seen.status.as_mut().unwrap();
         status.step = Step::Resting;
-        status.first = 0;
-        status.next = 5;
+        status.next = 40 * PAGE as u64;
         assert_eq!(map(&seen, 4, 2), "██▓x|xx▒x");
         seen.status = None;
         assert_eq!(map(&seen, 8, 4), "░░░░░░░░|░░░░░░░░|░░░░░░░░|░░░░░░░░");
@@ -684,7 +694,7 @@ mod tests {
         status.until = Some(now + Duration::from_secs(3));
         let facts = facts(&seen, now);
         let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
-        assert_eq!(text("Now"), "block 2 at 0x10000: writing pattern 1 of 2 to its claimed frames; 3 s left");
+        assert_eq!(text("Now"), "window 0x10000: writing pattern 1 of 2 to its claimed frames; 3 s left");
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) so far in pass 1, at 44 KiB/h");
         assert!(text("Done").starts_with("about ") && text("Done").ends_with(" (in 60 min) at this pass's pace so far"), "{}", text("Done"));
         assert_eq!(text("Machine"), "not watched yet");
@@ -706,11 +716,11 @@ mod tests {
         let facts = super::facts(&seen, now);
         let text = |label: &str| facts.iter().find(|fact| fact.0 == label).unwrap().2.clone();
         assert!(text("Now").starts_with("resting between passes; pass 2 starts ") && text("Now").ends_with(" (in 2.0 h)"), "{}", text("Now"));
-        assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 4 of 4 blocks visited"), "{}", text("Pass"));
+        assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 4 of 4 windows of 32 KiB visited"), "{}", text("Pass"));
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) in pass 1, at 52 KiB/h");
         assert!(facts.iter().all(|fact| fact.0 != "Done"));
         // A restart continued the pass, and forgot what it had tested before.
-        seen.status.as_mut().unwrap().first = 2;
+        seen.status.as_mut().unwrap().first = 16 * PAGE as u64;
         let facts = super::facts(&seen, now);
         assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1, since the restart, at 52 KiB/h");
     }
@@ -761,7 +771,7 @@ mod tests {
         assert_eq!(starts(200), ["█", "W"]);
         let lines = draw(&seen, 200, 40, false, SystemTime::now());
         assert!(lines.iter().any(|line| line.starts_with("█ ▓ ▒ tested") && line.ends_with("B flip since the scanner started")), "{lines:?}");
-        assert!(lines.iter().any(|line| line.starts_with("W being written") && line.ends_with(": the block in turn")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("W being written") && line.ends_with(": the window in turn")), "{lines:?}");
         // A narrow picture breaks the groups further, at entries.
         assert!(draw(&seen, 60, 40, false, SystemTime::now()).iter().all(|line| line.chars().count() <= 60));
         assert_eq!(starts(60), ["█", "W"]);

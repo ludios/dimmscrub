@@ -25,5 +25,4 @@ Ideas that aren't done:
 
 - claiming less than a pageblock, to reach the free and movable frames of pageblocks that have an unmovable page: the driver's interface allows it (a claim is a run of pages), but the kernel's check in `isolate_single_pageblock()` would have to look only at the run. `tools/pageblocks.py` says how much RAM that would add on a machine; it hadn't been run on aclank or xclank by 2026-12-05;
 - a quick first pass (hold of about 1 s) to find stuck bits soon after boot, at the cost of more migration in a short time;
-- DIMM temperature (spd5118 hwmon) in FLIP and pass lines;
-- a window size of dimmscrub's own choosing, instead of the memory block's (2 GiB on machines with 64 GiB or more), now that blocks aren't offlined.
+- DIMM temperature (spd5118 hwmon) in FLIP and pass lines.

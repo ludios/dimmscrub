@@ -12,7 +12,8 @@ cd "$(dirname "$self")/../.."
 
 vm=tests/vm/vm
 binary=/dimmscrub/target/debug/dimmscrub
-# Scans every block without waiting for the VM to be idle, and starts each pass right after the last.
+# Scans every window without waiting for the VM to be idle, and starts each pass right after the last.
+# With --every 0, each window is as large as dimmscrub allows: 1% of RAM, in whole pageblocks.
 dimmscrub="$binary --every 0 --within 0"
 
 # Run the shell code in $1 as root in the VM.
@@ -30,9 +31,13 @@ available_mib() {
     guest 'echo $(($(sed -nE "s/^MemAvailable: +([0-9]+) kB/\1/p" /proc/meminfo) / 1024))'
 }
 
-# The memory block (as its index) that guest physical address $1 is in.
-block_of() {
-    echo $(($1 / 0x$(guest 'cat /sys/devices/system/memory/block_size_bytes')))
+# The physical address, as dimmscrub logs it, of the window that guest physical address $1 is in,
+# for a dimmscrub whose log $2 says what size its windows are.
+window_of() {
+    local mib
+    mib=$(sed -nE 's/^<6>dimmscrub: windows of ([0-9]+) MiB; .*/\1/p' <<< "$2")
+    [[ -n $mib ]] || fail "dimmscrub didn't log the size of its windows: $2"
+    printf '0x%x' $(($1 / (mib << 20) * (mib << 20)))
 }
 
 # Start dimmscrub in the background with arguments $1, logging to /tmp/dimmscrub.log.
@@ -77,17 +82,22 @@ clean_up() {
     ' || fail "couldn't put the VM back the way it booted"
 }
 
-# A pass tests most of RAM, and logs what it tested of each block.
+# A pass tests most of RAM, in windows of 1% of RAM (in whole pageblocks of 2 MiB), and logs what it
+# tested of each window.
 test_pass() {
-    local log percent blocks
+    local log percent mib windows online
     log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1; echo exit=\$?")
     [[ $log == *exit=0 ]] || fail "dimmscrub failed: $log"
     percent=$(sed -nE 's/^<6>dimmscrub: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).*/\1/p' <<< "$log")
     [[ -n $percent ]] || fail "dimmscrub didn't log its coverage: $log"
     ((percent >= 60)) || fail "tested $percent% of RAM: $log"
-    blocks=$(guest 'grep -lx online /sys/devices/system/memory/memory*/state | wc -l')
-    (($(grep -cE '^<7>dimmscrub: block [0-9]+: (tested [0-9]+ of [0-9]+ MiB, 0 flips|nothing to test); pageblocks left out: ' <<< "$log") == blocks)) ||
-        fail "the log doesn't have a line for each of the $blocks blocks: $log"
+    mib=$(guest 'echo $(($(sed -nE "s/^MemTotal: +([0-9]+) kB/\1/p" /proc/meminfo) * 1024 / 100 / (2 << 20) * 2))')
+    grep -qE "^<6>dimmscrub: windows of $mib MiB; " <<< "$log" || fail "the windows aren't $mib MiB, 1% of RAM: $log"
+    windows=$(guest 'sed -n "s/^windows //p" /run/dimmscrub.status')
+    online=$(guest 'echo $(($(grep -lx online /sys/devices/system/memory/memory*/state | wc -l) * 0x$(cat /sys/devices/system/memory/block_size_bytes) >> 20))')
+    ((windows * mib >= online)) || fail "$windows windows of $mib MiB don't cover the $online MiB of the online blocks: $log"
+    (($(grep -cE '^<7>dimmscrub: window 0x[0-9a-f]+: (tested [0-9]+ of [0-9]+ MiB, 0 flips|nothing to test); pageblocks left out: ' <<< "$log") == windows)) ||
+        fail "the log doesn't have a line for each of the $windows windows: $log"
     ! grep -q FLIP <<< "$log" || fail "a flip in the VM's RAM: $log"
 }
 
@@ -128,21 +138,22 @@ test_sigterm() {
     log=$(guest "$dimmscrub --hold 4 2>&1 & pid=\$!
         python3 /dimmscrub/tests/vm/window.py > /dev/null || { kill -KILL \$pid; exit 1; }
         kill \$pid; wait \$pid; echo exit=\$?") || fail "window.py failed: $log"
-    grep -qE "block [0-9]+: scan abandoned" <<< "$log" || fail "dimmscrub didn't abandon a scan: $log"
+    grep -qE "window 0x[0-9a-f]+: scan abandoned" <<< "$log" || fail "dimmscrub didn't abandon a scan: $log"
     [[ $log == *exit=0 ]] || fail "dimmscrub failed: $log"
 }
 
 # A dimmscrub that is killed holds nothing afterwards: the kernel takes its frames back, and the next
 # dimmscrub tests them.
 test_sigkill() {
-    local block log
-    block=$(guest "$dimmscrub --hold 4 > /dev/null 2>&1 & pid=\$!
+    local window log
+    window=$(guest "$dimmscrub --hold 4 > /dev/null 2>&1 & pid=\$!
         python3 /dimmscrub/tests/vm/window.py > /dev/null; status=\$?
         sed -n 's/^next //p' /run/dimmscrub.status
         kill -KILL \$pid; wait \$pid
         exit \$status") || fail "window.py failed"
+    window=$(printf '0x%x' "$window")
     log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1")
-    grep -qE "^<7>dimmscrub: block $block: tested [1-9][0-9]* of " <<< "$log" || fail "block $block, whose window a killed dimmscrub held, wasn't tested: $log"
+    grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of " <<< "$log" || fail "window $window, whose frames a killed dimmscrub held, wasn't tested: $log"
 }
 
 # A second dimmscrub exits, with status 75, because a start after the first one has ended can succeed.
@@ -162,17 +173,17 @@ test_no_driver() {
     grep -q '^<2>dimmscrub: giving up: /dev/ramclaim is missing: ' <<< "$log" && [[ $log == *exit=1 ]] || fail "dimmscrub didn't give up with status 1: $log"
 }
 
-# A block whose scan fails (here because a limit on address space keeps the window from being
-# mapped) stops dimmscrub with status 75. The progress file doesn't count the block as done, so
-# that a restart tries it again.
-test_failed_block() {
-    local block log
+# A window whose scan fails (here because a limit on address space keeps a window of 128 MiB from
+# being mapped) stops dimmscrub with status 75. The progress file doesn't count the window as done,
+# so that a restart tries it again.
+test_failed_window() {
+    local window log
     local state=/tmp/dimmscrub-test-state
-    guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) 2 \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress"
-    log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $dimmscrub --hold 0 2>&1; echo exit=\$?")
-    block=$(sed -nE 's/^<4>dimmscrub: stopping for now: block ([0-9]+): Cannot allocate memory .*/\1/p' <<< "$log")
-    [[ $block == 2 && $log == *exit=75 ]] || fail "a failed block didn't stop dimmscrub with status 75: $log"
-    (($(guest "cut -d ' ' -f 2 $state/progress") <= block)) || fail "the progress file counts block $block as done: $(guest "cat $state/progress")"
+    guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) $((256 << 20)) \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress"
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 prlimit --as=$((64 << 20)) $dimmscrub --hold 0 --max-window 128 2>&1; echo exit=\$?")
+    window=$(sed -nE 's/^<4>dimmscrub: stopping for now: window (0x[0-9a-f]+): Cannot allocate memory .*/\1/p' <<< "$log")
+    [[ $window == 0x10000000 && $log == *exit=75 ]] || fail "a failed window didn't stop dimmscrub with status 75: $log"
+    (($(guest "cut -d ' ' -f 2 $state/progress") <= window)) || fail "the progress file counts window $window as done: $(guest "cat $state/progress")"
 }
 
 # The unit that docs/dimmscrub.nix installs loads the driver and runs dimmscrub, which logs to the journal at debug level, and stops cleanly.
@@ -188,7 +199,7 @@ test_service() {
         journalctl -o cat -p 7..7 _SYSTEMD_INVOCATION_ID=$id
     ')
     [[ $(head -n 1 <<< "$result") == "success 0" ]] || fail "the service failed: $result"
-    grep -qE '^dimmscrub: block [0-9]+: ' <<< "$result" || fail "the journal doesn't have a debug-level line from dimmscrub: $result"
+    grep -qE '^dimmscrub: window 0x[0-9a-f]+: ' <<< "$result" || fail "the journal doesn't have a debug-level line from dimmscrub: $result"
 }
 
 # Huge pages in their pool (hugetlb), free ones and ones in use, keep their number and their contents:
@@ -207,63 +218,65 @@ test_hugetlb() {
     [[ $(guest "cat $pool") == "$before" ]] || fail "the pool went from $before pages to $(guest "cat $pool"): $log"
 }
 
-# dimmscrub waits while a window would leave less than a tenth of RAM available, gives up a window if that happens during the wait, and tries the block again later.
+# dimmscrub waits while a window would leave less than a tenth of RAM available, gives up a window's
+# frames if that happens during the wait, and tries the window again later.
 test_memory_short() {
     local fill_mib
     guest 'mkdir -p /mnt/fill; mount -t tmpfs -o size=3G tmpfs /mnt/fill'
     # Leave 300 MiB available: less than a window (128 MiB) plus a tenth of RAM.
     fill_mib=$(($(available_mib) - 300))
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
-    start_dimmscrub '--hold 3'
-    await_log 'block 0: waiting until the machine has memory to spare' 5
+    start_dimmscrub '--hold 3 --max-window 128'
+    await_log 'window 0x0: waiting until the machine has memory to spare' 5
     guest '! grep -qx "step Holding" /run/dimmscrub.status' || fail "dimmscrub didn't wait"
     guest 'rm /mnt/fill/x'
     await_step Holding 15
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
-    await_log 'block 0: scan abandoned' 5
+    await_log 'window 0x0: scan abandoned' 5
     guest 'rm /mnt/fill/x'
-    await_log 'block 0: tested ' 30
-    guest "awk '/block 0: tested /{exit} /block 1:/{exit 1}' /tmp/dimmscrub.log" || fail "block 1 came before block 0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
+    await_log 'window 0x0: tested ' 30
+    guest "awk '/window 0x0: tested /{exit} /window 0x[1-9a-f][0-9a-f]*:/{exit 1}' /tmp/dimmscrub.log" ||
+        fail "another window came before window 0x0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
 }
 
 # A page that the kernel can't move (here, one that a pipe holds a reference to) keeps its
-# pageblock out of the window: dimmscrub tests the rest of the block, and doesn't write to the page.
+# pageblock out of the claim: dimmscrub tests the rest of the window, and doesn't write to the page.
 test_pinned() {
-    local address block log
+    local address window log
     address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /dimmscrub/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"
         for i in $(seq 100); do [ -s /tmp/pin.out ] && break; sleep 0.1; done; cat /tmp/pin.out')
     [[ $address == 0x* ]] || fail "pin.py didn't give an address: $address"
-    block=$(block_of "$address")
     log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 0 2>&1; true")
     grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the pass didn't finish: $log"
-    grep -qE "^<7>dimmscrub: block $block: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: [1-9]" <<< "$log" ||
-        fail "block $block, which has the pinned page at $address, wasn't tested without a pageblock: $log"
+    window=$(window_of "$address" "$log")
+    grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: [1-9]" <<< "$log" ||
+        fail "window $window, which has the pinned page at $address, wasn't tested without a pageblock: $log"
     # Bit b of byte n of the bitmap is frame 8 * n + b.
     guest "python3 -c 'import sys; frame = $address // 4096; bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read(); sys.exit(frame // 8 < len(bitmap) and bitmap[frame // 8] >> frame % 8 & 1)'" ||
         fail "dimmscrub counts the pinned page's frame at $address as tested"
     guest 'pgrep -f "/dimmscrub/tests/vm/[p]in.py" > /dev/null' || fail "pin.py is gone: $(guest 'cat /tmp/pin.out')"
 }
 
-# On an idle machine, the first block waits only to see that the machine is idle, and the holds
-# show that it still is, so the other blocks don't wait.
+# On an idle machine, the first window waits only to see that the machine is idle, and the holds
+# show that it still is, so the other windows don't wait.
 test_idle() {
     local log
-    # A block that waits until it's due waits about an hour, so the timeout catches that.
+    # A window that waits until it's due waits several minutes, so the timeout catches that.
     log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 1 --within 24 2>&1; true")
     grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "dimmscrub didn't log its coverage: $log"
-    [[ $(grep -c 'waiting until the machine is idle' <<< "$log") == 1 ]] && grep -q '^<7>dimmscrub: block 0: waiting until the machine is idle' <<< "$log" ||
-        fail "it wasn't block 0 alone that waited for the machine to be idle: $log"
-    ! grep -q 'due, so scanning' <<< "$log" || fail "a block was scanned because it was due: $log"
+    [[ $(grep -c 'waiting until the machine is idle' <<< "$log") == 1 ]] && grep -q '^<7>dimmscrub: window 0x0: waiting until the machine is idle' <<< "$log" ||
+        fail "it wasn't window 0x0 alone that waited for the machine to be idle: $log"
+    ! grep -q 'due, so scanning' <<< "$log" || fail "a window was scanned because it was due: $log"
 }
 
-# On a busy machine, each block waits until it is due, and the pass is spread over --within.
+# On a busy machine, each window waits until it is due, and the pass is spread over --within.
 test_busy() {
     local log
     # One busy CPU of the VM's two, at dimmscrub's nice level, and gone in 5 min even if the test
     # is cut short.
     log=$(guest "timeout 300 nice -n 19 sh -c 'while :; do :; done' & hog=\$!; start=\$(date +%s); $dimmscrub --passes 1 --hold 0 --within 0.02 2>&1; echo seconds=\$((\$(date +%s) - start)); kill \$hog || true")
     grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "dimmscrub didn't log its coverage: $log"
-    (($(grep -c 'due, so scanning although the machine is busy' <<< "$log") >= 10)) || fail "fewer than 10 blocks waited until due: $log"
+    (($(grep -c 'due, so scanning although the machine is busy' <<< "$log") >= 10)) || fail "fewer than 10 windows waited until due: $log"
     (($(sed -n 's/^seconds=//p' <<< "$log") >= 60)) || fail "the pass took less than 60 of the 72 s it was given: $log"
 }
 
@@ -271,25 +284,30 @@ test_busy() {
 # resting, unless the machine has booted since. Another boot's ID in the progress file stands for a
 # boot.
 test_progress() {
-    local next log
+    local next log window
     local state=/tmp/dimmscrub-test-state
     guest "rm -rf $state; mkdir $state"
     guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 > /dev/null 2>&1; true"
     next=$(guest "cut -d ' ' -f 2 $state/progress")
-    ((next > 0)) || fail "dimmscrub didn't scan a block in 10 s"
+    ((next > 0)) || fail "dimmscrub didn't scan a window in 10 s"
+    next=$(printf '0x%x' "$next")
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
+    # With --hold 0 and --every 24, the windows are smaller (a pageblock) than the ones that the
+    # progress was saved with.
     log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --every 24 2>&1")
-    grep -q "^<6>dimmscrub: continuing the current pass from block $next\$" <<< "$log" || fail "the pass didn't continue from block $next: $log"
-    [[ $(sed -nE 's/^<7>dimmscrub: block ([0-9]+): .*/\1/p' <<< "$log" | head -n 1) == "$next" ]] || fail "block $next wasn't the first one scanned: $log"
-    (($(sed -nE 's/^<7>dimmscrub: block ([0-9]+): .*/\1/p' <<< "$log" | sort -n | head -n 1) >= next)) || fail "a block below $next was scanned again: $log"
-    grep -q "counted from block $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
+    grep -q "^<6>dimmscrub: continuing the current pass from $next\$" <<< "$log" || fail "the pass didn't continue from $next: $log"
+    [[ $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log" | head -n 1) == "$next" ]] || fail "window $next wasn't the first one scanned: $log"
+    for window in $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log"); do
+        ((window >= next)) || fail "window $window, below $next, was scanned again: $log"
+    done
+    grep -q "counted from $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
     log=$(guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 --every 24 2>&1; true")
     next=$(guest "cut -d ' ' -f 2 $state/progress")
     ! grep -qE "next pass in|isn't a start time" <<< "$log" || fail "a restart after a boot kept resting, or found the progress file damaged: $log"
-    ((next > 0)) || fail "a restart after a boot didn't scan a block in 10 s: $log"
+    ((next > 0)) || fail "a restart after a boot didn't scan a window in 10 s: $log"
 }
 
 # `dimmscrub status` draws a pass in progress: first a held window, then tested frames. `dimmscrub
@@ -306,7 +324,7 @@ test_status() {
             sleep 0.1
         done
         echo \"\$picture\"")
-    grep -qE '^Now +block [0-9]+ at 0x[0-9a-f]+: holding pattern [12] of 2 in ' <<< "$picture" || fail "status didn't show a held pattern in 300 tries: $picture"
+    grep -qE '^Now +window 0x[0-9a-f]+: holding pattern [12] of 2 in ' <<< "$picture" || fail "status didn't show a held pattern in 300 tries: $picture"
     grep -qE '^ +0x[0-9a-f]+ .*[Hh]' <<< "$picture" || fail "the map doesn't show the held window: $picture"
     ! grep -q "isn't running" <<< "$picture" || fail "status took the scanner for gone: $picture"
     picture=$(guest "stat -c %a /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window | tr '\n' ' '; runuser -u nobody -- $binary status 2>&1; echo exit=\$?")
@@ -334,7 +352,7 @@ test_rescan() {
     stop_dimmscrub > /dev/null
 }
 
-all_tests=(pass inject flip sigterm sigkill second_instance no_driver failed_block service hugetlb memory_short pinned idle busy progress status rescan)
+all_tests=(pass inject flip sigterm sigkill second_instance no_driver failed_window service hugetlb memory_short pinned idle busy progress status rescan)
 
 main() {
     if [[ ${1:-} == test_* ]]; then

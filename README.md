@@ -8,25 +8,23 @@ Background scanner that tests physical RAM on Linux and reports bits that unexpe
 
 dimmscrub needs a kernel with the `ramclaim` driver, which mainline Linux doesn't have. The driver, and the small changes to the kernel's memory management that it needs, are the commits that the `prime` branch of https://github.com/ludios/linux has on top of the stable release it is based on (`git log --oneline v6.18.66..prime` lists them); `Documentation/misc-devices/ramclaim.rst` there describes it. Through `/dev/ramclaim`, root can claim RAM by frame number: the kernel moves whatever a run of frames holds to other frames and hands the run over, or refuses if something in it can't be moved. Without the driver, dimmscrub exits at start.
 
-For each memory block in `/sys/devices/system/memory`:
+dimmscrub goes through RAM one window at a time: a stretch of physical addresses, as long as the window size (see below) and starting at a multiple of it, that has a part of a memory block that `/sys/devices/system/memory` lists as online. For each window:
 
-1. Claim the block's frames, a pageblock (2 MiB) at a time. The kernel moves other programs' pages, and cached pages of files, out of the pageblock. It refuses a pageblock in which something can't be moved, and dimmscrub leaves that one out.
-2. Map the claimed frames: they are the window.
+1. Claim the window's frames, a pageblock (2 MiB) at a time. The kernel moves other programs' pages, and cached pages of files, out of the pageblock. It refuses a pageblock in which something can't be moved, and dimmscrub leaves that one out.
+2. Map the claimed frames.
 3. For a pattern (a hash of each word's position, seeded anew in each pass) and then for its
    complement: write, `clflush`, wait `--hold` seconds, compare.
 4. Give the frames back.
 
-A window's frames are dimmscrub's alone, and stay where they are, until it gives them back; if dimmscrub is killed, the kernel takes them back.
+The claimed frames are dimmscrub's alone, and stay where they are, until it gives them back; if dimmscrub is killed, the kernel takes them back.
 
-The kernel keeps the pages that it can't move (mostly its own data: slab caches, page tables) apart from the others by pageblock, and at present it refuses a claim of any part of a pageblock that has one such page. So dimmscrub doesn't reach those pageblocks, which can be a fifth of RAM or more on a machine with large file system caches. It doesn't reach a pageblock in which a page is pinned at the moment (for direct I/O, or by a device) either, nor one that has a huge page of a hugetlb pool. Each pass logs how much of RAM was actually tested, and each block's line in the log says how many of its pageblocks were left out.
+The kernel keeps the pages that it can't move (mostly its own data: slab caches, page tables) apart from the others by pageblock, and at present it refuses a claim of any part of a pageblock that has one such page. So dimmscrub doesn't reach those pageblocks, which can be a fifth of RAM or more on a machine with large file system caches. It doesn't reach a pageblock in which a page is pinned at the moment (for direct I/O, or by a device) either, nor one that has a huge page of a hugetlb pool. Each pass logs how much of RAM was actually tested, and each window's line in the log says how many of its pageblocks were left out.
 
-Peak memory use is one memory block: `cat /sys/devices/system/memory/block_size_bytes`
-(128 MiB on most x86-64 machines, up to 2 GiB on bare metal with 64 GiB or more). The files
-for `dimmscrub watch` take a few MiB more (see Side effects).
+Peak memory use is one window. dimmscrub picks the window size at start, and logs it: the smallest number of pageblocks with which a pass takes at most half of `--every` on a machine that stays idle, so that a machine that is idle only half the time still gets a pass every `--every` hours. On a machine that stays idle, each window costs two holds of `--hold` seconds, plus claiming, writing twice and comparing twice its frames at 512 MiB/s (see Running), so a pass over R bytes of RAM in windows of W bytes takes about R / W × 2 × hold + 5 × R / (512 MiB/s). A window has at most `--max-window` MiB, by default the lesser of 512 MiB and 1% of RAM. With the other defaults, the window is 52 MiB on a machine with 16 GiB of RAM, 206 MiB with 64 GiB, and 426 MiB with 128 GiB; from about 150 GiB on, it is 512 MiB, and a pass on an idle machine takes longer than half of `--every`. The files for `dimmscrub watch` take a few MiB more (see Side effects).
 
 ## When it scans
 
-A pass over all blocks starts at most once every `--every` hours (11), except that a boot ends the wait for the next pass. In a pass, the next block is scanned as soon as the machine is idle. While the machine is busy, a block waits until it is due: the blocks left in the pass are spread evenly over the time left until `--within` hours (72) after the pass started. So a machine that is mostly idle gets a pass every 11 hours, if a pass takes less than that. As 11 doesn't divide 24, those passes start at times of day that keep changing, so that RAM gets tested at the temperatures of both day and night. A machine that is idle only at night does most of its scanning at night: until then, a pass that starts by day scans a block only when one falls due. A machine that is never idle still gets a pass every three days. Whatever its deadline, a block also waits while memory is short (see below).
+A pass over all windows starts at most once every `--every` hours (11), except that a boot ends the wait for the next pass. In a pass, the next window is scanned as soon as the machine is idle. While the machine is busy, a window waits until it is due: the windows left in the pass are spread evenly over the time left until `--within` hours (72) after the pass started. So a machine that is mostly idle gets a pass every 11 hours, if a pass takes less than that. As 11 doesn't divide 24, those passes start at times of day that keep changing, so that RAM gets tested at the temperatures of both day and night. A machine that is idle only at night does most of its scanning at night: until then, a pass that starts by day scans a window only when one falls due. A machine that is never idle still gets a pass every three days. Whatever its deadline, a window also waits while memory is short (see below).
 
 The machine counts as idle while its DRAM traffic averages under `--idle-traffic` MB/s.
 dimmscrub reads that traffic, for the tasks of every resctrl group, from the CPU's memory
@@ -36,14 +34,14 @@ one of the two L3 caches of a Ryzen 9955HX in our testing), and over a time in w
 group was removed, it goes by CPU time instead: the machine counts as idle while less than
 `--idle-cpu` percent of it is busy (neither idle nor waiting for IO). dimmscrub measures only
 while it sleeps itself, so that its own work doesn't count: over each window's holds, and over
-each minute (or less, until the block is due) that a block waits. A hold shorter than a second
-is too short to tell whether the machine is idle, so with `--hold` under 1, the block after each
-scanned window waits for at least one watch of a minute (or less, until the block is due), even
-on an idle machine.
+each minute (or less, until the window is due) that a window waits. A hold shorter than a second
+is too short to tell whether the machine is idle, so with `--hold` under 1, the window after each
+scanned window waits for at least one watch of a minute (or less, until it is due), even on an
+idle machine.
 
 Under systemd, `StateDirectory=dimmscrub` (as in `docs/dimmscrub.service`) gives dimmscrub `/var/lib/dimmscrub`, where it keeps the current pass's progress. A restart then continues the pass where it stopped, or keeps waiting for the next pass (unless the machine has booted since the wait began), instead of starting a pass at once. A pass whose deadline went by while dimmscrub wasn't running gets a whole `--within` hours again.
 
-dimmscrub exits with status 1 when a check at start fails: for a kernel without the ramclaim driver, or for pages that aren't 4 KiB, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, or a block whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the block that failed.
+dimmscrub exits with status 1 when a check at start fails: for a kernel without the ramclaim driver, or for pages that aren't 4 KiB, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, or a window whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the window that failed.
 
 ## Requirements
 
@@ -54,8 +52,8 @@ dimmscrub exits with status 1 when a check at start fails: for a kernel without 
   before dimmscrub starts: `docs/dimmscrub.service` loads it, through systemd's
   `modprobe@.service` (systemd 245 or later); to run dimmscrub without that unit,
   `modprobe ramclaim` first
-- `CONFIG_MEMORY_HOTPLUG`, for the memory blocks in `/sys/devices/system/memory`, which
-  dimmscrub scans one after another
+- `CONFIG_MEMORY_HOTPLUG`, for the memory blocks in `/sys/devices/system/memory`, which tell
+  dimmscrub where RAM is
 - root (`/dev/ramclaim` needs `CAP_SYS_ADMIN`)
 
 dimmscrub hasn't been run on a machine with several NUMA nodes since it claims frames this way. The kernel moves a claimed frame's page to another frame of the same node if it can.
@@ -81,7 +79,7 @@ below except `--passes` and `--inject`, named after the flag (`idleTraffic` for
 
     journalctl -u dimmscrub -p crit          # flips
     journalctl -u dimmscrub -p info          # plus a coverage line per pass, and waits for memory
-    journalctl -u dimmscrub                  # plus a few lines per block
+    journalctl -u dimmscrub                  # plus a few lines per window
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -92,12 +90,13 @@ below except `--passes` and `--inject`, named after the flag (`idleTraffic` for
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 5 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy |
 | `--max-pressure PERCENT` | 1.0 | don't start a window while PSI memory `some avg10` is above this |
+| `--max-window MIB` | 512, or 1% of RAM if less | the most RAM that a window may have (see "How it reaches RAM it does not own" for the window size) |
 | `--inject` | | flip one bit in the first window, to test the alert and retirement path |
 
 It sets its own `oom_score_adj` to 1000 and nice level to 19. It claims, writes and compares a
 window at 512 MiB/s, so that other programs keep nearly all of the memory bandwidth (a claim makes
 the kernel move other programs' pages out of the claimed frames, and fill the frames with zeroes);
-a 2 GiB block thus takes about 20 s of this on top of its holds. It starts a window only when
+a 512 MiB window thus takes about 5 s of this on top of its holds. It starts a window only when
 that leaves a tenth of RAM available, and drops the window if availability falls below a
 tenth during the wait.
 
@@ -129,17 +128,17 @@ Both need root, because the picture is made of physical frame numbers, which the
 
 Between passes, the picture is of the pass that ended: "Now" says when the next one starts, "Pass" when the last one finished and how long it took, and "Tested" how much of RAM it tested.
 
-The map is physical RAM in address order, one memory block after another. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
+The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
 
 - `B`: a flip was found in the cell.
-- `W`, `H`, `R`: the window that dimmscrub has now has frames in the cell, and is being written, held, or compared. The letter is in lower case where the window has under half of the cell's frames.
+- `W`, `H`, `R`: the frames that dimmscrub has claimed now include some of the cell's, and are being written, held, or compared. The letter is in lower case where they are under half of the cell's frames.
 - `█`, `▓`, `▒`: this pass has tested all of the cell's frames, half of them or more, or fewer.
-- `:`: it is the turn of the cell's block.
-- `?`: the pass visited the cell's block before dimmscrub was restarted. A restart continues the pass, but forgets which frames the pass had tested.
-- `x`: the pass visited the cell's block and couldn't claim any of the cell's frames.
-- `░`: the pass hasn't reached the cell's block yet.
+- `:`: the cell has frames in the window whose turn it is.
+- `?`: the pass got past the cell before dimmscrub was restarted. A restart continues the pass, but forgets which frames the pass had tested.
+- `x`: the pass got past the cell and couldn't claim any of its frames.
+- `░`: the pass hasn't reached the cell yet.
 
-"Done" extrapolates from the blocks that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
+"Done" extrapolates from the windows that the pass has visited so far. A pass speeds up while the machine is idle and slows down while it is busy, so this is a guess; it comes with the pass's deadline, which is `--within` after the pass's start (the pass above doesn't have one). Once the scanner has stopped, the picture keeps what the scanner had tested, and says that it isn't running. "Machine" is what dimmscrub measured during its last hold or wait, with the limit (`--idle-traffic` or `--idle-cpu`) that it compared this with.
 
 ## When it finds something
 
@@ -201,7 +200,7 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
 - A memory block can't be taken offline while dimmscrub has frames of it.
 - Huge pages of a hugetlb pool, free or in use, are left alone: the kernel refuses a pageblock
   that has one, so the RAM of the pools isn't tested.
-- A window's frames don't count as dimmscrub's memory anywhere (not in its RSS, nor against a
+- Claimed frames don't count as dimmscrub's memory anywhere (not in its RSS, nor against a
   cgroup's limit): while dimmscrub has them, `MemFree` and `MemAvailable` are lower by about the
   window's size, and for some seconds after it gives them back, they can still be lower by a
   part of it.
