@@ -41,7 +41,7 @@ idle machine.
 
 Under systemd, `StateDirectory=dimmscrub` (as in `docs/dimmscrub.service`) gives dimmscrub `/var/lib/dimmscrub`, where it keeps the current pass's progress. A restart then continues the pass where it stopped, or keeps waiting for the next pass (unless the machine has booted since the wait began), instead of starting a pass at once. A pass whose deadline went by while dimmscrub wasn't running gets a whole `--within` hours again.
 
-dimmscrub exits with status 1 when a check at start fails: for a kernel without the ramclaim driver, or for pages that aren't 4 KiB, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, or a window whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the window that failed.
+dimmscrub exits with status 1 when a check at start fails: for a kernel without the ramclaim driver, for pages that aren't 4 KiB, or for a `--max-window` so large that a window would never leave a tenth of RAM available, for example. It exits with status 75 after any other failure, such as another dimmscrub holding the lock, or a window whose scan failed. The log says why. `docs/dimmscrub.service` restarts dimmscrub 5 minutes after status 75, but not after status 1. With the progress file, the restart continues the pass at the window that failed.
 
 ## Requirements
 

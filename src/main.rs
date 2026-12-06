@@ -1638,13 +1638,31 @@ fn check() -> io::Result<(u64, u64)> {
         return Err(io::Error::new(io::ErrorKind::Unsupported, format!("pages here are {page} bytes, but dimmscrub supports only 4 KiB pages")));
     }
     let block_bytes = block_size()?;
+    if block_bytes == 0 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "the kernel says that memory blocks have 0 bytes"));
+    }
     let pageblock = pageblock_bytes(&open_ramclaim()?)?;
     Ok((block_bytes, pageblock as u64))
 }
 
-/// Scan the windows of the memory blocks (of `block_bytes` each) until stopped or `config.passes`
-/// is reached. `pageblock`: bytes per pageblock, of which a window has a whole number.
-fn start(config: &Config, block_bytes: u64, pageblock: u64) -> io::Result<()> {
+/// Bytes per window for `config` on this machine (see `window_bytes`), logged with about how long
+/// a pass takes on a machine that stays idle. `pageblock`: bytes per pageblock.
+/// Fails if a window would never leave a tenth of RAM available, as `memory_to_spare` requires.
+fn pick_window(config: &Config, pageblock: u64) -> io::Result<u64> {
+    let ram = meminfo("MemTotal");
+    let max = config.max_window.unwrap_or((512 << 20).min(ram / 100));
+    let window_bytes = window_bytes(ram, config.hold, config.every, max, pageblock);
+    if window_bytes + ram / 10 > ram {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("windows of {} MiB would never leave a tenth of RAM available; lower --max-window", window_bytes >> 20)));
+    }
+    let hours = idle_pass(ram, config.hold, window_bytes) / 3600.0;
+    log(INFO, &format!("windows of {} MiB; a pass takes about {hours:.1} h on a machine that stays idle", window_bytes >> 20));
+    Ok(window_bytes)
+}
+
+/// Scan the windows (of `window_bytes` each) of the memory blocks (of `block_bytes` each) until
+/// stopped or `config.passes` is reached.
+fn start(config: &Config, block_bytes: u64, window_bytes: u64) -> io::Result<()> {
     if let Err(error) = mount_resctrl() {
         log(WARNING, &format!("could not mount resctrl on {RESCTRL}: {error}"));
     }
@@ -1653,11 +1671,6 @@ fn start(config: &Config, block_bytes: u64, pageblock: u64) -> io::Result<()> {
     } else {
         log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while CPU use stays under {}%", config.idle_cpu));
     }
-    let ram = meminfo("MemTotal");
-    let max = config.max_window.unwrap_or((512 << 20).min(ram / 100));
-    let window_bytes = window_bytes(ram, config.hold, config.every, max, pageblock);
-    let hours = idle_pass(ram, config.hold, window_bytes) / 3600.0;
-    log(INFO, &format!("windows of {} MiB; a pass takes about {hours:.1} h on a machine that stays idle", window_bytes >> 20));
     let mut status = Status::new();
     status.window_bytes = window_bytes;
     let mut scanner = Scanner {
@@ -1713,7 +1726,8 @@ fn main() {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
     let _lock = lock().unwrap_or_else(|error| stop_for_now(error));
     let (block_bytes, pageblock) = check().unwrap_or_else(|error| give_up(error));
-    start(&config, block_bytes, pageblock).unwrap_or_else(|error| stop_for_now(error));
+    let window_bytes = pick_window(&config, pageblock).unwrap_or_else(|error| give_up(error));
+    start(&config, block_bytes, window_bytes).unwrap_or_else(|error| stop_for_now(error));
 }
 
 #[cfg(test)]

@@ -173,6 +173,15 @@ test_no_driver() {
     grep -q '^<2>dimmscrub: giving up: /dev/ramclaim is missing: ' <<< "$log" && [[ $log == *exit=1 ]] || fail "dimmscrub didn't give up with status 1: $log"
 }
 
+# A window that would never leave a tenth of RAM available makes dimmscrub give up at start, with
+# status 1.
+test_huge_window() {
+    local log
+    log=$(guest "$dimmscrub --max-window 100000 2>&1; echo exit=\$?")
+    grep -q '^<2>dimmscrub: giving up: windows of 100000 MiB would never leave a tenth of RAM available; ' <<< "$log" && [[ $log == *exit=1 ]] ||
+        fail "dimmscrub didn't give up with status 1: $log"
+}
+
 # A window whose scan fails (here because a limit on address space keeps a window of 128 MiB from
 # being mapped) stops dimmscrub with status 75. The progress file doesn't count the window as done,
 # so that a restart tries it again.
@@ -356,7 +365,7 @@ test_rescan() {
     stop_dimmscrub > /dev/null
 }
 
-all_tests=(pass inject flip sigterm sigkill second_instance no_driver failed_window service hugetlb memory_short pinned idle busy progress status rescan)
+all_tests=(pass inject flip sigterm sigkill second_instance no_driver huge_window failed_window service hugetlb memory_short pinned idle busy progress status rescan)
 
 main() {
     if [[ ${1:-} == test_* ]]; then
