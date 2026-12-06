@@ -3,8 +3,9 @@
 //! STATUS_FILE, TESTED_FILE and WINDOW_FILE.
 
 use std::fs;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -144,12 +145,7 @@ fn clock(time: SystemTime) -> String {
 
 /// Whether a process with the ID `pid` exists.
 fn alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // Signal 0 isn't sent; the kernel only says whether we could send one, and it refuses us
-    // (EPERM) only for a process that exists.
-    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// What there is to draw.
@@ -468,7 +464,7 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
 /// The terminal's width and height in characters, if standard output is a terminal that knows
 /// its size (one behind a serial line may not).
 fn terminal_size() -> Option<(usize, usize)> {
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let mut size = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
     if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut size) } != 0 || size.ws_col == 0 || size.ws_row == 0 {
         return None;
     }
@@ -511,7 +507,7 @@ impl Terminal {
     /// Fails unless standard input and standard output are terminals.
     fn take() -> io::Result<Terminal> {
         let mut settings: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::isatty(1) } != 1 || unsafe { libc::tcgetattr(0, &mut settings) } != 0 {
+        if !io::stdout().is_terminal() || unsafe { libc::tcgetattr(0, &mut settings) } != 0 {
             return Err(io::Error::other("watch needs a terminal; `dimmscrub status` prints the same picture once"));
         }
         let mut quiet = settings;
@@ -565,6 +561,9 @@ pub fn watch() -> io::Result<()> {
     action.sa_sigaction = on_resize as extern "C" fn(libc::c_int) as usize;
     let status = unsafe { libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut()) };
     assert_eq!(status, 0, "sigaction(SIGWINCH) failed");
+    // Unlike io::stdin(), which reads ahead into a buffer that `poll` can't see, this reads only
+    // what it is asked for.
+    let mut input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
     while !STOP.load(Ordering::Relaxed) {
         let (width, height) = terminal_size().unwrap_or((80, 24));
         let seen = Seen::read()?;
@@ -581,21 +580,18 @@ pub fn watch() -> io::Result<()> {
         let mut stdout = io::stdout().lock();
         stdout.write_all(picture.as_bytes())?;
         stdout.flush()?;
-        let mut stdin = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        if unsafe { libc::poll(&mut stdin, 1, 1000) } <= 0 {
+        let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut ready, 1, 1000) } <= 0 {
             continue;
         }
         let mut pressed = [0u8; 64];
-        let count = unsafe { libc::read(0, pressed.as_mut_ptr().cast(), pressed.len()) };
-        let interrupted = count < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
-        if interrupted {
-            continue;
-        }
-        // A read that gives nothing, or fails for good, means that the terminal has hung up.
-        if count <= 0 {
-            break;
-        }
-        let pressed = &pressed[..count as usize];
+        let count = match input.read(&mut pressed) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // A read that gives nothing, or fails for good, means that the terminal has hung up.
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let pressed = &pressed[..count];
         // Before q, which may come in the same read.
         if may_ask && pressed.contains(&b'r') {
             // Several viewers may ask at once, and whichever file is there asks.
@@ -775,5 +771,11 @@ mod tests {
         // A narrow picture breaks the groups further, at entries.
         assert!(draw(&seen, 60, 40, false, SystemTime::now()).iter().all(|line| line.chars().count() <= 60));
         assert_eq!(starts(60), ["█", "W"]);
+    }
+
+    #[test]
+    fn only_a_process_that_exists_is_alive() {
+        assert!(alive(std::process::id()));
+        assert!(!alive(0) && !alive(u32::MAX));
     }
 }
