@@ -805,6 +805,11 @@ impl BadPages {
 /// Push `bytes` at `start` out of the CPU caches, so the next read comes from the DIMM. The
 /// `bytes` at `start` must all be valid for reads.
 unsafe fn evict_from_cache(start: *const u8, bytes: usize) {
+    // Where `start` isn't at the start of a line, the loop below would flush the line of `start`,
+    // which needn't be mapped when there are 0 bytes.
+    if bytes == 0 {
+        return;
+    }
     // A non-temporal store isn't ordered before a later clflush of its line without a fence, and
     // a store that went to a cached line could otherwise stay in the cache.
     unsafe { std::arch::x86_64::_mm_mfence() };
