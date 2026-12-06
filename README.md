@@ -127,7 +127,7 @@ Both need root, because the picture is made of physical frame numbers, which the
     Machine  idle when last watched: 0.0% of CPU time busy (idle below 5%)
     Flips    none since the scanner started
     █ ▓ ▒ tested: all of the cell, half or more, less   x not tested   ░ not reached yet   B flip since the scanner started
-    W being written   H held   R being compared   w h r the same, in under half of the cell   : the window in turn
+    W being written   H held   R being compared   w h r the same, in under half of the cell   : also in window
 
 On a terminal, the picture is in color, as in the [screenshot](#dimmscrub) at the top.
 
@@ -138,7 +138,7 @@ The map is physical RAM in address order, one memory block after another, withou
 - `B`: a flip was found in the cell.
 - `W`, `H`, `R`: the frames that dimmscrub has claimed now include some of the cell's, and are being written, held, or compared. The letter is in lower case where they are under half of the cell's frames.
 - `█`, `▓`, `▒`: this pass has tested all of the cell's frames, half of them or more, or fewer.
-- `:`: the cell has frames in the window whose turn it is.
+- `:`: the cell has frames in the window that "Now" names.
 - `?`: the pass got past the cell before dimmscrub was restarted. A restart continues the pass, but forgets which frames the pass had tested.
 - `x`: the pass got past the cell and couldn't claim any of its frames.
 - `░`: the pass hasn't reached the cell yet.

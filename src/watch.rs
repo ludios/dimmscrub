@@ -223,7 +223,7 @@ fn legend(restarted: bool) -> [Vec<(&'static str, &'static str, &'static str)>; 
         ("H", CYAN, "held"),
         ("R", MAGENTA, "being compared"),
         ("w h r", PLAIN, "the same, in under half of the cell"),
-        (":", BOLD, "the window in turn"),
+        (":", BOLD, "also in window"),
     ];
     [pass, now]
 }
@@ -248,7 +248,7 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
     let mut in_window = 0;
     let mut flipped = false;
     let mut in_turn = false;
-    // The frames of the window in turn.
+    // The frames of the window that the "Now" line names.
     let turn = status.next / PAGE as u64..status.next.saturating_add(status.window_bytes) / PAGE as u64;
     // The number of the cell's last frame.
     let mut last = 0;
@@ -662,7 +662,7 @@ mod tests {
         status.step = Step::Holding;
         assert_eq!(map(&seen, 4, 2), "██hx|H:▒░");
         assert_eq!(map(&seen, 2, 1), "hh");
-        // A scanner that has gone doesn't have claimed frames, nor a window in turn.
+        // A scanner that has gone doesn't have claimed frames, nor a window that the "Now" line names.
         seen.running = false;
         assert_eq!(map(&seen, 4, 2), "██▓x|░░▒░");
         seen.running = true;
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(starts(200), ["█", "W"]);
         let lines = draw(&seen, 200, 40, false, SystemTime::now());
         assert!(lines.iter().any(|line| line.starts_with("█ ▓ ▒ tested") && line.ends_with("B flip since the scanner started")), "{lines:?}");
-        assert!(lines.iter().any(|line| line.starts_with("W being written") && line.ends_with(": the window in turn")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("W being written") && line.ends_with(": also in window")), "{lines:?}");
         // A narrow picture breaks the groups further, at entries.
         assert!(draw(&seen, 60, 40, false, SystemTime::now()).iter().all(|line| line.chars().count() <= 60));
         assert_eq!(starts(60), ["█", "W"]);
