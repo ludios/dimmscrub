@@ -34,9 +34,10 @@ const PACE: f64 = 512.0 * 1024.0 * 1024.0;
 const CHUNK: usize = 256 * 1024;
 /// How long the machine is watched at a time while a window waits for it to be idle.
 const IDLE_SAMPLE: Duration = Duration::from_secs(60);
-/// However few CPUs the machine has, it counts as idle by CPU use while less than this many CPUs'
-/// worth of time is busy.
+/// However few CPUs the machine has, it counts as idle by CPU use while under this many are busy.
 const MIN_IDLE_CPUS: f64 = 0.5;
+/// Clock ticks per second in /proc/stat, which on x86-64 is always 100.
+const USER_HZ: f64 = 100.0;
 const MEMORY_SYSFS: &str = "/sys/devices/system/memory";
 const RESCTRL: &str = "/sys/fs/resctrl";
 /// The kernel's ramclaim driver, through which we claim frames by their number. It isn't in
@@ -86,7 +87,7 @@ struct Config {
     /// The machine is idle while DRAM traffic stays below this many bytes per second.
     idle_traffic: f64,
     /// Where DRAM traffic can't be counted: the machine is idle while less than this percentage
-    /// of its CPU time is busy, or less than MIN_IDLE_CPUS CPUs' worth (`idle_cpus`).
+    /// of its CPUs are busy, or less than MIN_IDLE_CPUS (`idle_cpus`).
     idle_cpu: f64,
     /// Don't start a window while the 10 s memory pressure average (PSI "some", in percent) is
     /// above this.
@@ -297,32 +298,28 @@ fn dram_traffic(root: &Path) -> Option<Traffic> {
     Some(traffic)
 }
 
-/// CPU time since boot, and the CPUs that it is shared among now.
-struct CpuTicks {
-    /// Clock ticks, summed over all CPUs, that were neither idle nor waiting for IO.
-    busy: u64,
-    /// Clock ticks, summed over all CPUs.
-    total: u64,
-    /// How many CPUs are online.
-    online: u64,
-}
-
-fn cpu_ticks() -> CpuTicks {
+/// Clock ticks (USER_HZ) since boot during which a CPU was neither idle nor waiting for IO, summed
+/// over all CPUs, including those that have gone offline.
+fn busy_ticks() -> u64 {
     let text = fs::read_to_string("/proc/stat").expect("cannot read /proc/stat");
     let line = text.lines().next().and_then(|line| line.strip_prefix("cpu ")).expect("bad /proc/stat");
-    // user nice system idle iowait irq softirq steal
     let ticks: Vec<u64> = line.split_whitespace().take(8).map(|ticks| ticks.parse().expect("bad /proc/stat")).collect();
-    let total = ticks.iter().sum::<u64>();
-    // The sum is followed by a line for each online CPU, such as "cpu0 ...".
-    let online = text.lines().filter(|line| line.strip_prefix("cpu").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))).count();
-    assert!(online > 0, "/proc/stat doesn't list any online CPU");
-    CpuTicks { busy: total - ticks[3] - ticks[4], total, online: online as u64 }
+    let [user, nice, system, _idle, _iowait, irq, softirq, steal] = ticks[..] else {
+        panic!("bad /proc/stat");
+    };
+    user + nice + system + irq + softirq + steal
 }
 
-/// How many CPUs' worth of time may be busy while a machine with `online` CPUs counts as idle by
-/// CPU use: `config.idle_cpu` percent of them, but at least MIN_IDLE_CPUS.
-fn idle_cpus(config: &Config, online: u64) -> f64 {
-    (config.idle_cpu / 100.0 * online as f64).max(MIN_IDLE_CPUS)
+fn online_cpus() -> u64 {
+    let count = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    assert!(count > 0, "sysconf(_SC_NPROCESSORS_ONLN) failed");
+    count as u64
+}
+
+/// How many busy CPUs a machine with `online` CPUs must stay under to count as idle by CPU use:
+/// `percent` (`--idle-cpu`) of them, but at least MIN_IDLE_CPUS.
+fn idle_cpus(percent: f64, online: u64) -> f64 {
+    (percent / 100.0 * online as f64).max(MIN_IDLE_CPUS)
 }
 
 /// How busy the machine was for some time.
@@ -339,13 +336,13 @@ struct Activity {
     at: Instant,
     /// From `dram_traffic`.
     traffic: Option<Traffic>,
-    /// From `cpu_ticks`.
-    cpu: CpuTicks,
+    /// From `busy_ticks`.
+    busy_ticks: u64,
 }
 
 impl Activity {
     fn now() -> Activity {
-        Activity { at: Instant::now(), traffic: dram_traffic(Path::new(RESCTRL)), cpu: cpu_ticks() }
+        Activity { at: Instant::now(), traffic: dram_traffic(Path::new(RESCTRL)), busy_ticks: busy_ticks() }
     }
 
     /// How busy the machine has been since this reading: by DRAM traffic where both readings
@@ -369,13 +366,10 @@ impl Activity {
             let text = format!("DRAM traffic {:.0} MB/s (idle below {:.0})", rate / 1e6, config.idle_traffic / 1e6);
             return Load { idle: rate < config.idle_traffic, text };
         }
-        // The kernel's iowait can go down, and so can idle when a CPU goes offline.
-        let busy  = now.cpu.busy.saturating_sub(self.cpu.busy);
-        let total = now.cpu.total.saturating_sub(self.cpu.total);
-        let cpus  = busy as f64 / total.max(1) as f64 * now.cpu.online as f64;
-        let limit = idle_cpus(config, now.cpu.online);
-        let text = format!("{cpus:.2} of {} CPUs busy (idle below {limit:.2})", now.cpu.online);
-        Load { idle: cpus < limit, text }
+        let busy  = now.busy_ticks.saturating_sub(self.busy_ticks) as f64 / USER_HZ / seconds;
+        let limit = idle_cpus(config.idle_cpu, online_cpus());
+        let text = format!("{busy:.2} CPUs busy (idle below {limit:.2})");
+        Load { idle: busy < limit, text }
     }
 }
 
@@ -1704,8 +1698,7 @@ fn start(config: &Config, block_bytes: u64, window_bytes: u64) -> io::Result<()>
     if dram_traffic(Path::new(RESCTRL)).is_some() {
         log(INFO, &format!("the machine counts as idle while DRAM traffic stays under {} MB/s", config.idle_traffic / 1e6));
     } else {
-        let online = cpu_ticks().online;
-        log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while CPU use stays under {:.2} of its {online} CPUs", idle_cpus(config, online)));
+        log(INFO, &format!("DRAM traffic can't be counted; the machine counts as idle while under {:.2} CPUs are busy", idle_cpus(config.idle_cpu, online_cpus())));
     }
     let mut status = Status::new();
     status.window_bytes = window_bytes;
@@ -1879,6 +1872,14 @@ mod tests {
         // Windows of four blocks.
         assert_eq!(windows(&[0, 1, 3, 4].map(|index| Block { index }), 8, 32), [0, 32]);
         assert!(windows(&[], 8, 4).is_empty());
+    }
+
+    #[test]
+    fn the_busy_cpus_of_an_idle_machine_are_a_share_of_its_cpus_but_at_least_half_a_cpu() {
+        assert_eq!(idle_cpus(10.0, 2),  0.5);
+        assert_eq!(idle_cpus(10.0, 5),  0.5);
+        assert_eq!(idle_cpus(10.0, 32), 3.2);
+        assert_eq!(idle_cpus(0.0,  32), 0.5);
     }
 
     #[test]
