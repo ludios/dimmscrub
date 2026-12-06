@@ -420,10 +420,9 @@ fn facts(seen: &Seen, now: SystemTime) -> Vec<(&'static str, &'static str, Strin
         // Whether the picture is of a pass that goes on is otherwise for the reader to work out.
         tested += &format!(" {} pass {}", if seen.live() && !halted { "so far in" } else { "in" }, status.pass);
     }
-    // How long this scanner has been at the pass, which a scanner that was killed leaves unknown,
-    // and what it has tested meanwhile: what a restart continued is from where it continued.
+    // How long this scanner has been at the pass, which a scanner that was killed leaves unknown.
     let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
-    let counted_bytes = coverage.count(status.first / PAGE as u64..u64::MAX) * PAGE as u64;
+    let counted_bytes = status.counted_frames * PAGE as u64;
     if counted_bytes > 0 && counted >= Duration::from_secs(1) && (halted || seen.live()) {
         tested += &format!(", at {}/h", size((counted_bytes as f64 * 3600.0 / counted.as_secs_f64()) as u64));
     }
@@ -728,6 +727,7 @@ mod tests {
         status.step = Step::Writing;
         status.flips = 1;
         status.flip_addresses = vec![33 * PAGE as u64 + 8];
+        status.counted_frames = 11;
         let tested = (0..10).chain([32]).collect();
         let window = [9, 16, 17, 18].into_iter().collect();
         Seen { host: "host".to_string(), block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, tested, window, passes: Vec::new(), flipped: Vec::new(), record: None }
@@ -818,8 +818,8 @@ mod tests {
         assert!(text("Pass").starts_with("1, finished ") && text("Pass").ends_with(", after 50 min; 4 of 4 windows of 32 KiB visited"), "{}", text("Pass"));
         assert_eq!(text("Tested"), "44 KiB of 128 KiB (34%) in pass 1, at 52 KiB/h");
         assert!(facts.iter().all(|fact| fact.0 != "Ends"));
-        // A restart continued the pass at frame 16, and this scanner has tested only frame 32 since.
-        seen.status.as_mut().unwrap().first = 16 * PAGE as u64;
+        // A restart continued the pass, and this scanner has tested only one frame since.
+        seen.status.as_mut().unwrap().counted_frames = 1;
         let facts = super::facts(&seen, now);
         assert_eq!(facts[2].2, "44 KiB of 128 KiB (34%) in pass 1, at 4 KiB/h");
     }

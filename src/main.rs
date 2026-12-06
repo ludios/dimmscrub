@@ -494,8 +494,11 @@ struct Status {
     started: SystemTime,
     /// When that pass should be over: --within after `started`.
     deadline: SystemTime,
-    /// When this process began that pass or continued it; TESTED_FILE counts from then.
+    /// When this process began that pass or continued it.
     counted_since: SystemTime,
+    /// The frames that this process has tested in that pass since then, each as often as it
+    /// tested it.
+    counted_frames: u64,
     /// Bytes per window.
     window_bytes: u64,
     /// The physical address from which this process visits windows in that pass: above 0 if a
@@ -534,6 +537,7 @@ impl Status {
             started: now,
             deadline: now,
             counted_since: now,
+            counted_frames: 0,
             window_bytes: 0,
             first: 0,
             next: 0,
@@ -559,6 +563,7 @@ impl Status {
             ("started",        seconds(self.started)),
             ("deadline",       seconds(self.deadline)),
             ("counted_since",  seconds(self.counted_since)),
+            ("counted_frames", self.counted_frames.to_string()),
             ("window_bytes",   self.window_bytes.to_string()),
             ("first",          self.first.to_string()),
             ("next",           self.next.to_string()),
@@ -608,6 +613,7 @@ impl Status {
             started:        time("started")?,
             deadline:       time("deadline")?,
             counted_since:  time("counted_since")?,
+            counted_frames: field(&fields, "counted_frames")?,
             window_bytes:   field(&fields, "window_bytes")?,
             first:          field(&fields, "first")?,
             next:           field(&fields, "next")?,
@@ -1519,6 +1525,7 @@ impl Scanner<'_> {
             for frame in window.frames() {
                 self.coverage.mark(frame..frame + 1);
             }
+            self.status.counted_frames += (window.bytes() / PAGE) as u64;
             publish(TESTED_FILE, &self.coverage.to_bytes());
             log(DEBUG, &format!("window {address:#x}: tested {} of {} MiB, {} flips; {}", window.bytes() >> 20, self.window_bytes >> 20, scanned.flips, window.unclaimed));
         } else {
@@ -1628,6 +1635,7 @@ impl Scanner<'_> {
         let mut previous = SystemTime::now();
         self.status.deadline      = deadline;
         self.status.counted_since = previous;
+        self.status.counted_frames = 0;
         self.status.window_bytes  = window_bytes;
         self.status.first         = continued_from;
         self.status.windows       = windows.len();
