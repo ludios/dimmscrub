@@ -313,7 +313,7 @@ test_progress() {
     for scanned in $(sed -nE 's/^<7>dimmscrub: window (0x[0-9a-f]+): .*/\1/p' <<< "$log"); do
         ((scanned >= window)) || fail "window $scanned, below $window, was scanned again: $log"
     done
-    grep -q "counted from $next on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued: $log"
+    grep -q "counted from $window on, where a restart continued the pass" <<< "$log" || fail "the coverage line didn't say that the pass was continued from window $window: $log"
     log=$(guest "STATE_DIRECTORY=$state timeout 3 $dimmscrub --every 24 2>&1; true")
     grep -qE '^<6>dimmscrub: next pass in 2[34]\.[0-9] h$' <<< "$log" || fail "a restart didn't keep resting: $log"
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"

@@ -1422,12 +1422,13 @@ impl Scanner<'_> {
         self.idle = false;
         self.status.load = None;
         let deadline = progress.started + self.config.within;
-        let continued_from = progress.next;
         let window_bytes = self.window_bytes;
         let mut windows = windows(&online_blocks()?, self.block_bytes, window_bytes);
         // `progress.next` can fall inside a window if it was saved with another window size; that
         // window is scanned again.
         windows.retain(|&address| address + window_bytes > progress.next);
+        // Where this process begins the pass: 0, unless a restart continued it.
+        let continued_from = windows.first().map_or(progress.next, |&first| first.min(progress.next));
         let mut previous = SystemTime::now();
         self.status.pass          = number;
         self.status.started       = progress.started;
