@@ -598,10 +598,10 @@ fn flips(seen: &Seen, status: &Status, width: usize) -> Vec<Piece> {
 /// (see `Seen::pass`).
 fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<Vec<Piece>>)> {
     let Some(scanner) = &seen.status else {
-        let mut said = format!("Nothing published: {STATUS_FILE} doesn't exist");
+        let mut said = format!("nothing published: {STATUS_FILE} doesn't exist");
         let mut check = "systemctl status dimmscrub";
         if seen.foreign {
-            said = format!("Can't read {STATUS_FILE}");
+            said = format!("can't read {STATUS_FILE}");
             check = "whether the scanner and this viewer are the same version of dimmscrub";
         }
         return vec![(fact("Scanner", RED, said), None), (fact("Check", DIM, check.to_string()), None)];
@@ -616,17 +616,17 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<
     let halted = resting || status.step == Step::Stopped;
 
     let (style, mut doing) = match scanner.step {
-        Step::Stopped => (RED, format!("Stopped {}", clock(scanner.since))),
+        Step::Stopped => (RED, format!("stopped {}", clock(scanner.since))),
         // Whatever step a scanner was at when it was killed, it isn't at it now.
-        _ if !seen.running => (RED, "Not running".to_string()),
-        Step::Resting => (PLAIN, "Resting".to_string()),
-        Step::AwaitingIdle => (YELLOW, "Waiting for idle".to_string()),
-        Step::AwaitingMemory => (YELLOW, "Waiting for memory".to_string()),
-        Step::Preparing => (PLAIN, "Claiming".to_string()),
-        Step::Writing => (YELLOW, format!("Writing pattern {}", scanner.pattern)),
-        Step::Holding => (CYAN, format!("Holding pattern {}", scanner.pattern)),
-        Step::Comparing => (MAGENTA, format!("Comparing pattern {}", scanner.pattern)),
-        Step::Releasing => (PLAIN, "Releasing".to_string()),
+        _ if !seen.running => (RED, "not running".to_string()),
+        Step::Resting => (PLAIN, "resting".to_string()),
+        Step::AwaitingIdle => (YELLOW, "waiting for idle".to_string()),
+        Step::AwaitingMemory => (YELLOW, "waiting for memory".to_string()),
+        Step::Preparing => (PLAIN, "claiming".to_string()),
+        Step::Writing => (YELLOW, format!("writing pattern {}", scanner.pattern)),
+        Step::Holding => (CYAN, format!("holding pattern {}", scanner.pattern)),
+        Step::Comparing => (MAGENTA, format!("comparing pattern {}", scanner.pattern)),
+        Step::Releasing => (PLAIN, "releasing".to_string()),
     };
     let waiting = matches!(scanner.step, Step::AwaitingIdle | Step::AwaitingMemory);
     if seen.running && scanner.step != Step::Resting {
@@ -1276,7 +1276,7 @@ mod tests {
         status.until = Some(now + Duration::from_secs(3));
         let lines = told(&seen, now);
         assert_eq!(lines[0], "Flips    1  at 0x21008");
-        assert_eq!(lines[1], "Scanner  Writing pattern 1  3 s left");
+        assert_eq!(lines[1], "Scanner  writing pattern 1  3 s left");
         // The clocks line up: the "~" of the guess is in the space after its label.
         let started = clock(now - Duration::from_secs(3600), now);
         let ends = clock(now + Duration::from_secs(3600), now);
@@ -1287,7 +1287,7 @@ mod tests {
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingIdle;
         status.load = Some(crate::Load { idle: false, text: "busy  4.00 ≥ 3.20 CPUs busy".to_string() });
-        assert_eq!(told(&seen, now)[1], "Scanner  Waiting for idle  3 s at most | Machine  busy  4.00 ≥ 3.20 CPUs busy");
+        assert_eq!(told(&seen, now)[1], "Scanner  waiting for idle  3 s at most | Machine  busy  4.00 ≥ 3.20 CPUs busy");
         assert_eq!(facts(&seen, 80, now)[1].1.as_ref().unwrap()[1].0, YELLOW);
         // A wait for memory doesn't have an end.
         let status = seen.status.as_mut().unwrap();
@@ -1295,7 +1295,7 @@ mod tests {
         status.since = now - Duration::from_secs(480);
         status.until = None;
         status.load = None;
-        assert_eq!(told(&seen, now)[1], "Scanner  Waiting for memory  8 min so far");
+        assert_eq!(told(&seen, now)[1], "Scanner  waiting for memory  8 min so far");
         // A restart continued the pass, and the windows are counted since.
         seen.status.as_mut().unwrap().first = 4096;
         assert!(told(&seen, now)[3].starts_with("Pass 1   window 3/4 since restart | "));
@@ -1304,7 +1304,7 @@ mod tests {
         seen.running = false;
         seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(60));
         let lines = told(&seen, now);
-        assert_eq!(lines[1], "Scanner  Not running");
+        assert_eq!(lines[1], "Scanner  not running");
         assert_eq!(lines[4], "Tested   ██████░░░░░░░░░░░░░░  34%", "it doesn't guess when the pass ends");
         assert!(lines[5].strip_prefix("         44/128 KiB | Deadline ").is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time, and not how fast the pass went: {lines:?}");
         seen.running = true;
@@ -1318,12 +1318,12 @@ mod tests {
         status.until = Some(now + Duration::from_secs(7200));
         status.deadline = Some(now - Duration::from_secs(540));
         let lines = told(&seen, now);
-        assert!(lines[1].starts_with("Scanner  Resting | Next     ") && lines[1].ends_with("  in 2.0 h"), "{lines:?}");
+        assert!(lines[1].starts_with("Scanner  resting | Next     ") && lines[1].ends_with("  in 2.0 h"), "{lines:?}");
         assert!(lines[3].starts_with("Pass 1   ended | Started  ") && !lines[3].ends_with(" ago"), "{lines:?}");
         assert!(lines[4].contains(" | Ended    ") && lines[4].ends_with("  took 50 min"), "{lines:?}");
         assert!(lines[5].starts_with("         44/128 KiB  52 KiB/h | Deadline ") && lines[5].ends_with("  met"), "{lines:?}");
         seen.asked = true;
-        assert_eq!(told(&seen, now)[1], "Scanner  Resting | Next     asked to start now");
+        assert_eq!(told(&seen, now)[1], "Scanner  resting | Next     asked to start now");
         seen.asked = false;
         // It ended 2 h after its deadline.
         seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(7800));
@@ -1335,12 +1335,12 @@ mod tests {
         seen.running = false;
         seen.status.as_mut().unwrap().step = Step::Stopped;
         let lines = told(&seen, now);
-        assert!(lines[1].starts_with("Scanner  Stopped ") && lines[3].starts_with("Pass 1   visited all 4 windows | "), "{lines:?}");
+        assert!(lines[1].starts_with("Scanner  stopped ") && lines[3].starts_with("Pass 1   visited all 4 windows | "), "{lines:?}");
         // Nothing published, and something that this version can't read.
         seen.status = None;
-        assert_eq!(told(&seen, now), ["Scanner  Nothing published: /run/dimmscrub.status doesn't exist", "Check    systemctl status dimmscrub"]);
+        assert_eq!(told(&seen, now), ["Scanner  nothing published: /run/dimmscrub.status doesn't exist", "Check    systemctl status dimmscrub"]);
         seen.foreign = true;
-        assert_eq!(told(&seen, now)[0], "Scanner  Can't read /run/dimmscrub.status");
+        assert_eq!(told(&seen, now)[0], "Scanner  can't read /run/dimmscrub.status");
     }
 
     #[test]
@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(map(&seen, 8, 4), "██B█████|xxxxxxxx|████xxxx|xxxxxxxx");
         let lines = told(&seen, now);
         assert!(lines[0].starts_with("Flips    1  at 0x2000  ") && lines[0].ends_with("  2 in pass 1   1 in pass 3") && lines[0].chars().count() == 80, "{lines:?}");
-        assert_eq!(lines[1], "Scanner  Pass 3  Writing pattern 1");
+        assert_eq!(lines[1], "Scanner  Pass 3  writing pattern 1");
         // The other passes leave room for the latest address.
         let narrow: String = facts(&seen, 34, now)[0].0.iter().map(|piece| piece.1.as_str()).collect();
         assert_eq!(narrow, "Flips    1  at 0x2000            …");
@@ -1463,7 +1463,7 @@ mod tests {
         assert_eq!(told(&seen, now)[2], "Speed    normal");
         seen.speed = Speed::Fast;
         let lines = told(&seen, now);
-        assert_eq!(lines[1..3], ["Scanner  Writing pattern 1", "Speed    fast: no wait for idle"]);
+        assert_eq!(lines[1..3], ["Scanner  writing pattern 1", "Speed    fast: no wait for idle"]);
         assert!(lines[3].starts_with("Pass 1   "), "{lines:?}");
         assert_eq!(offered(&seen, now), "q[]?f");
         seen.speed = Speed::Speedrun;
@@ -1551,7 +1551,7 @@ mod tests {
         // A second fact that doesn't fit beside its first one is cut short.
         seen.status.as_mut().unwrap().load = Some(crate::Load { idle: true, text: "idle  DRAM 123456 < 2000000 MB/s".to_string() });
         let lines = fact_lines(&seen, 80, false, now);
-        assert!(lines[1].starts_with("Scanner  Writing pattern 1  ") && lines[1].ends_with(" 2000000 M…") && lines[1].chars().count() == 80, "{lines:?}");
+        assert!(lines[1].starts_with("Scanner  writing pattern 1  ") && lines[1].ends_with(" 2000000 M…") && lines[1].chars().count() == 80, "{lines:?}");
         assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
         seen.status.as_mut().unwrap().load = None;
         // The second facts of adjacent lines share a column, after the longest first fact beside
@@ -1623,7 +1623,7 @@ mod tests {
         // and over the 2 below.
         let (lines, last) = flip_list(&seen, 0, 80, 8, false, now);
         assert_eq!(last, 1);
-        assert!(lines[0].starts_with("Flips    12  at 0xc000 0xb000 ") && lines[1].starts_with("Scanner  Writing pattern 1"), "{lines:?}");
+        assert!(lines[0].starts_with("Flips    12  at 0xc000 0xb000 ") && lines[1].starts_with("Scanner  writing pattern 1"), "{lines:?}");
         assert_eq!(lines[3..6], ["Pass 1   12 addresses listed, the latest first", "0xc000          0xb000          0xa000          0x9000          0x8000", "0x7000          0x6000          0x5000          0x4000          0x3000"]);
         assert!(lines[6].starts_with("Kept     the latest 256 addresses; ") && lines[7] == "Journal  journalctl -u dimmscrub -p crit", "{lines:?}");
         assert!(lines.iter().all(|line| line.chars().count() <= 80), "{lines:?}");

@@ -155,7 +155,7 @@ test_sigkill() {
     [[ -n $window ]] || fail "the status didn't say which window the killed dimmscrub had"
     window=$(printf '0x%x' "$window")
     picture=$(guest "$binary status")
-    grep -qE '^Scanner +Not running$' <<< "$picture" || fail "status took the killed scanner for running: $picture"
+    grep -qE '^Scanner +not running$' <<< "$picture" || fail "status took the killed scanner for running: $picture"
     log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1")
     grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of " <<< "$log" || fail "window $window, whose frames a killed dimmscrub held, wasn't tested: $log"
 }
@@ -357,15 +357,15 @@ test_progress() {
 test_status() {
     local picture
     picture=$(guest "$binary status")
-    grep -qE '^Scanner +Nothing published' <<< "$picture" || fail "status didn't say that nothing is published: $picture"
+    grep -qE '^Scanner +nothing published' <<< "$picture" || fail "status didn't say that nothing is published: $picture"
     start_dimmscrub '--hold 3'
     picture=$(guest "for i in \$(seq 300); do
             picture=\$($binary status)
-            case \$picture in *'Holding pattern'*) break ;; esac
+            case \$picture in *'holding pattern'*) break ;; esac
             sleep 0.1
         done
         echo \"\$picture\"")
-    grep -qE '^Scanner +Holding pattern [12]' <<< "$picture" || fail "status didn't show a held pattern in 300 tries: $picture"
+    grep -qE '^Scanner +holding pattern [12]' <<< "$picture" || fail "status didn't show a held pattern in 300 tries: $picture"
     grep -qE '^ +0x[0-9a-f]+ .*[Hh]' <<< "$picture" || fail "the map doesn't show the held window: $picture"
     grep -qE '^Pass [0-9]+ +window [0-9]+/[0-9]+  0x[0-9a-f]+' <<< "$picture" || fail "status didn't say which window the pass is at: $picture"
     picture=$(guest "stat -c %a /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window | tr '\n' ' '; runuser -u nobody -- $binary status 2>&1; echo exit=\$?")
@@ -381,7 +381,7 @@ test_status() {
     [[ $picture == *' Back'*'listed, the latest first'*' Map'*exit=0 ]] || fail "? and f in watch didn't show the help, and then the addresses of the flips: $picture"
     stop_dimmscrub > /dev/null
     picture=$(guest "$binary status")
-    grep -qE '^Scanner +Stopped ' <<< "$picture" || fail "status didn't say that the scanner has stopped: $picture"
+    grep -qE '^Scanner +stopped ' <<< "$picture" || fail "status didn't say that the scanner has stopped: $picture"
 }
 
 # r in `dimmscrub watch` makes a scanner that rests between passes start its next pass at once.
