@@ -267,10 +267,15 @@ impl Speed {
     }
 
     /// Go back to Normal, by deleting SPEED_FILE: the speed that it names was for a pass that has
-    /// ended, or that this scanner doesn't continue.
+    /// ended, or that this scanner doesn't continue. A speed that is deleted before the scanner
+    /// took it up is logged here, because `look` doesn't see it.
     fn reset() {
+        let named = Speed::read();
         match fs::remove_file(SPEED_FILE) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => log(WARNING, &format!("{SPEED_FILE}: not deleted, so the speed that it names stays: {error}")),
+            Ok(()) if named != Speed::Normal && Speed::current() == Speed::Normal => {
+                log(INFO, &format!("{SPEED_FILE}: deleted without going at {}, which was set for a pass that has ended, or that isn't continued", named.name()));
+            }
             _ => {}
         }
         Speed::look();
