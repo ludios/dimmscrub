@@ -21,7 +21,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Bytes per page, which on x86-64 is always 4 KiB.
@@ -29,7 +29,7 @@ const PAGE: usize = 4096;
 const WORD: usize = 8;
 const CACHE_LINE: usize = 64;
 /// The most bytes per second that filling or comparing a window may go through, so that other
-/// programs keep nearly all of the memory bandwidth.
+/// programs keep nearly all of the memory bandwidth; `Speed::Speedrun` goes faster.
 const PACE: f64 = 512.0 * 1024.0 * 1024.0;
 /// Bytes of a window filled or compared between pauses that keep to PACE.
 const CHUNK: usize = 256 * 1024;
@@ -61,6 +61,9 @@ const WINDOW_FILE: &str = "/run/dimmscrub.window";
 const PASSES_KEPT: u32 = 32;
 /// A viewer makes this file to ask a scanner that rests between passes for its next pass at once.
 const RESCAN_FILE: &str = "/run/dimmscrub.rescan";
+/// A viewer writes the name of a `Speed` here, to set it for the current pass, or for the next one
+/// while the scanner rests; without the file, the speed is Normal.
+const SPEED_FILE: &str = "/run/dimmscrub.speed";
 const MAX_FLIPS_LOGGED: usize = 32;
 /// The most flips whose addresses `Status` keeps.
 const MAX_FLIPS_PUBLISHED: usize = 256;
@@ -77,6 +80,8 @@ const CRITICAL: u8 = 2;
 static STOP: AtomicBool = AtomicBool::new(false);
 /// The status that we published last, kept open so that it stays locked (see `Status::publish`).
 static PUBLISHED_STATUS: Mutex<Option<fs::File>> = Mutex::new(None);
+/// The speed that the scanner goes at (see `Speed::look`), as its place in `Speed::ALL`.
+static SPEED: AtomicU8 = AtomicU8::new(0);
 
 /// Run-time settings, from the command line.
 struct Config {
@@ -180,6 +185,69 @@ fn replace(file: &Path, bytes: &[u8], lock: bool) -> io::Result<fs::File> {
 fn publish(file: &str, bytes: &[u8]) {
     if let Err(error) = replace(Path::new(file), bytes, false) {
         log(DEBUG, &format!("{file}: not written: {error}"));
+    }
+}
+
+/// Which of its waits a scan skips. A viewer sets the speed through SPEED_FILE, and the scanner
+/// goes back to Normal when the pass ends.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum Speed {
+    /// None of them.
+    Normal,
+    /// The wait for the machine to be idle, which a window otherwise keeps up until it is due.
+    Fast,
+    /// The holds as well: each pattern is compared as soon as it is written.
+    VeryFast,
+    /// The sleeps that keep work on memory to PACE as well.
+    Speedrun,
+}
+
+impl Speed {
+    const ALL: [Speed; 4] = [Speed::Normal, Speed::Fast, Speed::VeryFast, Speed::Speedrun];
+
+    /// What SPEED_FILE, viewers and the log call this speed.
+    fn name(self) -> String {
+        format!("{self:?}").to_lowercase()
+    }
+
+    /// What a scan skips at this speed, as viewers and the log say it; empty for Normal.
+    fn skips(self) -> &'static str {
+        match self {
+            Speed::Normal   => "",
+            Speed::Fast     => "the wait for idle",
+            Speed::VeryFast => "the wait for idle and the holds",
+            Speed::Speedrun => "the wait for idle, the holds and the pacing",
+        }
+    }
+
+    /// The speed called `name`; Normal if no speed is called that.
+    fn named(name: &str) -> Speed {
+        Speed::ALL.into_iter().find(|speed| speed.name() == name).unwrap_or(Speed::Normal)
+    }
+
+    /// The speed that SPEED_FILE names; Normal if the file isn't there, or doesn't name a speed.
+    fn read() -> Speed {
+        Speed::named(fs::read_to_string(SPEED_FILE).unwrap_or_default().trim())
+    }
+
+    /// The speed that the scanner goes at: what `look` last found.
+    fn current() -> Speed {
+        Speed::ALL[usize::from(SPEED.load(Ordering::Relaxed))]
+    }
+
+    /// Go at the speed that SPEED_FILE names now (see `read`), and log a change. Returns that
+    /// speed.
+    fn look() -> Speed {
+        let speed = Speed::read();
+        if speed != Speed::current() {
+            SPEED.store(speed as u8, Ordering::Relaxed);
+            let mut message = format!("speed is now {}", speed.name());
+            if speed != Speed::Normal {
+                message += &format!(" (skips {}), until the pass ends", speed.skips());
+            }
+            log(INFO, &message);
+        }
+        speed
     }
 }
 
@@ -879,7 +947,7 @@ unsafe fn store(word: *mut u64, value: u64) {
 }
 
 /// Keeps work on memory to PACE: after each piece of work, `wait` sleeps for as long as the piece
-/// came early.
+/// came early, except at `Speed::Speedrun`.
 struct Pacer {
     /// When the work so far would have ended at PACE.
     due: Instant,
@@ -892,6 +960,9 @@ impl Pacer {
 
     /// Sleep until work on `bytes` more bytes may end.
     fn wait(&mut self, bytes: usize) {
+        if Speed::current() == Speed::Speedrun {
+            return;
+        }
         self.due += Duration::from_secs_f64(bytes as f64 / PACE);
         let now = Instant::now();
         if now < self.due {
@@ -1223,14 +1294,15 @@ fn retire_bad_pages(window: &Window, bad_pages: &BadPages) {
     }
 }
 
-/// Wait `config.hold`, and watch how busy the machine is meanwhile. Returns None if the wait
-/// was cut short by a stop request or by a shortage of available memory, otherwise how busy the
-/// machine was. Memory pressure alone doesn't cut the wait short: stalls such as those of
-/// swap-ins go on whether or not the window is freed.
+/// Wait `config.hold`, or only until the speed is one that skips the holds, and watch how busy
+/// the machine is meanwhile. Returns None if the wait was cut short by a stop request or by a
+/// shortage of available memory, otherwise how busy the machine was. Memory pressure alone
+/// doesn't cut the wait short: stalls such as those of swap-ins go on whether or not the window
+/// is freed.
 fn hold(config: &Config) -> Option<Load> {
     let activity = Activity::now();
     let end = Instant::now() + config.hold;
-    while Instant::now() < end {
+    while Instant::now() < end && Speed::look() < Speed::VeryFast {
         if !pause(end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1))) || !memory_to_spare(0) {
             return None;
         }
@@ -1558,33 +1630,38 @@ impl Scanner<'_> {
     }
 
     /// Wait until the machine is idle or `due` has come, and has memory to spare for a window.
-    /// Returns false if we were asked to stop, before or during the wait.
+    /// At a higher speed than Normal, the window is due at once. Returns false if we were asked
+    /// to stop, before or during the wait.
     fn wait_for_turn(&mut self, address: u64, due: SystemTime) -> bool {
-        let waits = !self.idle && SystemTime::now() < due;
-        if waits {
-            let minutes = due.duration_since(SystemTime::now()).unwrap_or_default().as_secs() / 60;
-            log(DEBUG, &format!("window {address:#x}: waiting until the machine is idle, for at most {minutes} min"));
-        }
-        let mut told = false;
+        // Whether the log has been told of a wait for the machine to be idle, and of one for memory.
+        let mut told_idle = false;
+        let mut told_memory = false;
         loop {
             // A scan whose holds take no time never sleeps, so it never sees a stop request.
             if STOP.load(Ordering::Relaxed) {
                 return false;
             }
             let now = SystemTime::now();
+            let hurried = Speed::look() > Speed::Normal;
+            let due = if hurried { now } else { due };
             if self.idle || now >= due {
                 if calm(self.config, self.window_bytes) {
-                    if waits && !self.idle {
+                    if told_idle && !self.idle && !hurried {
                         log(DEBUG, &format!("window {address:#x}: due, so scanning although the machine is busy"));
                     }
                     return true;
                 }
-                if !told {
+                if !told_memory {
                     log(INFO, &format!("window {address:#x}: waiting until the machine has memory to spare"));
-                    told = true;
+                    told_memory = true;
                 }
                 self.status.begin(Step::AwaitingMemory, None);
             } else {
+                if !told_idle {
+                    let minutes = due.duration_since(now).unwrap_or_default().as_secs() / 60;
+                    log(DEBUG, &format!("window {address:#x}: waiting until the machine is idle, for at most {minutes} min"));
+                    told_idle = true;
+                }
                 self.status.begin(Step::AwaitingIdle, Some(due));
             }
             let wait = match due.duration_since(now) {
@@ -1592,8 +1669,12 @@ impl Scanner<'_> {
                 _ => Duration::from_secs(10),
             };
             let activity = Activity::now();
-            if !pause(wait) {
-                return false;
+            let end = Instant::now() + wait;
+            // A wait for the machine to be idle ends as soon as a viewer raises the speed.
+            while Instant::now() < end && !(self.status.step == Step::AwaitingIdle && Speed::look() > Speed::Normal) {
+                if !pause(end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1))) {
+                    return false;
+                }
             }
             let load = activity.load_since(self.config);
             self.idle = load.idle;
@@ -1639,8 +1720,9 @@ impl Scanner<'_> {
 
     /// Scan each window of pass `self.status.pass` that ends after `progress.next`: as soon as the
     /// machine is idle, or else when the window is due, the windows left being spread evenly until
-    /// `config.within` after `progress.started`. Then log the pass's coverage. Returns false if we
-    /// were asked to stop. After an error, `progress` doesn't count the window that failed as done.
+    /// `config.within` after `progress.started`. Then put the speed back to Normal, and log the
+    /// pass's coverage. Returns false if we were asked to stop. After an error, `progress` doesn't
+    /// count the window that failed as done.
     fn pass(&mut self, progress: &mut Progress) -> io::Result<bool> {
         self.seed = random();
         // Whether the machine was idle before the rest says nothing about now.
@@ -1691,6 +1773,9 @@ impl Scanner<'_> {
             progress.save(self.progress_file.as_deref());
             previous = SystemTime::now();
         }
+        // A speed that a viewer set was for this pass.
+        let _ = fs::remove_file(SPEED_FILE);
+        Speed::look();
         self.status.next = progress.next;
         self.status.visited = windows.len();
         self.status.begin(Step::Resting, None);
@@ -2229,13 +2314,32 @@ mod tests {
     }
 
     #[test]
-    fn filling_and_comparing_keep_to_the_pace() {
+    fn filling_and_comparing_keep_to_the_pace_except_at_speedrun() {
         let mut window = Window::anonymous(0, 1 << 20);
         let pattern = Pattern::pair(12345)[0];
         let started = Instant::now();
         window.fill(pattern);
         assert_eq!(window.compare(pattern, 1, &mut BadPages::default()).1, 0);
         assert!(started.elapsed().as_secs_f64() >= 2.0 * window.bytes() as f64 / PACE);
+        // No other test changes the speed, which would let the lines above go too fast.
+        SPEED.store(Speed::Speedrun as u8, Ordering::Relaxed);
+        let started = Instant::now();
+        Pacer::new().wait(1 << 30);
+        SPEED.store(Speed::Normal as u8, Ordering::Relaxed);
+        assert!(started.elapsed() < Duration::from_secs(1), "at PACE, a GiB takes 2 s");
+    }
+
+    #[test]
+    fn speeds_are_named_and_kept_in_order() {
+        let names: Vec<String> = Speed::ALL.iter().map(|speed| speed.name()).collect();
+        assert_eq!(names, ["normal", "fast", "veryfast", "speedrun"]);
+        for (place, speed) in Speed::ALL.into_iter().enumerate() {
+            assert_eq!(speed as usize, place, "`Speed::current` finds a speed by its place");
+            assert_eq!(Speed::named(&speed.name()), speed);
+        }
+        assert!(Speed::ALL.is_sorted());
+        assert_eq!(Speed::named(""), Speed::Normal);
+        assert_eq!(Speed::named("Fast"), Speed::Normal);
     }
 
     #[test]

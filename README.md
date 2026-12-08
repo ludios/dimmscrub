@@ -38,7 +38,18 @@ dimmscrub counts the machine as idle while its DRAM traffic stays under `--idle-
 
 A window also waits while memory is short, even past the pass's deadline. dimmscrub starts a window only when taking it leaves a tenth of RAM available ([`MemAvailable`](https://docs.kernel.org/filesystems/proc.html#meminfo)), and only while memory pressure is at most `--max-pressure`. Memory pressure here is `some avg10` of the kernel's [pressure stall information](https://docs.kernel.org/accounting/psi.html) (PSI) for memory: the share of time in which some task waited for memory, as a running average over about ten seconds. If available memory falls below a tenth during a hold, dimmscrub cuts the scan short, and tries the window again later.
 
-dimmscrub claims, writes and compares a window at 512 MiB/s, so that other programs keep nearly all of the memory bandwidth; a 512 MiB window takes about 5 s of this on top of its holds. It runs at nice level 19, and sets its [`oom_score_adj`](https://docs.kernel.org/filesystems/proc.html#proc-pid-oom-adj-proc-pid-oom-score-adj-adjust-the-oom-killer-score) to 1000, so that the kernel prefers to kill dimmscrub when memory runs out.
+dimmscrub claims, writes and compares a window at 512 MiB/s (its *pace*), so that other programs keep nearly all of the memory bandwidth; a 512 MiB window takes about 5 s of this on top of its holds. It runs at nice level 19, and sets its [`oom_score_adj`](https://docs.kernel.org/filesystems/proc.html#proc-pid-oom-adj-proc-pid-oom-score-adj-adjust-the-oom-killer-score) to 1000, so that the kernel prefers to kill dimmscrub when memory runs out.
+
+Root can make the pass that is in progress go faster, by naming a *speed* in `/run/dimmscrub.speed`, as `echo veryfast > /run/dimmscrub.speed` does. Each speed skips what the one before it skips, and something more:
+
+| Speed | What dimmscrub skips |
+|---|---|
+| `normal` | nothing; this is the speed without the file |
+| `fast` | the wait for the machine to be idle: a window's turn comes as soon as the window before it is done |
+| `veryfast` | the holds: dimmscrub reads each pattern back as soon as it has written it |
+| `speedrun` | the pace: dimmscrub claims, writes and compares as fast as it can, which takes memory bandwidth from other programs |
+
+At every speed, a window waits while memory is short. dimmscrub looks at the file about once a second, and logs each change of speed. When the pass ends, dimmscrub deletes the file, so the next pass is at the normal speed again; a speed that is set while dimmscrub rests between passes is that of the next pass. At `veryfast` and `speedrun`, a word is read back within about a second of its write, so the pass is less likely to catch a cell that loses its value only now and then.
 
 dimmscrub picks the window size at start, and logs it: the smallest window with which a pass would take at most half of `--every` on an idle machine, but no larger than `--max-window` (by default the lesser of 512 MiB and 1% of RAM). With the defaults, that is 52 MiB on a machine with 16 GiB of RAM, and 206 MiB with 64 GiB; from about 150 GiB on, the cap of 512 MiB makes a pass take longer.
 
