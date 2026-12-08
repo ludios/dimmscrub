@@ -78,7 +78,7 @@ clean_up() {
         echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
         python3 /dimmscrub/tests/vm/poison.py --clear || exit 1
         modprobe ramclaim || exit 1
-        rm -f /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /run/dimmscrub.rescan /run/dimmscrub.speed /var/lib/dimmscrub/progress
+        rm -f /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /run/dimmscrub.rescan /run/dimmscrub.speed* /var/lib/dimmscrub/progress
         rm -rf /var/lib/dimmscrub/passes
     ' || fail "couldn't put the VM back the way it booted"
 }
@@ -397,15 +397,17 @@ test_rescan() {
 
 # A speed named in /run/dimmscrub.speed ends a window's wait for the machine to be idle (fast),
 # and the holds (veryfast), and takes the pace off (speedrun). It lasts until the pass ends.
-# ] in `dimmscrub watch` sets the next higher speed.
+# ] in `dimmscrub watch` sets the next higher speed, and an arrow key, which sends [ in an escape
+# sequence, doesn't set a lower one. A scanner that starts a new pass drops the speed that an
+# earlier scanner's pass had.
 test_speed() {
     local picture
     # At the normal speed, the first window waits a minute to see whether the VM is idle, and a
     # pass of about 100 windows that each hold two patterns for 30 s takes well over an hour.
     start_dimmscrub '--hold 30 --within 24'
     await_step AwaitingIdle 10
-    picture=$(guest "(sleep 2; printf ']'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null")
-    [[ $picture == *' Faster'*'Speed'*'fast: skips the wait for idle'* ]] || fail "] in watch didn't set the speed to fast: $picture"
+    picture=$(guest "(sleep 2; printf ']\033[A\033[B'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; cat /run/dimmscrub.speed")
+    [[ $picture == *' Faster'*'Speed'*'fast: skips the wait for idle'*fast ]] || fail "] and two arrow keys in watch didn't leave the speed at fast: $picture"
     await_log 'speed is now fast \(skips the wait for idle\), until the pass ends' 5
     await_step Holding 10
     guest 'echo veryfast > /run/dimmscrub.speed'
@@ -418,6 +420,12 @@ test_speed() {
     guest '! test -e /run/dimmscrub.speed' || fail "the scanner left the speed in place after the pass"
     # The next pass is at the normal speed again.
     await_step AwaitingIdle 10
+    guest 'echo speedrun > /run/dimmscrub.speed'
+    stop_dimmscrub > /dev/null
+    guest 'test -e /run/dimmscrub.speed' || fail "a scanner that stopped during a pass deleted the pass's speed"
+    start_dimmscrub '--hold 30 --within 24'
+    await_step AwaitingIdle 10
+    guest '! test -e /run/dimmscrub.speed' || fail "a scanner that began a new pass kept the speed of an earlier scanner's pass"
     stop_dimmscrub > /dev/null
 }
 

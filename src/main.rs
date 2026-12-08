@@ -220,7 +220,7 @@ impl Speed {
         }
     }
 
-    /// The speed called `name`; Normal if no speed is called that.
+    /// The speed called `name`; Normal if `name` isn't a speed's name.
     fn named(name: &str) -> Speed {
         Speed::ALL.into_iter().find(|speed| speed.name() == name).unwrap_or(Speed::Normal)
     }
@@ -559,7 +559,8 @@ impl Progress {
 enum Step {
     /// Between passes, until `Status::until` if that is set.
     Resting,
-    /// The window at `Status::next` waits until the machine is idle, or until `Status::until`.
+    /// The window at `Status::next` waits until the machine is idle, or until `Status::until`,
+    /// or until the speed is above Normal.
     AwaitingIdle,
     /// That window waits until the machine has memory to spare.
     AwaitingMemory,
@@ -984,7 +985,7 @@ impl Pacer {
         Pacer { due: Instant::now() }
     }
 
-    /// Sleep until work on `bytes` more bytes may end.
+    /// Sleep until work on `bytes` more bytes may end; at `Speed::Speedrun`, don't sleep.
     fn wait(&mut self, bytes: usize) {
         if Speed::current() == Speed::Speedrun {
             return;
@@ -1082,7 +1083,7 @@ struct Window {
 
 impl Window {
     /// Claim what can be claimed of the window of `bytes` bytes whose first frame is
-    /// `first_frame`, a pageblock at a time, and map it. The claims keep to PACE, because the
+    /// `first_frame`, a pageblock at a time, and map it. A `Pacer` keeps the claims to PACE, because the
     /// kernel moves the old contents of a pageblock elsewhere, even of some that it then refuses.
     /// A stop request ends the claiming early, and so does a shortage of memory, which counts
     /// the pageblocks that are left as `Unclaimed::short`.
@@ -1196,7 +1197,8 @@ impl Window {
         None
     }
 
-    /// Run `work` on each CHUNK bytes' worth of the mapped words' positions in turn, at PACE.
+    /// Run `work` on each CHUNK bytes' worth of the mapped words' positions in turn, kept to PACE
+    /// by a `Pacer`.
     fn paced(&self, mut work: impl FnMut(Range<usize>)) {
         let mut pacer = Pacer::new();
         for mapped in &self.mapped {
@@ -1362,7 +1364,7 @@ struct Scanned {
     waits: Waits,
 }
 
-/// Run both patterns for `seed` through `window`, waiting `config.hold` between write and
+/// Run both patterns for `seed` through `window`, with a hold (see `hold`) between write and
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
 /// If `inject`, one bit of the window's middle word is flipped after the first pattern is
 /// written, as a failing cell would. `status` is told each
@@ -1705,7 +1707,7 @@ impl Scanner<'_> {
             };
             let activity = Activity::now();
             let end = Instant::now() + wait;
-            // A wait for the machine to be idle ends as soon as a viewer raises the speed.
+            // A wait for the machine to be idle ends within a second of a raised speed.
             while Instant::now() < end && !(self.status.step == Step::AwaitingIdle && Speed::look() > Speed::Normal) {
                 if !pause(end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1))) {
                     return false;
@@ -2359,12 +2361,12 @@ mod tests {
         window.fill(pattern);
         assert_eq!(window.compare(pattern, 1, &mut BadPages::default()).1, 0);
         assert!(started.elapsed().as_secs_f64() >= 2.0 * window.bytes() as f64 / PACE);
-        // No other test changes the speed, which would let the lines above go too fast.
+        // The other tests don't change the speed: a change would let the lines above go too fast.
         SPEED.store(Speed::Speedrun as u8, Ordering::Relaxed);
         let started = Instant::now();
-        Pacer::new().wait(1 << 30);
+        Pacer::new().wait(1 << 36);
         SPEED.store(Speed::Normal as u8, Ordering::Relaxed);
-        assert!(started.elapsed() < Duration::from_secs(1), "at PACE, a GiB takes 2 s");
+        assert!(started.elapsed() < Duration::from_secs(60), "at PACE, 64 GiB take 128 s");
     }
 
     #[test]

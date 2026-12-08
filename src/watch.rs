@@ -224,7 +224,8 @@ struct Seen {
     /// Whether the scanner has been asked to start its next pass: RESCAN_FILE is there, which it
     /// is from a request until the scanner takes it.
     asked: bool,
-    /// The speed that SPEED_FILE names, which a running scanner goes at within about a second.
+    /// The speed that SPEED_FILE names: what a running scanner has been set to for its pass, or
+    /// for the next one while it rests.
     speed: Speed,
     /// The frames tested so far in the pass that `status` tells of.
     tested: Coverage,
@@ -798,7 +799,7 @@ const HELP: [(&str, &str, &str); 26] = [
     ("",        PLAIN, "holds it, compares it, does the same with pattern 2, and releases"),
     ("Machine", BOLD,  "the machine's load, as last measured in a hold or a wait, and its limit"),
     ("Next",    BOLD,  "when the next pass starts"),
-    ("Speed",   BOLD,  "what the scanner skips until the pass ends, as [ and ] have set it"),
+    ("Speed",   BOLD,  "what the scanner skips until the pass ends; [ and ] set it"),
     ("Pass",    BOLD,  "the pass drawn, and its window, as counted since a restart, if any"),
     ("Tested",  BOLD,  "RAM that the pass has tested, of the RAM that the machine has now"),
     ("Ends",    BOLD,  "a guess from the pass's pace so far"),

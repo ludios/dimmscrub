@@ -49,7 +49,7 @@ Root can make the pass that is in progress go faster, by naming a *speed* in `/r
 | `veryfast` | the holds: dimmscrub reads each pattern back as soon as it has written it |
 | `speedrun` | the pace: dimmscrub claims, writes and compares as fast as it can, which takes memory bandwidth from other programs |
 
-At every speed, a window waits while memory is short. dimmscrub looks at the file about once a second, and logs each change of speed. When the pass ends, dimmscrub deletes the file, so the next pass is at the normal speed again; a speed that is set while dimmscrub rests between passes is that of the next pass. At `veryfast` and `speedrun`, a word is read back within about a second of its write, so the pass is less likely to catch a cell that loses its value only now and then.
+At every speed, a window waits while memory is short. Contents of the file that aren't one of these names count as `normal`. dimmscrub looks at the file before each window, and about once a second while a window waits for the machine to be idle or holds a pattern, and logs each speed that it takes up. When the pass ends, dimmscrub deletes the file, so the next pass is at the normal speed again; a speed that is set while dimmscrub rests between passes is that of the next pass. dimmscrub also deletes the file when it starts, unless it continues a pass. At `veryfast` and `speedrun`, a word is read back as soon as its window has been written (about a second after its own write, in a window of 512 MiB at the pace), so the pass is less likely to catch a cell that loses its value only now and then.
 
 dimmscrub picks the window size at start, and logs it: the smallest window with which a pass would take at most half of `--every` on an idle machine, but no larger than `--max-window` (by default the lesser of 512 MiB and 1% of RAM). With the defaults, that is 52 MiB on a machine with 16 GiB of RAM, and 206 MiB with 64 GiB; from about 150 GiB on, the cap of 512 MiB makes a pass take longer.
 
@@ -99,7 +99,7 @@ dimmscrub exits with status 1 when a check at start fails (for example, on a ker
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
 
-Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color. The last line of `dimmscrub watch` lists its keys, as many as fit (all of them from 95 columns), and dims those that do nothing at the moment. While dimmscrub rests between passes, `r` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does. `]` sets the next higher [speed](#when-it-scans) and `[` the next lower one, until the pass ends. `<` and `>` go to an earlier or a later pass of those that dimmscrub keeps a record of; the map and the facts about the pass then tell what that pass did, and "Scanner" still tells what dimmscrub is doing. `l` goes back to the pass that dimmscrub is at. `f` lists the addresses of the pass's flips (dimmscrub keeps the latest 256 of a pass) in place of the map and of the facts about the pass, and `?` explains the picture; `j` and `k` scroll both, and `f` or `?` again goes back.
+Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color. The last line of `dimmscrub watch` lists its keys, as many as fit (all of them from 95 columns), and dims those that do nothing at the moment. While dimmscrub rests between passes, `r` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does. While dimmscrub runs, `]` sets the next higher [speed](#when-it-scans) and `[` the next lower one, until the pass ends. `<` and `>` go to an earlier or a later pass of those that dimmscrub keeps a record of; the map and the facts about the pass then tell what that pass did, and "Scanner" still tells what dimmscrub is doing. `l` goes back to the pass that dimmscrub is at. `f` lists the addresses of the pass's flips (dimmscrub keeps the latest 256 of a pass) in place of the map and of the facts about the pass, and `?` explains the picture; `j` and `k` scroll both, and `f` or `?` again goes back.
 
 The facts above the map:
 
@@ -107,9 +107,9 @@ The facts above the map:
 |------|---------------|
 | Flips | how many wrong values the pass has read back, and the addresses of the latest; at the right, each other kept pass that found flips, as `2 in pass 1` (the latest passes, where not all fit) |
 | Scanner | what dimmscrub is doing now, and for how much longer (at most, while it waits for the machine to be idle); "Not running" after it was killed |
-| Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy` |
+| Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy`; left out at a speed that skips the holds |
 | Next | while dimmscrub rests: when the next pass starts |
-| Speed | while the speed is above `normal`: its name, and what dimmscrub skips at it |
+| Speed | while dimmscrub runs and has been set to a speed above `normal`: the speed's name, and what dimmscrub skips at it; while dimmscrub rests, it is the speed of the next pass |
 | Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew, and "since restart" is then in the address's place |
 | Tested | how much of the machine's RAM the pass has tested, and how fast |
 | Started, Ends or Ended, Deadline | "Ends" guesses from the pass's pace so far; "Deadline" is there if the pass has one (`--within`) |
@@ -156,7 +156,7 @@ A weak cell whose retention depends on the values around it fails under some pat
 
 [MemTest86](https://www.memtest86.com/) (from PassMark) and [Memtest86+](https://www.memtest.org/) (open source) boot in place of an operating system and test nearly all of RAM. Memtest86+'s bit fade test holds the same kind of pattern as dimmscrub's, besides all 0s and all 1s.
 
-| | MemTest86 and Memtest86+ | dimmscrub |
+| | MemTest86 and Memtest86+ | dimmscrub, at its normal speed |
 |---|---|---|
 | Tests | about a dozen each, from address tests and moving inversions to bit fade and row hammer; Memtest86+ also has a bus stress test aimed at marginal settings, and its row hammer test is off by default | one pattern and its complement |
 | Time from a word's write to its read | in the bit fade test, 5 minutes (MemTest86) or 2 minutes (Memtest86+) | `--hold` (30 s by default), plus the time to write the window |
