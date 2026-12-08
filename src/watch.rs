@@ -1018,7 +1018,8 @@ impl Escape {
     fn take(&mut self, byte: u8) -> Option<u8> {
         let was = *self;
         *self = match (was, byte) {
-            (Escape::Outside, 0x1b) => Escape::Begun,
+            // Wherever it comes: some terminals send Alt with an arrow key as ESC ESC [ A.
+            (_, 0x1b) => Escape::Begun,
             (Escape::Begun, b'[') => Escape::Csi,
             (Escape::Begun, b'O') => Escape::Ss3,
             (Escape::Csi, byte) if !(0x40..=0x7e).contains(&byte) => Escape::Csi,
@@ -1126,9 +1127,10 @@ pub fn watch() -> io::Result<()> {
         stdout.write_all(picture.as_bytes())?;
         stdout.flush()?;
         let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        if unsafe { libc::poll(&mut ready, 1, 1000) } <= 0 {
-            // A terminal sends an escape sequence all at once, so an ESC that nothing has
-            // followed was the Esc key.
+        // A terminal sends an escape sequence all at once, so an ESC that nothing follows within
+        // a moment was the Esc key, and the key after it is a key.
+        let patience = if escape == Escape::Outside { 1000 } else { 100 };
+        if unsafe { libc::poll(&mut ready, 1, patience) } <= 0 {
             escape = Escape::Outside;
             continue;
         }
@@ -1503,6 +1505,8 @@ mod tests {
         assert_eq!(keys(b"q[]"), b"q[]");
         // Up, Page Up, F1 (ESC O P), Ctrl-Down and Alt-x leave only the keys between them.
         assert_eq!(keys(b"\x1b[Aj\x1b[5~k\x1bOP]\x1b[1;5Bq\x1bx["), b"jk]q[");
+        // Alt-Up as some terminals send it, or Esc and then Up; and an ESC inside a sequence.
+        assert_eq!(keys(b"j\x1b\x1b[Ak\x1b[1\x1b[Bq"), b"jkq");
         // A sequence that two reads share.
         let mut escape = Escape::default();
         assert_eq!([0x1b, b'[', b'B', b'['].map(|byte| escape.take(byte)), [None, None, None, Some(b'[')]);
