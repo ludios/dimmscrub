@@ -351,8 +351,9 @@ test_progress() {
 }
 
 # `dimmscrub status` draws a pass in progress: first a held window, then tested frames. `dimmscrub
-# watch` draws on a terminal until q is pressed. `status` says when nothing is published, and when
-# the scanner has gone. Only root may read what the scanner publishes.
+# watch` draws on a terminal until q is pressed; ? shows its help, and f the addresses of the
+# pass's flips. `status` says when nothing is published, and when the scanner has gone. Only root
+# may read what the scanner publishes.
 test_status() {
     local picture
     picture=$(guest "$binary status")
@@ -376,6 +377,8 @@ test_status() {
     # script gives watch a terminal, which starts without a size, as one on a serial line may be.
     picture=$(guest "(sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *'Tested'*' Quit'*exit=0 ]] || fail "watch didn't draw the pass, or didn't end when q was pressed: $picture"
+    picture=$(guest "(sleep 2; printf '?'; sleep 2; printf '?f'; sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
+    [[ $picture == *' Back'*'addresses listed'*' Map'*exit=0 ]] || fail "? and f in watch didn't show the help, and then the addresses of the flips: $picture"
     stop_dimmscrub > /dev/null
     picture=$(guest "$binary status")
     grep -qE '^Scanner +Stopped ' <<< "$picture" || fail "status didn't say that the scanner has stopped: $picture"

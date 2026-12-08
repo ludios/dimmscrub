@@ -7,6 +7,7 @@ Decided by the user on 2026-12-08. The viewer had lines of prose under the map (
 - "Machine" is there only during a pass, because `load` is what the last hold or wait measured, and is hours old during a rest. The scanner writes all of its text (`Load::measured`), verdict included, so that the viewer doesn't classify: `idle: false` also means "measured for under a second".
 - Other passes with flips are told as `2 in pass 1`, because `#1` reads as "one pass" or as "pass 1".
 - The map keeps cells and columns that are powers of two (the user's decision). Astra and Fable both proposed cells of any size, which use every row; but then the rows' addresses aren't round, and memory blocks don't begin in the same columns from row to row. So rows can stay unused: on xclank (65 blocks of 2 GiB) at 80x24, the map uses 9 of its 16 rows.
+- The keys are on the last line, as htop has them: each key in reverse video and then a word, in a fixed place, dimmed while it does nothing. The user wanted all of GPT-6 Pro's keys: `?` (the help, in place of the picture), `f` (the addresses of the pass's flips, in place of the map, under "Flips" and "Scanner"), `l` (back to the scanner's pass), and `j` and `k` (which scroll the help and the addresses), besides `q`, `<`, `>` and `r`. The addresses are only those that the status keeps (`MAX_FLIPS_PUBLISHED`), without times or bits; the journal has those.
 - On a short picture, the legend goes before the map has under 4 rows, and then the facts go, from the last one; the map keeps a row.
 
 Not done:
