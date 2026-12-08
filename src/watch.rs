@@ -917,13 +917,14 @@ struct Shown {
 fn keys(seen: &Seen, shown: &Shown, last: usize, asked: bool, now: SystemTime) -> Vec<(u8, &'static str, bool)> {
     vec![
         (b'q', "Quit", true),
+        // Before the others, so that a narrow terminal cuts them off rather than this.
+        (b'r', "Rescan", seen.rest(now).is_some() && !asked),
         (b'?', if shown.help { "Back" } else { "Help" }, true),
         // As long as "Flips", so that the keys after it keep their places.
         (b'f', if shown.flips { "Map  " } else { "Flips" }, true),
-        (b'<', "Prev", seen.earlier(shown.pass).is_some()),
-        (b'>', "Next", shown.pass.is_some()),
+        (b'<', "Earlier", seen.earlier(shown.pass).is_some()),
+        (b'>', "Later", shown.pass.is_some()),
         (b'l', "Live", shown.pass.is_some()),
-        (b'r', "Rescan", seen.rest(now).is_some() && !asked),
         (b'j', "Down", shown.offset < last),
         (b'k', "Up", shown.offset > 0),
     ]
@@ -973,10 +974,10 @@ pub fn watch() -> io::Result<()> {
             line.put(if works { PLAIN } else { DIM }, &format!(" {word}  "));
         }
         lines.push(line.finish());
-        let may_ask = keys.contains(&(b'r', "Rescan", true));
+        let may_ask = keys.iter().any(|&(key, _, works)| key == b'r' && works);
         // Between the two ?2026 sequences, a terminal that knows them doesn't show a picture
-        // that is half drawn.
-        let picture = format!("\x1b[?2026h\x1b[H{}\x1b[J\x1b[?2026l", lines.join("\r\n"));
+        // that is half drawn. The lines fill the terminal, and each clears the rest of its own.
+        let picture = format!("\x1b[?2026h\x1b[H{}\x1b[?2026l", lines.join("\r\n"));
         let mut stdout = io::stdout().lock();
         stdout.write_all(picture.as_bytes())?;
         stdout.flush()?;
@@ -1273,7 +1274,7 @@ mod tests {
         seen.status.as_mut().unwrap().until = Some(now);
         assert_eq!(offered(&seen, false, now), "q?f", "the rest is over");
         seen.status.as_mut().unwrap().until = Some(now + Duration::from_secs(1));
-        assert_eq!(offered(&seen, false, now), "q?fr");
+        assert_eq!(offered(&seen, false, now), "qr?f");
         assert_eq!(offered(&seen, true, now), "q?f", "the scanner has been asked already");
         seen.running = false;
         assert_eq!(offered(&seen, false, now), "q?f");
@@ -1354,7 +1355,7 @@ mod tests {
         let (lines, _) = flip_list(&seen, 9, false, 80, 7, false, now);
         assert_eq!(lines[3..5], ["0x7000          0x6000          0x5000          0x4000          0x3000", "0x2000          0x1000"]);
         let shown = Shown { flips: true, offset: 1, ..Shown::default() };
-        assert_eq!(keys(&seen, &shown, 1, false, now)[2..3], [(b'f', "Map  ", true)]);
+        assert_eq!(keys(&seen, &shown, 1, false, now)[3], (b'f', "Map  ", true));
         assert_eq!(keys(&seen, &shown, 1, false, now)[7..], [(b'j', "Down", false), (b'k', "Up", true)]);
         // The help fits a picture of 80 characters, and scrolls on a shorter one.
         assert!(HELP.iter().all(|entry| LABEL + entry.2.chars().count() <= 80 && entry.0.chars().count() < LABEL));
