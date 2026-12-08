@@ -700,7 +700,7 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
 
     let mut lines = vec![[flips(seen, status, width), Vec::new()], [does, beside]];
     if let Some(speed) = seen.raised() {
-        lines.push([fact("Speed", YELLOW, format!("{}: skips {}", speed.name(), speed.skips())), Vec::new()]);
+        lines.push([fact("Speed", YELLOW, format!("{}: {}", speed.name(), speed.skips())), Vec::new()]);
     }
     lines.extend([
         [pass, times.next().unwrap_or_default()],
@@ -1394,11 +1394,11 @@ mod tests {
         assert_eq!(told(&seen, now).len(), 5, "the normal speed doesn't get a line");
         seen.speed = Speed::Fast;
         let lines = told(&seen, now);
-        assert_eq!(lines[1..3], ["Scanner  Writing pattern 1", "Speed    fast: skips the wait for idle"]);
+        assert_eq!(lines[1..3], ["Scanner  Writing pattern 1", "Speed    fast: no wait for idle"]);
         assert!(lines[3].starts_with("Pass 1   "), "{lines:?}");
         assert_eq!(offered(&seen, now), "q[]?f");
         seen.speed = Speed::Speedrun;
-        assert_eq!(told(&seen, now)[2], "Speed    speedrun: skips the wait for idle, the holds and the pacing");
+        assert_eq!(told(&seen, now)[2], "Speed    speedrun: no wait for idle, holds, or pacing");
         assert_eq!(offered(&seen, now), "q[?f");
         // The highest speed that the pass has gone at is told unless the scanner is at work on
         // the pass: of a scanner that was killed, of a pass that has ended, and of a record.

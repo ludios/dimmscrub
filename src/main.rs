@@ -259,7 +259,7 @@ impl Speed {
             SPEED.store(speed as u8, Ordering::Relaxed);
             let mut message = format!("speed is now {}", speed.name());
             if speed != Speed::Normal {
-                message += &format!(" (skips {}), until the pass ends", speed.skips());
+                message += &format!(" ({}), until the pass ends", speed.skips());
             }
             log(INFO, &message);
         }

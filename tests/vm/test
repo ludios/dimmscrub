@@ -407,14 +407,14 @@ test_speed() {
     start_dimmscrub '--hold 30 --within 24'
     await_step AwaitingIdle 10
     picture=$(guest "(sleep 2; printf ']\033[A\033[B'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; cat /run/dimmscrub.speed")
-    [[ $picture == *' Speed  '*'Speed    '*'fast: skips the wait for idle'*fast ]] || fail "] and two arrow keys in watch didn't leave the speed at fast: $picture"
-    await_log 'speed is now fast \(skips the wait for idle\), until the pass ends' 5
+    [[ $picture == *' Speed  '*'Speed    '*'fast: no wait for idle'*fast ]] || fail "] and two arrow keys in watch didn't leave the speed at fast: $picture"
+    await_log 'speed is now fast \(no wait for idle\), until the pass ends' 5
     await_step Holding 10
     guest 'echo veryfast > /run/dimmscrub.speed'
-    await_log 'speed is now veryfast \(skips the wait for idle and the holds\), until the pass ends' 5
+    await_log 'speed is now veryfast \(no wait for idle or holds\), until the pass ends' 5
     await_log 'window 0x[0-9a-f]+: tested [1-9]' 10
     guest 'echo speedrun > /run/dimmscrub.speed'
-    await_log 'speed is now speedrun \(skips the wait for idle, the holds and the pacing\), until the pass ends' 5
+    await_log 'speed is now speedrun \(no wait for idle, holds, or pacing\), until the pass ends' 5
     await_log 'pass 1: tested .*; speed up to speedrun' 120
     # Logged before the pass's line.
     await_log 'speed is now normal' 5
