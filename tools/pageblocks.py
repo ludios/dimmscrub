@@ -3,8 +3,8 @@
 
 Reads /proc/kpageflags, /proc/iomem and /proc/pagetypeinfo (so it needs root), and sorts each
 pageblock (2 MiB on most machines) of RAM by what its frames hold now. It also says how much
-a claim of smaller pieces could get from the pageblocks that a claim of whole pageblocks can't
-get. It changes nothing. Usage: sudo python3 tools/pageblocks.py
+claims of runs of frames could get from the pageblocks that a claim of whole pageblocks can't
+get, and how many runs that takes. It changes nothing. Usage: sudo python3 tools/pageblocks.py
 
 The result is a snapshot, and an estimate: the flags don't show a page that is pinned (for
 direct I/O or by a device), which a claim can't move either. Checked against Linux 6.18; the
@@ -29,10 +29,11 @@ OBSTACLES = ["not RAM", "reserved", "slab", "page table", "hugetlb", "poisoned",
 # A frame of one of these is free, or holds a page that the kernel can usually move.
 MOVABLE = ["free", "clean file", "dirty file", "anonymous or shmem"]
 KINDS = OBSTACLES + ["other"] + MOVABLE[::-1]
-# A claim of single frames, or of small aligned groups of frames, could get the free and movable
-# frames of the pageblocks that a claim of whole pageblocks can't get. These are the group sizes
-# (in frames) for which the survey says how much that would be.
-GROUPS = [1, 16, 64]
+# A claim of a run of frames could get the free and movable frames that lie between the other
+# frames of a pageblock that a claim of the whole pageblock can't get. Each run costs a claim,
+# so the survey says how many runs have at least each of these lengths (in frames), and how
+# much RAM those runs hold.
+RUN_FLOORS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 
 
 def kind(flags):
@@ -115,10 +116,9 @@ def main():
     frames_in_movable = Counter()
     # Frames by kind, in the other pageblocks.
     frames_in_rest = Counter()
-    # A group size -> the free frames, and the free or movable frames, of the other pageblocks
-    # that are in an aligned group of that size made only of such frames.
-    free_in_groups = Counter()
-    movable_in_groups = Counter()
+    # A length in frames -> how many runs of that length the other pageblocks have: a run is
+    # free and movable frames only, and ends at a frame of another kind or at the pageblock's end.
+    runs = Counter()
     movable_kinds = set(MOVABLE)
     with open("/proc/kpageflags", "rb", buffering=0) as file:
         # Each pageblock that has RAM, once, with the ranges of RAM that it has.
@@ -160,23 +160,16 @@ def main():
                 frames_in_movable.update(kinds)
                 continue
             frames_in_rest.update(kinds)
-            # A byte for each frame of the pageblock: 2 if free, 1 if movable, 0 otherwise
-            # (which includes the frames that aren't RAM).
+            # A byte for each frame of the pageblock: 1 if free or movable, 0 otherwise (which
+            # includes the frames that aren't RAM).
             marks = bytearray(pageblock)
             for first, end in ram:
                 for frame in range(first, end):
-                    name = kind_of[entries[frame]]
-                    if name == "free":
-                        marks[frame] = 2
-                    elif name in movable_kinds:
+                    if kind_of[entries[frame]] in movable_kinds:
                         marks[frame] = 1
-            for group in GROUPS:
-                for first in range(0, pageblock, group):
-                    marked = marks[first:first + group]
-                    if marked.count(2) == group:
-                        free_in_groups[group] += group
-                    if marked.count(0) == 0:
-                        movable_in_groups[group] += group
+            for run in marks.split(b"\0"):
+                if run:
+                    runs[len(run)] += 1
 
     ram = sum(frames_by_kind.values()) - frames_by_kind["not RAM"]
     counted = sum(pageblocks.values())
@@ -204,12 +197,12 @@ def main():
     for name in KINDS[1:]:
         if frames_in_rest[name]:
             print(f"  {size(frames_in_rest[name])} {frames_in_rest[name] * 100 / ram:5.1f}% of RAM  {name}")
-    print("\nOf those pageblocks, a claim of single frames, or of aligned groups of frames, could get at most")
-    print("(free frames only; free frames and frames whose page the kernel can usually move):")
-    for group in GROUPS:
-        free = free_in_groups[group]
-        movable = movable_in_groups[group]
-        print(f"  {size(free)} {free * 100 / ram:5.1f}% of RAM; {size(movable)} {movable * 100 / ram:5.1f}% of RAM  in groups of {group} ({group * PAGE >> 10} KiB)")
+    print("\nIn those pageblocks, the runs of frames that are free or hold a page that the kernel can usually")
+    print("move (a claim of a run could get at most these), by the least length of a run:")
+    for floor in RUN_FLOORS:
+        count = sum(number for length, number in runs.items() if length >= floor)
+        frames = sum(length * number for length, number in runs.items() if length >= floor)
+        print(f"  {size(frames)} {frames * 100 / ram:5.1f}% of RAM  in {count:8} runs of {floor} frame{'s' if floor > 1 else ''} ({floor * PAGE >> 10} KiB) or more")
 
 
 main()
