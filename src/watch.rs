@@ -279,14 +279,18 @@ struct Seen {
     record: Option<Record>,
 }
 
+/// More bytes than the status at the start of a pass's record takes; the frames that the pass
+/// tested come after it, and can take megabytes.
+const RECORD_STATUS_BYTES: u64 = 64 * 1024;
+
 /// The status in the record of pass `number` in `directory`; None if there isn't one that this
-/// version of dimmscrub can read, or it tells of another pass. The record is read only up to the
-/// frames that the pass tested, which can be long, so that a viewer can afford to read every
-/// record every second.
+/// version of dimmscrub can read, or it tells of another pass. Only the record's first
+/// RECORD_STATUS_BYTES are read, so that a viewer can afford to read every record every second.
 fn recorded_status(directory: &Path, number: u32) -> Option<Status> {
     let file = fs::File::open(directory.join(number.to_string())).ok()?;
     let mut text = String::new();
-    for line in io::BufReader::new(file).lines() {
+    // The `tested` line can take megabytes, and only its start is needed to know it.
+    for line in io::BufReader::new(file.take(RECORD_STATUS_BYTES)).lines() {
         let line = line.ok()?;
         if line.starts_with("tested ") {
             break;
