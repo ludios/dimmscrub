@@ -638,7 +638,7 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<
         }
     }
     // Which pass the scanner is at is otherwise the "Pass" line's to say.
-    let mut does = fact("Scanner", PLAIN, if recorded { format!("pass {}  ", scanner.pass) } else { String::new() });
+    let mut does = fact("Scanner", PLAIN, if recorded { format!("pass {}: ", scanner.pass) } else { String::new() });
     does.push((style, doing));
     let mut beside = Vec::new();
     if let Some((until, left)) = seen.rest(now) {
@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(map(&seen, 8, 4), "██B█████|xxxxxxxx|████xxxx|xxxxxxxx");
         let lines = told(&seen, now);
         assert!(lines[0].starts_with("Flips    1  at 0x2000  ") && lines[0].ends_with("  2 in pass 1   1 in pass 3") && lines[0].chars().count() == 80, "{lines:?}");
-        assert_eq!(lines[1], "Scanner  pass 3  writing pattern 1");
+        assert_eq!(lines[1], "Scanner  pass 3: writing pattern 1");
         // The other passes leave room for the latest address.
         let narrow: String = facts(&seen, 34, now)[0].0.iter().map(|piece| piece.1.as_str()).collect();
         assert_eq!(narrow, "Flips    1  at 0x2000            …");
