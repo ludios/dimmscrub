@@ -643,7 +643,7 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<
         }
         progress = match (recorded, resting) {
             (_, true)      => format!("ended{speed}"),
-            (true, false)  => format!("not finished{speed}"),
+            (true, false)  => format!("never finished{speed}"),
             // A scanner that stops during the rest after a pass says that it stopped, not that it rests.
             (false, false) if status.visited >= status.windows => format!("visited all {} windows{speed}", status.windows),
             (false, false) if status.first > 0 => format!("{window} since restart{speed}"),
@@ -1346,7 +1346,7 @@ mod tests {
         assert_eq!(offered(&seen, now), "q]?f<>l");
         // A record that was left when the scanner was killed.
         seen.record.as_mut().unwrap().status.step = Step::Writing;
-        assert!(told(&seen, now)[3].starts_with("Pass 2   not finished | Started  "));
+        assert!(told(&seen, now)[3].starts_with("Pass 2   never finished | Started  "));
         seen.record.as_mut().unwrap().status.pass = 1;
         assert_eq!(offered(&seen, now), "q]?f>l");
         assert_eq!([seen.earlier(None), seen.earlier(Some(2)), seen.earlier(Some(1))], [Some(2), Some(1), None]);
