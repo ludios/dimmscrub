@@ -26,7 +26,8 @@ const RED:     &str = "1;31";
 const ALARM:   &str = "1;37;41";
 const REVERSE: &str = "7";
 
-/// How many characters the map leaves at the start of each of its rows for the row's address.
+/// How many characters the map leaves at the start of each of its rows for the row's address,
+/// unless an address needs more.
 const GUTTER: usize = 14;
 
 /// How many characters each fact above the map leaves at its start for its label.
@@ -514,30 +515,33 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
     }
 }
 
-/// The map of `seen`: `rows` rows at most, of at most `width` characters, each after the address
-/// that it starts at, in as many hex digits as the last row's address has; and how many frames
-/// each cell stands for: as few (a power of two) as lets
-/// all of RAM fit. With a power of two for the columns too, blocks (of the usual sizes) begin and
-/// end in the same columns from row to row. `terminal` says whether the rows go to a terminal.
+/// The map of `seen`: `rows` rows at most, each of at most `width` characters and starting with
+/// the address of its first cell; and how many frames each cell stands for: as few (a power of
+/// two) as lets all of RAM fit. Every address has as many hex digits as the address of RAM's last
+/// frame, whatever the size of the map. With a power of two for the columns too, blocks (of the
+/// usual sizes) begin and end in the same columns from row to row. `terminal` says whether the
+/// rows go to a terminal.
 fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, u64) {
     assert!(rows > 0, "a map has a row");
-    let columns = 1 << width.saturating_sub(GUTTER).max(1).ilog2();
+    // No row starts above RAM's last frame, so every row's address fits in as many characters.
+    let last = seen.blocks.iter().max().map_or(0, |block| ((block + 1) * seen.block_frames - 1) * PAGE as u64);
+    let label_width = format!("{last:#x}").len();
+    // The address, right-aligned, and a space.
+    let gutter = GUTTER.max(label_width + 1);
+    let columns = 1 << width.saturating_sub(gutter).max(1).ilog2();
     let frames = seen.blocks.len() as u64 * seen.block_frames;
     let mut cell_frames = 1;
     while frames.div_ceil(cell_frames) > (columns * rows) as u64 {
         cell_frames *= 2;
     }
-    let row_frames = columns as u64 * cell_frames;
-    let starts: Vec<u64> = (0..frames).step_by(row_frames as usize).collect();
-    // The address of the row that starts at frame `start` of the blocks.
-    let address = |start: u64| (seen.blocks[(start / seen.block_frames) as usize] * seen.block_frames + start % seen.block_frames) * PAGE as u64;
-    // The blocks are in address order, so the last row has the most digits.
-    let digits = starts.last().map_or(1, |&start| format!("{:x}", address(start)).len());
     let mut lines = Vec::new();
-    for start in starts {
+    let row_frames = columns as u64 * cell_frames;
+    for start in (0..frames).step_by(row_frames as usize) {
         let mut line = Row::new(width, terminal);
-        let label = format!("{:#0width$x}", address(start), width = 2 + digits);
-        line.put(DIM, &format!("{label:>13} "));
+        let block = seen.blocks[(start / seen.block_frames) as usize];
+        let address = (block * seen.block_frames + start % seen.block_frames) * PAGE as u64;
+        let label = format!("{address:#0label_width$x}");
+        line.put(DIM, &format!("{label:>0$} ", gutter - 1));
         for cell in (start..frames.min(start + row_frames)).step_by(cell_frames as usize) {
             let (character, style) = look(seen, cell..frames.min(cell + cell_frames));
             line.put(style, character.encode_utf8(&mut [0; 4]));
@@ -1237,12 +1241,21 @@ mod tests {
     }
 
     #[test]
+    fn each_row_starts_with_its_address_in_as_many_digits_as_the_last_frame_has() {
+        let mut seen = seen();
+        let map = |seen: &Seen, width: usize, rows: usize| super::map(seen, width, rows, false).0;
+        // The last frame is at 0x27000.
+        assert_eq!(map(&seen, GUTTER + 8, 4), ["      0x00000 ████████", "      0x08000 █Wxxxxxx", "      0x10000 WWW:::::", "      0x20000 █B░░░░░░"]);
+        assert_eq!(map(&seen, GUTTER + 32, 1), ["      0x00000 █████████WxxxxxxWWW:::::█B░░░░░░"]);
+        // Past 16 TiB, the addresses widen the gutter, which then leaves room for 4 cells, not 8.
+        seen.blocks[3] = 1 << 29;
+        assert_eq!(map(&seen, GUTTER + 8, 4), ["0x000000000000 ████", "0x000000008000 Wxxx", "0x000000010000 WW::", "0x100000000000 ░░░░"]);
+    }
+
+    #[test]
     fn each_cell_shows_what_became_of_its_frames() {
         let mut seen = seen();
         assert_eq!(map(&seen, 8, 4), "████████|█Wxxxxxx|WWW:::::|█B░░░░░░");
-        // Each address has as many digits as the last one.
-        let addresses: Vec<String> = super::map(&seen, GUTTER + 8, 4, false).0.iter().map(|line| line.chars().take(GUTTER).collect()).collect();
-        assert_eq!(addresses, ["      0x00000 ", "      0x08000 ", "      0x10000 ", "      0x20000 "]);
         // The map takes a power of two of the columns.
         assert_eq!(map(&seen, 15, 4), map(&seen, 8, 4));
         // 4 frames to a cell.
@@ -1550,17 +1563,17 @@ mod tests {
             assert!(lines.len() <= height.max(1) && lines.iter().all(|line| line.chars().count() <= width), "{lines:?}");
             lines.iter().map(|line| line.trim_start().chars().take_while(|character| *character != ' ').collect()).collect()
         };
-        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x00000", "", "Tested", "Window"]);
         let lines = draw(&seen, 80, 24, true, now);
         assert_eq!([lines[6].as_str(), lines[8].as_str()], ["\x1b[K"; 2], "on a terminal, a blank line clears what was there");
         // Under 80 characters, the second facts follow the first ones, each on a line of its own,
         // which is blank where its place is empty: here, those of "Machine" and "Deadline".
-        assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "Started", "Ends", "", "", "0x0", "", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "Started", "Ends", "", "", "0x00000", "", "Tested", "Window"]);
         // A second fact that doesn't fit beside its first one is cut short.
         seen.status.as_mut().unwrap().load = Some(crate::Load { idle: true, text: "idle  DRAM 123456 < 2000000 MB/s".to_string() });
         let lines = fact_lines(&seen, 80, false, now);
         assert!(lines[1].starts_with("Scanner  writing pattern 1  ") && lines[1].ends_with(" 2000000 M…") && lines[1].chars().count() == 80, "{lines:?}");
-        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x00000", "", "Tested", "Window"]);
         seen.status.as_mut().unwrap().load = None;
         // The second facts of adjacent lines share a column, after the longest first fact beside
         // them: Started and Deadline, after the highest speed of a killed scanner's pass. Started
@@ -1602,10 +1615,10 @@ mod tests {
         seen.running = true;
         // The legend is left out where it would leave the map room for under 4 rows, and the blank
         // lines with it; then the facts, from the last one.
-        assert_eq!(starts(&seen, 80, 12), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
-        assert_eq!(starts(&seen, 80, 11), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "0x0"]);
-        assert_eq!(starts(&seen, 80, 3), ["Flips", "Scanner", "0x0"]);
-        assert_eq!(starts(&seen, 80, 0), ["0x0"]);
+        assert_eq!(starts(&seen, 80, 12), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x00000", "", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 11), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "0x00000"]);
+        assert_eq!(starts(&seen, 80, 3), ["Flips", "Scanner", "0x00000"]);
+        assert_eq!(starts(&seen, 80, 0), ["0x00000"]);
         // The blank lines take only rows that the map and the legend leave unused: 64 blocks of 8
         // frames fill 8 rows of 64 cells of a frame each, between 6 lines of facts and 2 of legend.
         seen.blocks = (0..64).collect();
