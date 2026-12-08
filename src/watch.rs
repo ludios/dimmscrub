@@ -145,6 +145,18 @@ fn timed(label: &str, clock: String, style: &'static str, off: String) -> Vec<Pi
     pieces
 }
 
+/// `fact` for a place of `room` characters: if all of it doesn't fit, its label and value
+/// without what follows them (such as how far off a time is), and without spaces at the end.
+fn fitting(fact: &[Piece], room: usize) -> Vec<Piece> {
+    let mut pieces = fact.to_vec();
+    if length(&pieces) > room && pieces.len() > 2 {
+        pieces.truncate(2);
+        let value = &mut pieces[1].1;
+        value.truncate(value.trim_end().len());
+    }
+    pieces
+}
+
 /// `duration` in the unit that suits its length, such as "42 min".
 pub fn span(duration: Duration) -> String {
     let seconds = duration.as_secs_f64();
@@ -737,30 +749,42 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<
 }
 
 /// The facts about `seen` at time `now` (see `facts`), as lines of at most `width` characters;
-/// at a given width, as many lines whatever the scanner does, so that the map below them doesn't
-/// move. From WIDE characters, a line's second fact is beside its first one; under WIDE, each
-/// place for a second fact is a line of its own after the first facts, blank while the place is
-/// empty. A second fact that doesn't fit is cut short with "…". `terminal` is as `draw`'s.
+/// at a given width, as many lines whatever a scanner that published a status does, so that the
+/// map below them doesn't move. From WIDE characters, a line's second fact is beside its first
+/// one; under WIDE, each place for a second fact is a line of its own after the first facts,
+/// blank while the place is empty. A second fact that doesn't fit loses what follows its value
+/// (see `fitting`), and then is cut short with "…". `terminal` is as `draw`'s.
 fn fact_lines(seen: &Seen, width: usize, terminal: bool, now: SystemTime) -> Vec<String> {
     let facts = facts(seen, width, now);
     let mut lines = Vec::new();
     // The second facts that aren't beside their first ones.
     let mut after = Vec::new();
     for run in facts.chunk_by(|above, below| above.1.is_some() && below.1.is_some()) {
+        // The lengths of the first and second facts of the lines that have both.
+        let both: Vec<(usize, usize)> = run.iter().filter_map(|(first, second)| second.as_ref().filter(|second| !second.is_empty()).map(|second| (length(first), length(second)))).collect();
         // The second facts of adjacent lines start in one column: after the longest first fact
-        // that has one beside it.
-        let column = run.iter().filter(|(_, second)| second.as_ref().is_some_and(|second| !second.is_empty())).map(|(first, _)| length(first) + 2).fold(SECOND, usize::max);
+        // that has one beside it, or further left, where a second fact that fits whole beside its
+        // first one would be cut there; a first fact that is longer leaves its second fact
+        // further right.
+        let mut column = both.iter().map(|(first, _)| first + 2).fold(SECOND, usize::max);
+        for &(first, second) in &both {
+            if first + 2 + second <= width {
+                column = column.min(width - second);
+            }
+        }
+        column = column.max(SECOND);
         for (first, second) in run {
             let mut line = Row::new(width, terminal);
             line.put_all(first);
             if let Some(second) = second {
                 if width < WIDE {
                     let mut own = Row::new(width, terminal);
-                    own.put_cut(second);
+                    own.put_cut(&fitting(second, width));
                     after.push(own.finish());
                 } else if !second.is_empty() {
-                    line.put(PLAIN, &" ".repeat(column - length(first)));
-                    line.put_cut(second);
+                    let start = column.max(length(first) + 2);
+                    line.put(PLAIN, &" ".repeat(start - length(first)));
+                    line.put_cut(&fitting(second, width.saturating_sub(start)));
                 }
             }
             lines.push(line.finish());
@@ -1534,15 +1558,30 @@ mod tests {
         assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
         seen.status.as_mut().unwrap().load = None;
         // The second facts of adjacent lines share a column, after the longest first fact beside
-        // them: Started and Deadline, after the highest speed of a killed scanner's pass.
+        // them: Started and Deadline, after the highest speed of a killed scanner's pass. Started
+        // doesn't fit whole there, and leaves out how long ago that was.
         let status = seen.status.as_mut().unwrap();
         status.fastest = Speed::VeryFast;
         status.deadline = Some(now + Duration::from_secs(3600));
         seen.running = false;
         let lines = fact_lines(&seen, 80, false, now);
         let column = "Pass 1   window 3/4  0x10000, sped up to veryfast  ".len();
-        assert!(lines[3][column..].starts_with("Started  ") && lines[3].ends_with('…') && lines[5][column..].starts_with("Deadline "), "{lines:?}");
+        let at = |line: &str| line.get(column..).unwrap_or_default().to_string();
+        assert!(at(&lines[3]).starts_with("Started  ") && at(&lines[3]).chars().count() == 18 && at(&lines[5]).starts_with("Deadline "), "{lines:?}");
+        seen.running = true;
+        // A second fact that fits whole beside its first one stays whole: a late Deadline keeps
+        // the column left of the Started that a long "Pass" fact pushes right.
         let status = seen.status.as_mut().unwrap();
+        status.windows = 100000;
+        status.visited = 1023;
+        status.next = 0x1a40000000;
+        status.deadline = Some(now - Duration::from_secs(99 * 60));
+        let lines = fact_lines(&seen, 80, false, now);
+        assert!(lines[3].contains("0x1a40000000  Started  ") && lines[3].ends_with(" ago") && lines[5].ends_with("  99 min late"), "{lines:?}");
+        let status = seen.status.as_mut().unwrap();
+        status.windows = 4;
+        status.visited = 2;
+        status.next = 16 * PAGE as u64;
         status.fastest = Speed::Normal;
         status.deadline = None;
         // The facts take 6 lines whatever the scanner does, and at whatever speed; under 80
