@@ -1347,6 +1347,9 @@ mod tests {
         // A record that was left when the scanner was killed.
         seen.record.as_mut().unwrap().status.step = Step::Writing;
         assert!(told(&seen, now)[3].starts_with("Pass 2   never finished | Started  "));
+        // A record tells its highest speed even while the scanner is at work on another pass.
+        seen.record.as_mut().unwrap().status.fastest = Speed::VeryFast;
+        assert!(told(&seen, now)[3].starts_with("Pass 2   never finished, sped up to veryfast | Started  "));
         seen.record.as_mut().unwrap().status.pass = 1;
         assert_eq!(offered(&seen, now), "q]?f>l");
         assert_eq!([seen.earlier(None), seen.earlier(Some(2)), seen.earlier(Some(1))], [Some(2), Some(1), None]);
