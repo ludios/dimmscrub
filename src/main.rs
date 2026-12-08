@@ -1854,7 +1854,7 @@ impl Scanner<'_> {
             message += &format!("; a restart continued it from {continued_from:#x}");
         }
         if self.status.fastest > Speed::Normal {
-            message += &format!("; speed up to {}", self.status.fastest.name());
+            message += &format!("; sped up to {}", self.status.fastest.name());
         }
         log(INFO, &message);
         Ok(true)

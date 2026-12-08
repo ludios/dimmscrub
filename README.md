@@ -110,7 +110,7 @@ The facts above the map:
 | Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy`; left out at a speed that skips the holds |
 | Next | while dimmscrub rests: when the next pass starts |
 | Speed | while dimmscrub runs and has been set to a speed above `normal`: the speed's name, and what dimmscrub skips at it; while dimmscrub rests, it is the speed of the next pass |
-| Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew, and "since restart" is then in the address's place; `speed up to veryfast` if the pass went at a raised speed, except while dimmscrub is at work on that pass |
+| Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew, and "since restart" is then in the address's place; `sped up to veryfast` if the pass went at a raised speed, except while dimmscrub is at work on that pass |
 | Tested | how much of the machine's RAM the pass has tested, and how fast |
 | Started, Ends or Ended, Deadline | "Ends" guesses from the pass's pace so far; "Deadline" is there if the pass has one (`--within`) |
 

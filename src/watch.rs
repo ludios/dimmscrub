@@ -627,7 +627,7 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
         // line doesn't have room for it, and "Speed" tells the speed of the moment.
         let mut speed = String::new();
         if status.fastest > Speed::Normal && (halted || !seen.live()) {
-            speed = format!(", speed up to {}", status.fastest.name());
+            speed = format!(", sped up to {}", status.fastest.name());
         }
         progress = match (recorded, resting) {
             (true, true)   => format!("record, ended{speed}"),
@@ -1407,7 +1407,7 @@ mod tests {
         seen.status.as_mut().unwrap().fastest = Speed::VeryFast;
         assert!(told(&seen, now)[3].starts_with("Pass 1   window 3/4  0x10000 | Started  "));
         seen.running = false;
-        assert!(told(&seen, now)[2].starts_with("Pass 1   window 3/4  0x10000, speed up to veryfast | Started  "));
+        assert!(told(&seen, now)[2].starts_with("Pass 1   window 3/4  0x10000, sped up to veryfast | Started  "));
         seen.running = true;
         // The flips' addresses leave the speed in its place, under "Scanner".
         assert!(flip_list(&seen, 0, 80, 24, false, now).0[2].starts_with("Speed    speedrun: "));
@@ -1420,7 +1420,7 @@ mod tests {
         // The speed of the next pass, set during the rest after a pass that went at veryfast.
         seen.status.as_mut().unwrap().step = Step::Resting;
         let lines = told(&seen, now);
-        assert!(lines[2].starts_with("Speed    speedrun: ") && lines[3].starts_with("Pass 1   ended, speed up to veryfast | Started  "), "{lines:?}");
+        assert!(lines[2].starts_with("Speed    speedrun: ") && lines[3].starts_with("Pass 1   ended, sped up to veryfast | Started  "), "{lines:?}");
         // A speed that a scanner left behind when it was killed.
         seen.running = false;
         assert_eq!(told(&seen, now).len(), 5);
