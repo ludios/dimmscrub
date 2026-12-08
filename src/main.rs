@@ -265,6 +265,16 @@ impl Speed {
         }
         speed
     }
+
+    /// Go back to Normal, by deleting SPEED_FILE: the speed that it names was for a pass that has
+    /// ended, or that this scanner doesn't continue.
+    fn reset() {
+        match fs::remove_file(SPEED_FILE) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => log(WARNING, &format!("{SPEED_FILE}: not deleted, so the speed that it names stays: {error}")),
+            _ => {}
+        }
+        Speed::look();
+    }
 }
 
 /// A small text file's contents; errors name the file.
@@ -1790,8 +1800,7 @@ impl Scanner<'_> {
             previous = SystemTime::now();
         }
         // A speed that a viewer set was for this pass.
-        let _ = fs::remove_file(SPEED_FILE);
-        Speed::look();
+        Speed::reset();
         self.status.next = progress.next;
         self.status.visited = windows.len();
         self.status.begin(Step::Resting, None);
@@ -1890,6 +1899,10 @@ impl Scanner<'_> {
             log(INFO, "starting a new pass, as the pass in progress doesn't have a record");
             progress.next = 0;
             progress.started = SystemTime::now();
+        }
+        // A speed that an earlier scanner left behind was for the pass that it was at.
+        if !continuing {
+            Speed::reset();
         }
         let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
         let now = SystemTime::now();
