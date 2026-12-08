@@ -914,6 +914,36 @@ impl Drop for Terminal {
 /// draws the picture in the terminal's new size at once.
 extern "C" fn on_resize(_signal: libc::c_int) {}
 
+/// Where the bytes that the terminal sends are in an escape sequence. An arrow key, for one,
+/// sends ESC [ A, whose [ and A aren't keys that anyone pressed.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Escape {
+    #[default]
+    Outside,
+    /// After ESC.
+    Begun,
+    /// After ESC [, until the sequence's last byte, which is one from @ to ~.
+    Csi,
+    /// After ESC O, which one more byte follows.
+    Ss3,
+}
+
+impl Escape {
+    /// Take the next byte that the terminal sent. Returns the byte if it is a key by itself, and
+    /// None if it is a part of an escape sequence.
+    fn take(&mut self, byte: u8) -> Option<u8> {
+        let was = *self;
+        *self = match (was, byte) {
+            (Escape::Outside, 0x1b) => Escape::Begun,
+            (Escape::Begun, b'[') => Escape::Csi,
+            (Escape::Begun, b'O') => Escape::Ss3,
+            (Escape::Csi, byte) if !(0x40..=0x7e).contains(&byte) => Escape::Csi,
+            _ => Escape::Outside,
+        };
+        (was == Escape::Outside && *self == Escape::Outside).then_some(byte)
+    }
+}
+
 /// What `watch` shows, as the keys have left it.
 #[derive(Default)]
 struct Shown {
@@ -967,6 +997,7 @@ pub fn watch() -> io::Result<()> {
     // what it is asked for.
     let mut input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut shown = Shown::default();
+    let mut escape = Escape::default();
     while !STOP.load(Ordering::Relaxed) {
         let (width, height) = terminal_size().unwrap_or((80, 24));
         let seen = Seen::read(shown.pass)?;
@@ -1007,6 +1038,9 @@ pub fn watch() -> io::Result<()> {
         stdout.flush()?;
         let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         if unsafe { libc::poll(&mut ready, 1, 1000) } <= 0 {
+            // A terminal sends an escape sequence all at once, so an ESC that nothing has
+            // followed was the Esc key.
+            escape = Escape::Outside;
             continue;
         }
         let mut pressed = [0u8; 64];
@@ -1016,10 +1050,13 @@ pub fn watch() -> io::Result<()> {
             Ok(0) | Err(_) => break,
             Ok(count) => count,
         };
-        let pressed = &pressed[..count];
-        let mut speed = seen.speed;
+        let pressed: Vec<u8> = pressed[..count].iter().filter_map(|&byte| escape.take(byte)).collect();
+        // Stepped from the speed as it is now, and not as the picture has it: since that was
+        // drawn, the pass may have ended, or another viewer may have set a speed.
+        let before = Speed::read();
+        let mut speed = before;
         // Each in turn, so that keys pressed quickly all count.
-        for &key in pressed {
+        for &key in &pressed {
             // Another pass's addresses are shown from the latest.
             if key == b'<' && let Some(earlier) = seen.earlier(shown.pass) {
                 shown = Shown { pass: Some(earlier), offset: 0, ..shown };
@@ -1039,7 +1076,7 @@ pub fn watch() -> io::Result<()> {
                 speed = speed.stepped(key == b']');
             }
         }
-        if speed != seen.speed && let Err(error) = speed.write() {
+        if speed != before && let Err(error) = speed.write() {
             return Err(io::Error::new(error.kind(), format!("{SPEED_FILE}: {error}")));
         }
         // Before q, which may come in the same read.
@@ -1336,6 +1373,20 @@ mod tests {
         seen.running = false;
         assert_eq!(told(&seen, now).len(), 5);
         assert_eq!(offered(&seen, now), "q?f");
+    }
+
+    #[test]
+    fn the_bytes_of_an_escape_sequence_are_not_keys() {
+        let keys = |input: &[u8]| -> Vec<u8> {
+            let mut escape = Escape::default();
+            input.iter().filter_map(|&byte| escape.take(byte)).collect()
+        };
+        assert_eq!(keys(b"q[]"), b"q[]");
+        // Up, Page Up, F1 (ESC O P), Ctrl-Down and Alt-x leave only the keys between them.
+        assert_eq!(keys(b"\x1b[Aj\x1b[5~k\x1bOP]\x1b[1;5Bq\x1bx["), b"jk]q[");
+        // A sequence that two reads share.
+        let mut escape = Escape::default();
+        assert_eq!([0x1b, b'[', b'B', b'['].map(|byte| escape.take(byte)), [None, None, None, Some(b'[')]);
     }
 
     #[test]

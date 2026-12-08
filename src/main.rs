@@ -230,11 +230,13 @@ impl Speed {
         Speed::named(fs::read_to_string(SPEED_FILE).unwrap_or_default().trim())
     }
 
-    /// Name this speed in SPEED_FILE, for the scanner to go at (see `look`). Fails if another
-    /// viewer writes the file at the same moment.
+    /// Name this speed in SPEED_FILE, for the scanner to go at (see `look`), all at once, so that
+    /// a reader doesn't find half a name.
     fn write(self) -> io::Result<()> {
-        replace(Path::new(SPEED_FILE), self.name().as_bytes(), false)?;
-        Ok(())
+        // Named after this process, because other viewers may write at the same moment.
+        let temporary = format!("{SPEED_FILE}.{}", std::process::id());
+        fs::write(&temporary, self.name())?;
+        fs::rename(&temporary, SPEED_FILE)
     }
 
     /// The next higher speed if `faster`, and else the next lower one; this speed, if it is the
