@@ -2,9 +2,10 @@
 """Says how much of this machine's RAM a claim of one pageblock at a time could reach.
 
 Reads /proc/kpageflags, /proc/iomem and /proc/pagetypeinfo (so it needs root), and sorts each
-pageblock (2 MiB on most machines) of RAM by what its frames hold now. It also says how much
-claims of runs of frames could get from the pageblocks that a claim of whole pageblocks can't
-get, and how many runs that takes. It changes nothing. Usage: sudo python3 tools/pageblocks.py
+pageblock (2 MiB on most machines) of RAM by what its frames hold now. For the pageblocks that
+have a frame that is neither free nor movable, it also says how much RAM lies in runs of free
+or movable frames, and in how many runs: a kernel that lets a claim take part of a pageblock
+could give dimmscrub such runs. It changes nothing. Usage: sudo python3 tools/pageblocks.py
 
 The result is a snapshot, and an estimate: the flags don't show a page that is pinned (for
 direct I/O or by a device), which a claim can't move either. Checked against Linux 6.18; the
@@ -29,11 +30,10 @@ OBSTACLES = ["not RAM", "reserved", "slab", "page table", "hugetlb", "poisoned",
 # A frame of one of these is free, or holds a page that the kernel can usually move.
 MOVABLE = ["free", "clean file", "dirty file", "anonymous or shmem"]
 KINDS = OBSTACLES + ["other"] + MOVABLE[::-1]
-# A claim of a run of frames could get the free and movable frames that lie between the other
-# frames of a pageblock that a claim of the whole pageblock can't get. Each run costs a claim,
-# so the survey says how many runs have at least each of these lengths (in frames), and how
-# much RAM those runs hold.
-RUN_FLOORS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+# A run is neighbouring frames of one pageblock, each of them free or movable, that a frame of
+# another kind or the pageblock's edge ends on either side. A claim of part of a pageblock would
+# take a run, and each run would cost a claim, so the survey says how many runs have at least
+# 1, 2, 4, ... frames (each power of two below the pageblock's size), and how much RAM they hold.
 
 
 def kind(flags):
@@ -116,8 +116,7 @@ def main():
     frames_in_movable = Counter()
     # Frames by kind, in the other pageblocks.
     frames_in_rest = Counter()
-    # A length in frames -> how many runs of that length the other pageblocks have: a run is
-    # free and movable frames only, and ends at a frame of another kind or at the pageblock's end.
+    # A length in frames -> how many runs of that length the other pageblocks have.
     runs = Counter()
     movable_kinds = set(MOVABLE)
     with open("/proc/kpageflags", "rb", buffering=0) as file:
@@ -164,7 +163,8 @@ def main():
             # includes the frames that aren't RAM).
             marks = bytearray(pageblock)
             for first, end in ram:
-                for frame in range(first, end):
+                # The read can be short (see above), and then the count above was short too.
+                for frame in range(first, min(end, len(entries))):
                     if kind_of[entries[frame]] in movable_kinds:
                         marks[frame] = 1
             for run in marks.split(b"\0"):
@@ -197,12 +197,14 @@ def main():
     for name in KINDS[1:]:
         if frames_in_rest[name]:
             print(f"  {size(frames_in_rest[name])} {frames_in_rest[name] * 100 / ram:5.1f}% of RAM  {name}")
+    assert sum(length * number for length, number in runs.items()) == sum(frames_in_rest[name] for name in MOVABLE)
     print("\nIn those pageblocks, the runs of frames that are free or hold a page that the kernel can usually")
-    print("move (a claim of a run could get at most these), by the least length of a run:")
-    for floor in RUN_FLOORS:
-        count = sum(number for length, number in runs.items() if length >= floor)
+    print("move (a frame of any other kind ends a run, also one of the kind \"other\" that a claim could get),")
+    print("by the least length of a run; each line includes the runs of the lines below it:")
+    for floor in [2**power for power in range(pageblock.bit_length() - 1)]:
+        count  = sum(number for length, number in runs.items() if length >= floor)
         frames = sum(length * number for length, number in runs.items() if length >= floor)
-        print(f"  {size(frames)} {frames * 100 / ram:5.1f}% of RAM  in {count:8} runs of {floor} frame{'s' if floor > 1 else ''} ({floor * PAGE >> 10} KiB) or more")
+        print(f"  {size(frames)} {frames * 100 / ram:5.1f}% of RAM  in {count:8} run{'s' if count != 1 else ''} of {floor} frame{'s' if floor > 1 else ''} ({floor * PAGE >> 10} KiB) or more")
 
 
 main()
