@@ -354,6 +354,11 @@ impl Seen {
         self.passes.iter().rev().copied().find(|&number| number < drawn)
     }
 
+    /// The speed that a running scanner has been set to, if that is above Normal.
+    fn raised(&self) -> Option<Speed> {
+        (self.running && self.speed > Speed::Normal).then_some(self.speed)
+    }
+
     /// The pass to draw after pass `shown`: the next that has a record, if that is before the
     /// scanner's current pass; None for the current pass.
     fn later(&self, shown: u32) -> Option<u32> {
@@ -604,8 +609,9 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
         if seen.asked {
             beside = fact("Next", PLAIN, "asked to start now".to_string());
         }
-    } else if seen.running && scanner.step != Step::Resting && let Some(load) = &scanner.load {
-        // Measured during the pass: after it, the measurement is old.
+    } else if seen.running && scanner.step != Step::Resting && seen.speed < Speed::VeryFast && let Some(load) = &scanner.load {
+        // Measured during the pass: after it, the measurement is old. A speed that skips the
+        // holds leaves them without time to measure in.
         let keeps_waiting = scanner.step == Step::AwaitingIdle && !load.idle;
         beside = fact("Machine", if keeps_waiting { YELLOW } else { PLAIN }, load.text.clone());
     }
@@ -682,8 +688,8 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
     }
 
     let mut lines = vec![[flips(seen, status, width), Vec::new()], [does, beside]];
-    if seen.running && seen.speed > Speed::Normal {
-        lines.push([fact("Speed", YELLOW, format!("{}: skips {}", seen.speed.name(), seen.speed.skips())), Vec::new()]);
+    if let Some(speed) = seen.raised() {
+        lines.push([fact("Speed", YELLOW, format!("{}: skips {}", speed.name(), speed.skips())), Vec::new()]);
     }
     lines.extend([
         [pass, times.next().unwrap_or_default()],
@@ -755,9 +761,9 @@ fn scrolled(lines: Vec<String>, offset: usize, rows: usize) -> (Vec<String>, usi
 /// row that fills the picture; and the number of that last row. The other arguments are `draw`'s;
 /// on a short picture, the lines above and below the addresses give way to them.
 fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: bool, now: SystemTime) -> (Vec<String>, usize) {
-    // "Flips" and "Scanner".
+    // "Flips" and "Scanner", and "Speed" if it is there.
     let mut lines = fact_lines(seen, width, terminal, now);
-    lines.truncate(2.min(height.saturating_sub(2)));
+    lines.truncate((2 + usize::from(seen.raised().is_some())).min(height.saturating_sub(2)));
     let Some((status, _)) = seen.pass() else {
         return (lines, 0);
     };
@@ -967,7 +973,7 @@ fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<(u8, &'
         (b'q', "Quit", true),
         // Before the others, so that a narrow terminal cuts them off rather than this.
         (b'r', "Rescan", seen.rest(now).is_some() && !seen.asked),
-        (b'[', "Slower", seen.running && seen.speed > Speed::Normal),
+        (b'[', "Slower", seen.raised().is_some()),
         (b']', "Faster", seen.running && seen.speed < Speed::Speedrun),
         (b'?', if shown.help { "Back" } else { "Help" }, true),
         // As long as "Flips", so that the keys after it keep their places.
@@ -1366,6 +1372,14 @@ mod tests {
         seen.speed = Speed::Speedrun;
         assert_eq!(told(&seen, now)[2], "Speed    speedrun: skips the wait for idle, the holds and the pacing");
         assert_eq!(offered(&seen, now), "q[?f");
+        // The flips' addresses leave the speed in its place, under "Scanner".
+        assert!(flip_list(&seen, 0, 80, 24, false, now).0[2].starts_with("Speed    speedrun: "));
+        // A hold that the speed skips doesn't measure the machine's load.
+        seen.status.as_mut().unwrap().load = Some(crate::Load { idle: false, text: "unknown  watched under 1 s".to_string() });
+        assert_eq!(told(&seen, now)[1], "Scanner  Writing pattern 1");
+        seen.speed = Speed::Fast;
+        assert_eq!(told(&seen, now)[1], "Scanner  Writing pattern 1 | Machine  unknown  watched under 1 s");
+        seen.speed = Speed::Speedrun;
         // The speed of the next pass, set during the rest.
         seen.status.as_mut().unwrap().step = Step::Resting;
         assert!(told(&seen, now)[2].starts_with("Speed    speedrun: "));

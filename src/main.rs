@@ -1375,19 +1375,22 @@ fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &
     let mut scanned = Scanned { flips: 0, bad_pages: BadPages::default(), waits: Waits::Idle };
     // How long a fill or a comparison takes at PACE.
     let paced = Duration::from_secs_f64(window.bytes() as f64 / PACE);
+    // When a step that begins now ends, if it takes `time`: unknown from the speed that skips
+    // what takes the time.
+    let ends = |time: Duration, skipped_from: Speed| (Speed::current() < skipped_from).then(|| SystemTime::now() + time);
     for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
         status.pattern = round + 1;
-        status.begin(Step::Writing, Some(SystemTime::now() + paced));
+        status.begin(Step::Writing, ends(paced, Speed::Speedrun));
         window.fill(pattern);
         if inject && round == 0 {
             window.flip(window.middle_word().expect("a scanned window has frames"), 13);
         }
-        status.begin(Step::Holding, Some(SystemTime::now() + config.hold));
+        status.begin(Step::Holding, ends(config.hold, Speed::VeryFast));
         let held = hold(config);
         if held.is_some() {
             status.load = held.clone();
         }
-        status.begin(Step::Comparing, Some(SystemTime::now() + paced));
+        status.begin(Step::Comparing, ends(paced, Speed::Speedrun));
         // A wait that was cut short may still have been long enough for a word to flip.
         let (listed, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages);
         report(window, &listed);
