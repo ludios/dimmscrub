@@ -122,6 +122,18 @@ fn fact(label: &str, style: &'static str, value: String) -> Vec<Piece> {
     vec![(BOLD, format!("{label:<0$} ", LABEL - 1)), (style, value)]
 }
 
+/// The "Pass" fact of the pass drawn, whose status is `status`, with `value` after its label: in
+/// yellow while `seen` draws a pass from its record.
+fn pass_fact(seen: &Seen, status: &Status, value: String) -> Vec<Piece> {
+    let label = if status.pass > 0 { format!("Pass {}", status.pass) } else { "Pass".to_string() };
+    let mut pass = fact(&label, PLAIN, value);
+    if seen.record.is_some() {
+        pass[0].0 = YELLOW;
+        pass[1].0 = YELLOW;
+    }
+    pass
+}
+
 /// The fact that `label` is at the time that `clock` tells, with how far off that is, or what
 /// came of it (`off`, drawn in `style`; may be empty).
 fn timed(label: &str, clock: String, style: &'static str, off: String) -> Vec<Piece> {
@@ -629,10 +641,8 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<
         beside = fact("Machine", if keeps_waiting { YELLOW } else { PLAIN }, load.text.clone());
     }
 
-    let mut label = "Pass".to_string();
     let mut progress = "none yet".to_string();
     if status.pass > 0 {
-        label = format!("Pass {}", status.pass);
         // The window that the pass is at, as counted since a restart, if one continued the pass.
         let window = format!("window {}/{}", status.visited.saturating_add(1), status.windows);
         // The highest speed that the pass went at. While the scanner is at work on the pass, the
@@ -650,10 +660,7 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<
             (false, false) => format!("{window}  {:#x}{speed}", status.next),
         };
     }
-    let mut pass = fact(&label, if recorded { YELLOW } else { PLAIN }, progress);
-    if recorded {
-        pass[0].0 = YELLOW;
-    }
+    let pass = pass_fact(seen, status, progress);
 
     // How long this scanner has been at the pass, which a scanner that was killed leaves unknown.
     let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
@@ -821,8 +828,7 @@ fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: 
         line.finish()
     };
     let count = status.flip_addresses.len();
-    let label = if status.pass > 0 { format!("Pass {}", status.pass) } else { "Pass".to_string() };
-    lines.push(line(&fact(&label, PLAIN, format!("{count} address{} listed, the latest first", if count == 1 { "" } else { "es" }))));
+    lines.push(line(&pass_fact(seen, status, format!("{count} address{} listed, the latest first", if count == 1 { "" } else { "es" }))));
     let mut below = vec![
         fact("Kept", PLAIN, format!("the latest {MAX_FLIPS_PUBLISHED} addresses; each scan of a window lists its first {MAX_FLIPS_LOGGED}")),
         fact("Journal", PLAIN, "journalctl -u dimmscrub -p crit".to_string()),
@@ -1341,6 +1347,10 @@ mod tests {
         let narrow: String = facts(&seen, 34, now)[0].0.iter().map(|piece| piece.1.as_str()).collect();
         assert_eq!(narrow, "Flips    1  at 0x2000            …");
         assert!(lines[3].starts_with("Pass 2   ended | Started  "), "{lines:?}");
+        // Its "Pass" line is yellow, also over the list of flips.
+        let yellow = "\x1b[0;1;33mPass 2   ";
+        assert!(draw(&seen, 80, 24, true, now)[3].starts_with(&format!("{yellow}ended")));
+        assert!(flip_list(&seen, 0, 80, 24, true, now).0[3].starts_with(&format!("{yellow}1 address listed")));
         assert!(lines[4].starts_with("Tested   ███████░░░░░░░░░░░░░  37% | Ended    ") && lines[4].ends_with("  took 2.0 h"), "{lines:?}");
         assert_eq!(lines[5], "         48/128 KiB");
         assert_eq!(offered(&seen, now), "q]?f<>l");
