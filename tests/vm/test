@@ -415,8 +415,8 @@ test_speed() {
     await_log 'window 0x[0-9a-f]+: tested [1-9]' 10
     guest 'echo speedrun > /run/dimmscrub.speed'
     await_log 'speed is now speedrun \(skips the wait for idle, the holds and the pacing\), until the pass ends' 5
-    await_log 'pass 1: tested' 120
-    await_log 'speed is now normal' 5
+    await_log 'speed is now normal' 120
+    await_log 'pass 1: tested .*; speed up to speedrun' 5
     guest '! test -e /run/dimmscrub.speed' || fail "the scanner left the speed in place after the pass"
     # The next pass is at the normal speed again.
     await_step AwaitingIdle 10

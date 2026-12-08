@@ -623,12 +623,18 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
         label = format!("Pass {}", status.pass);
         // The window that the pass is at, as counted since a restart, if one continued the pass.
         let window = format!("window {}/{}", status.visited.saturating_add(1), status.windows);
+        // The highest speed that the pass went at, which the line of a pass in progress doesn't
+        // have room for.
+        let mut speed = String::new();
+        if status.fastest > Speed::Normal {
+            speed = format!(", speed up to {}", status.fastest.name());
+        }
         progress = match (recorded, resting) {
-            (true, true)   => "record, ended".to_string(),
-            (true, false)  => "record, not finished".to_string(),
-            (false, true)  => "ended".to_string(),
+            (true, true)   => format!("record, ended{speed}"),
+            (true, false)  => format!("record, not finished{speed}"),
+            (false, true)  => format!("ended{speed}"),
             // A scanner that stops during the rest after a pass says that it stopped, not that it rests.
-            (false, false) if status.visited >= status.windows => format!("visited all {} windows", status.windows),
+            (false, false) if status.visited >= status.windows => format!("visited all {} windows{speed}", status.windows),
             (false, false) if status.first > 0 => format!("{window} since restart"),
             (false, false) => format!("{window}  {:#x}", status.next),
         };
@@ -1377,6 +1383,9 @@ mod tests {
         seen.speed = Speed::Speedrun;
         assert_eq!(told(&seen, now)[2], "Speed    speedrun: skips the wait for idle, the holds and the pacing");
         assert_eq!(offered(&seen, now), "q[?f");
+        // The highest speed that the pass has gone at is told once the pass isn't in progress.
+        seen.status.as_mut().unwrap().fastest = Speed::VeryFast;
+        assert!(told(&seen, now)[3].starts_with("Pass 1   window 3/4  0x10000 | Started  "));
         // The flips' addresses leave the speed in its place, under "Scanner".
         assert!(flip_list(&seen, 0, 80, 24, false, now).0[2].starts_with("Speed    speedrun: "));
         // A hold that the speed skips doesn't measure the machine's load.
@@ -1385,9 +1394,10 @@ mod tests {
         seen.speed = Speed::Fast;
         assert_eq!(told(&seen, now)[1], "Scanner  Writing pattern 1 | Machine  unknown  watched under 1 s");
         seen.speed = Speed::Speedrun;
-        // The speed of the next pass, set during the rest.
+        // The speed of the next pass, set during the rest after a pass that went at veryfast.
         seen.status.as_mut().unwrap().step = Step::Resting;
-        assert!(told(&seen, now)[2].starts_with("Speed    speedrun: "));
+        let lines = told(&seen, now);
+        assert!(lines[2].starts_with("Speed    speedrun: ") && lines[3].starts_with("Pass 1   ended, speed up to veryfast | Started  "), "{lines:?}");
         // A speed that a scanner left behind when it was killed.
         seen.running = false;
         assert_eq!(told(&seen, now).len(), 5);

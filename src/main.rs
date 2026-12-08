@@ -190,7 +190,7 @@ fn publish(file: &str, bytes: &[u8]) {
 
 /// Which of its waits a scan skips. A viewer sets the speed through SPEED_FILE, and the scanner
 /// goes back to Normal when the pass ends.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Speed {
     /// None of them.
     Normal,
@@ -623,6 +623,8 @@ struct Status {
     pattern: usize,
     /// How busy the machine was when last watched.
     load: Option<Load>,
+    /// The highest speed that the scanner has gone at in that pass.
+    fastest: Speed,
     /// Words that read back wrong in that pass.
     flips: usize,
     /// The physical addresses of those of them that the scanner logged (MAX_FLIPS_LOGGED of
@@ -652,6 +654,7 @@ impl Status {
             until: None,
             pattern: 1,
             load: None,
+            fastest: Speed::Normal,
             flips: 0,
             flip_addresses: Vec::new(),
             records: None,
@@ -687,6 +690,9 @@ impl Status {
             fields.push(("idle", load.idle.to_string()));
             fields.push(("load", load.text.clone()));
         }
+        if self.fastest > Speed::Normal {
+            fields.push(("fastest", self.fastest.name()));
+        }
         if !self.flip_addresses.is_empty() {
             let addresses: Vec<String> = self.flip_addresses.iter().map(|address| format!("0x{address:x}")).collect();
             fields.push(("flip_addresses", addresses.join(" ")));
@@ -708,6 +714,10 @@ impl Status {
         if let Some(text) = fields.get("load") {
             load = Some(Load { idle: field(&fields, "idle")?, text: text.to_string() });
         }
+        let mut fastest = Speed::Normal;
+        if let Some(name) = fields.get("fastest") {
+            fastest = Speed::ALL.into_iter().find(|speed| speed.name() == *name)?;
+        }
         let mut flip_addresses = Vec::new();
         for address in fields.get("flip_addresses").unwrap_or(&"").split_whitespace() {
             flip_addresses.push(u64::from_str_radix(address.strip_prefix("0x")?, 16).ok()?);
@@ -728,6 +738,7 @@ impl Status {
             until:          optional_time("until")?,
             pattern:        field(&fields, "pattern")?,
             load,
+            fastest,
             flips:          field(&fields, "flips")?,
             flip_addresses,
             records:        fields.get("records").map(PathBuf::from),
@@ -1389,6 +1400,8 @@ fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &
         }
         status.begin(Step::Holding, ends(config.hold, Speed::VeryFast));
         let held = hold(config);
+        // A hold may have found a higher speed, which the comparison and the next fill go at.
+        status.fastest = status.fastest.max(Speed::current());
         if held.is_some() {
             status.load = held.clone();
         }
@@ -1787,6 +1800,8 @@ impl Scanner<'_> {
                 if !self.wait_for_turn(address, due(previous, deadline, windows.len() - scanned)) {
                     return Ok(false);
                 }
+                // The speed that ended the wait, and that the window is claimed and filled at.
+                self.status.fastest = self.status.fastest.max(Speed::current());
                 let result = self.scan_window(address);
                 // A stop request ends a window's claiming early, so a window scanned while we are
                 // stopping counts for nothing.
@@ -1836,6 +1851,9 @@ impl Scanner<'_> {
         }
         if continued_from > 0 {
             message += &format!("; a restart continued it from {continued_from:#x}");
+        }
+        if self.status.fastest > Speed::Normal {
+            message += &format!("; speed up to {}", self.status.fastest.name());
         }
         log(INFO, &message);
         Ok(true)
@@ -1898,6 +1916,7 @@ impl Scanner<'_> {
                     // `pass` sets the rest as it continues the pass.
                     self.status.pass           = latest;
                     self.status.started        = record.status.started;
+                    self.status.fastest        = record.status.fastest;
                     self.status.flips          = record.status.flips;
                     self.status.flip_addresses = record.status.flip_addresses;
                     self.coverage              = record.tested;
@@ -2470,10 +2489,11 @@ mod tests {
         status.until = Some(time(1_800_000_030.5));
         status.deadline = Some(time(1_800_003_600.0));
         status.load = Some(Load { idle: true, text: "idle  DRAM 812 < 2000 MB/s".to_string() });
+        status.fastest = Speed::VeryFast;
         status.flip_addresses = vec![0x1234_5678, 0xf_0000_0008];
         status.records = Some(PathBuf::from("/var/lib/dimmscrub/passes"));
         assert_eq!(Status::parse(&status.to_text()), Some(status.clone()));
-        for damaged in ["", "pass 1\n", &status.to_text().replace("Holding", "Dozing"), &status.to_text().replace("0x1234", "1234")] {
+        for damaged in ["", "pass 1\n", &status.to_text().replace("Holding", "Dozing"), &status.to_text().replace("0x1234", "1234"), &status.to_text().replace("veryfast", "warp")] {
             assert_eq!(Status::parse(damaged), None, "{damaged:?}");
         }
     }
