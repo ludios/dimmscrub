@@ -86,6 +86,18 @@ impl Row {
         }
     }
 
+    /// Add all of `pieces`, or if they don't fit, as much of them as fits before a "…".
+    fn put_cut(&mut self, pieces: &[Piece]) {
+        if length(pieces) <= self.room {
+            self.put_all(pieces);
+        } else if self.room > 0 {
+            self.room -= 1;
+            self.put_all(pieces);
+            self.room += 1;
+            self.put(PLAIN, "…");
+        }
+    }
+
     /// The line. On a terminal, it ends in the plain style and clears what the terminal's line
     /// had to the right of it.
     fn finish(mut self) -> String {
@@ -557,9 +569,10 @@ fn flips(seen: &Seen, status: &Status, width: usize) -> Vec<Piece> {
 }
 
 /// The facts above the map at time `now`, on a picture `width` characters wide: for each line,
-/// its first fact and its second, which may be empty. "Scanner", "Machine", "Next" and "Speed"
-/// tell of the scanner; the others, of the pass drawn (see `Seen::pass`).
-fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
+/// its first fact and, if the line has a place for one, its second, which may be empty.
+/// "Scanner", "Machine", "Next" and "Speed" tell of the scanner; the others, of the pass drawn
+/// (see `Seen::pass`).
+fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<Vec<Piece>>)> {
     let Some(scanner) = &seen.status else {
         let mut said = format!("Nothing published: {STATUS_FILE} doesn't exist");
         let mut check = "systemctl status dimmscrub";
@@ -567,7 +580,7 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
             said = format!("Can't read {STATUS_FILE}");
             check = "whether the scanner and this viewer are the same version of dimmscrub";
         }
-        return vec![[fact("Scanner", RED, said), Vec::new()], [fact("Check", DIM, check.to_string()), Vec::new()]];
+        return vec![(fact("Scanner", RED, said), None), (fact("Check", DIM, check.to_string()), None)];
     };
     let (status, coverage) = seen.pass().expect("a status gives a pass to draw");
     let ahead = |time: SystemTime| time.duration_since(now).ok().filter(|left| !left.is_zero());
@@ -644,17 +657,18 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
 
     // How long this scanner has been at the pass, which a scanner that was killed leaves unknown.
     let counted = if halted { status.since } else { now }.duration_since(status.counted_since).unwrap_or_default();
-    // "Started", then "Ends" or "Ended", then "Deadline": those that the pass has.
-    let mut times = Vec::new();
+    // "Started", "Ends" or "Ended", and "Deadline", in places of their own: those that the pass
+    // has.
+    let mut times: [Vec<Piece>; 3] = Default::default();
     if status.pass > 0 {
         let mut since = String::new();
         if !halted && !recorded {
             since = format!("{} ago", ago(status.started));
         }
-        times.push(timed("Started", clock(status.started), PLAIN, since));
+        times[0] = timed("Started", clock(status.started), PLAIN, since);
         if resting {
             let took = status.since.duration_since(status.started).unwrap_or_default();
-            times.push(timed("Ended", clock(status.since), PLAIN, format!("took {}", span(took))));
+            times[1] = timed("Ended", clock(status.since), PLAIN, format!("took {}", span(took)));
         } else if seen.live() && !halted && status.visited > 0 {
             // A guess from the pass's pace so far.
             let left = counted.mul_f64(status.windows.saturating_sub(status.visited) as f64 / status.visited as f64);
@@ -663,7 +677,7 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
             // up with the others.
             ends[0].1.pop();
             ends.insert(1, (PLAIN, "~".to_string()));
-            times.push(ends);
+            times[1] = ends;
         }
         if let Some(deadline) = status.deadline {
             let late = |by: Duration| (YELLOW, format!("{} late", span(by)));
@@ -680,10 +694,10 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
                     None => late(now.duration_since(deadline).unwrap_or_default()),
                 };
             }
-            times.push(timed("Deadline", clock(deadline), kept.0, kept.1));
+            times[2] = timed("Deadline", clock(deadline), kept.0, kept.1);
         }
     }
-    let mut times = times.into_iter();
+    let [started, end, deadline] = times;
 
     let bytes = coverage.frames() * PAGE as u64;
     let total = seen.total.max(1);
@@ -706,36 +720,44 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
     }
 
     vec![
-        [flips(seen, status, width), Vec::new()],
-        [does, beside],
-        [speed, Vec::new()],
-        [pass, times.next().unwrap_or_default()],
-        [tested, times.next().unwrap_or_default()],
-        [vec![(PLAIN, amounts)], times.next().unwrap_or_default()],
+        (flips(seen, status, width), None),
+        (does, Some(beside)),
+        (speed, None),
+        (pass, Some(started)),
+        (tested, Some(end)),
+        (vec![(PLAIN, amounts)], Some(deadline)),
     ]
 }
 
-/// The facts about `seen` at time `now` (see `facts`), as lines of at most `width` characters.
-/// From WIDE characters, a line's second fact is beside its first one, if all of it fits there;
-/// the other second facts follow the first ones, on lines of their own. `terminal` is as
-/// `draw`'s.
+/// The facts about `seen` at time `now` (see `facts`), as lines of at most `width` characters;
+/// at a given width, as many lines whatever the scanner does, so that the map below them doesn't
+/// move. From WIDE characters, a line's second fact is beside its first one; under WIDE, each
+/// place for a second fact is a line of its own after the first facts, blank while the place is
+/// empty. A second fact that doesn't fit is cut short with "…". `terminal` is as `draw`'s.
 fn fact_lines(seen: &Seen, width: usize, terminal: bool, now: SystemTime) -> Vec<String> {
+    let facts = facts(seen, width, now);
     let mut lines = Vec::new();
     // The second facts that aren't beside their first ones.
     let mut after = Vec::new();
-    for [first, second] in facts(seen, width, now) {
-        let mut line = Row::new(width, terminal);
-        line.put_all(&first);
-        let start = SECOND.max(length(&first) + 2);
-        if !second.is_empty() && width >= WIDE && start + length(&second) <= width {
-            line.put(PLAIN, &" ".repeat(start - length(&first)));
-            line.put_all(&second);
-        } else if !second.is_empty() {
-            let mut own = Row::new(width, terminal);
-            own.put_all(&second);
-            after.push(own.finish());
+    for run in facts.chunk_by(|above, below| above.1.is_some() && below.1.is_some()) {
+        // The second facts of adjacent lines start in one column: after the longest first fact
+        // that has one beside it.
+        let column = run.iter().filter(|(_, second)| second.as_ref().is_some_and(|second| !second.is_empty())).map(|(first, _)| length(first) + 2).fold(SECOND, usize::max);
+        for (first, second) in run {
+            let mut line = Row::new(width, terminal);
+            line.put_all(first);
+            if let Some(second) = second {
+                if width < WIDE {
+                    let mut own = Row::new(width, terminal);
+                    own.put_cut(second);
+                    after.push(own.finish());
+                } else if !second.is_empty() {
+                    line.put(PLAIN, &" ".repeat(column - length(first)));
+                    line.put_cut(second);
+                }
+            }
+            lines.push(line.finish());
         }
-        lines.push(line.finish());
     }
     lines.extend(after);
     lines
@@ -1165,7 +1187,10 @@ mod tests {
     /// line's first fact, and after " | ", of its second, if it has one.
     fn told(seen: &Seen, now: SystemTime) -> Vec<String> {
         let text = |pieces: &Vec<Piece>| pieces.iter().map(|(_, text)| text.as_str()).collect::<String>();
-        let line = |[first, second]: &[Vec<Piece>; 2]| if second.is_empty() { text(first) } else { format!("{} | {}", text(first), text(second)) };
+        let line = |(first, second): &(Vec<Piece>, Option<Vec<Piece>>)| match second {
+            Some(second) if !second.is_empty() => format!("{} | {}", text(first), text(second)),
+            _ => text(first),
+        };
         facts(seen, 80, now).iter().map(line).collect()
     }
 
@@ -1232,7 +1257,7 @@ mod tests {
         status.step = Step::AwaitingIdle;
         status.load = Some(crate::Load { idle: false, text: "busy  4.00 ≥ 3.20 CPUs busy".to_string() });
         assert_eq!(told(&seen, now)[1], "Scanner  Waiting for idle  3 s at most | Machine  busy  4.00 ≥ 3.20 CPUs busy");
-        assert_eq!(facts(&seen, 80, now)[1][1][1].0, YELLOW);
+        assert_eq!(facts(&seen, 80, now)[1].1.as_ref().unwrap()[1].0, YELLOW);
         // A wait for memory doesn't have an end.
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingMemory;
@@ -1249,8 +1274,8 @@ mod tests {
         seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(60));
         let lines = told(&seen, now);
         assert_eq!(lines[1], "Scanner  Not running");
-        assert!(lines[4].split("  34% | Deadline ").nth(1).is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time: {lines:?}");
-        assert_eq!(lines[5], "         44/128 KiB");
+        assert_eq!(lines[4], "Tested   ██████░░░░░░░░░░░░░░  34%", "it doesn't guess when the pass ends");
+        assert!(lines[5].strip_prefix("         44/128 KiB | Deadline ").is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time, and not how fast the pass went: {lines:?}");
         seen.running = true;
         assert!(told(&seen, now)[5].ends_with("  60 s late"));
         // The pass ended 10 min ago, after 50 min, a minute before its deadline, and the next one
@@ -1313,7 +1338,7 @@ mod tests {
         assert!(lines[0].starts_with("Flips    1  at 0x2000  ") && lines[0].ends_with("  2 in pass 1   1 in pass 3") && lines[0].chars().count() == 80, "{lines:?}");
         assert_eq!(lines[1], "Scanner  Pass 3  Writing pattern 1");
         // The other passes leave room for the latest address.
-        let narrow: String = facts(&seen, 34, now)[0][0].iter().map(|piece| piece.1.as_str()).collect();
+        let narrow: String = facts(&seen, 34, now)[0].0.iter().map(|piece| piece.1.as_str()).collect();
         assert_eq!(narrow, "Flips    1  at 0x2000            …");
         assert!(lines[3].starts_with("Pass 2   ended | Started  "), "{lines:?}");
         assert!(lines[4].starts_with("Tested   ███████░░░░░░░░░░░░░  37% | Ended    ") && lines[4].ends_with("  took 2.0 h"), "{lines:?}");
@@ -1335,17 +1360,17 @@ mod tests {
         assert_eq!(offered(&seen, now), "q]?f<");
         let lines = told(&seen, now);
         assert!(lines[0].starts_with("Flips    0  ") && lines[0].ends_with("  2 in pass 1   1 in pass 2"), "{lines:?}");
-        assert_eq!(facts(&seen, 80, now)[0][0][0], (ALARM, "Flips".to_string()));
+        assert_eq!(facts(&seen, 80, now)[0].0[0], (ALARM, "Flips".to_string()));
         // The record of the scanner's pass can tell of a flip before the status does.
         seen.flipped.push((3, 1));
         assert!(told(&seen, now)[0].starts_with("Flips    1  "));
         seen.flipped.pop();
         // Where not every pass with flips fits, the earliest are left out.
-        assert_eq!(facts(&seen, 30, now)[0][0].last().unwrap().1, "… 1 in pass 2");
+        assert_eq!(facts(&seen, 30, now)[0].0.last().unwrap().1, "… 1 in pass 2");
         // The passes with records didn't find a flip.
         seen.flipped.clear();
         assert!(told(&seen, now)[0].ends_with("  0 in 2 other recorded passes"));
-        assert_eq!(facts(&seen, 80, now)[0][0][0], (BOLD, "Flips".to_string()));
+        assert_eq!(facts(&seen, 80, now)[0].0[0], (BOLD, "Flips".to_string()));
     }
 
     #[test]
@@ -1486,12 +1511,38 @@ mod tests {
         assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
         let lines = draw(&seen, 80, 24, true, now);
         assert_eq!([lines[6].as_str(), lines[8].as_str()], ["\x1b[K"; 2], "on a terminal, a blank line clears what was there");
-        // A second fact that doesn't fit beside the first one follows the first ones.
-        assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "Started", "Ends", "", "0x0", "", "Tested", "Window"]);
-        // So does one that doesn't fit beside a long first fact.
+        // Under 80 characters, the second facts follow the first ones, each on a line of its own,
+        // which is blank where its place is empty: here, those of "Machine" and "Deadline".
+        assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "Started", "Ends", "", "", "0x0", "", "Tested", "Window"]);
+        // A second fact that doesn't fit beside its first one is cut short.
         seen.status.as_mut().unwrap().load = Some(crate::Load { idle: true, text: "idle  DRAM 123456 < 2000000 MB/s".to_string() });
-        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "Machine", "", "0x0", "", "Tested", "Window"]);
+        let lines = fact_lines(&seen, 80, false, now);
+        assert!(lines[1].starts_with("Scanner  Writing pattern 1  ") && lines[1].ends_with(" 2000000 M…") && lines[1].chars().count() == 80, "{lines:?}");
+        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
         seen.status.as_mut().unwrap().load = None;
+        // The second facts of adjacent lines share a column, after the longest first fact beside
+        // them: Started and Deadline, after the highest speed of a killed scanner's pass.
+        let status = seen.status.as_mut().unwrap();
+        status.fastest = Speed::VeryFast;
+        status.deadline = Some(now + Duration::from_secs(3600));
+        seen.running = false;
+        let lines = fact_lines(&seen, 80, false, now);
+        let column = "Pass 1   window 3/4  0x10000, sped up to veryfast  ".len();
+        assert!(lines[3][column..].starts_with("Started  ") && lines[3].ends_with('…') && lines[5][column..].starts_with("Deadline "), "{lines:?}");
+        let status = seen.status.as_mut().unwrap();
+        status.fastest = Speed::Normal;
+        status.deadline = None;
+        // The facts take 6 lines whatever the scanner does, and at whatever speed; under 80
+        // characters, 4 more, for the places of the second facts.
+        for (running, step, speed) in [(true, Step::Writing, Speed::Normal), (true, Step::Resting, Speed::Speedrun), (false, Step::Stopped, Speed::Normal)] {
+            seen.running = running;
+            seen.status.as_mut().unwrap().step = step;
+            seen.speed = speed;
+            assert_eq!([79, 80].map(|width| fact_lines(&seen, width, false, now).len()), [10, 6], "{step:?}");
+        }
+        seen.status.as_mut().unwrap().step = Step::Writing;
+        seen.speed = Speed::Normal;
+        seen.running = true;
         // The legend is left out where it would leave the map room for under 4 rows, and the blank
         // lines with it; then the facts, from the last one.
         assert_eq!(starts(&seen, 80, 12), ["Flips", "Scanner", "Speed", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
