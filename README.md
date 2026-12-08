@@ -6,7 +6,7 @@ It matters most on machines without ECC, but it's meant for every Linux machine.
 
 [`dimmscrub watch`](#watching) on a machine with 124.4 GiB of RAM:
 
-![A map of physical RAM in rows of cells: green where dimmscrub has tested the RAM, and x where it couldn't. Above the map: dimmscrub tested 44.3 GiB of 124.4 GiB without finding a flip, and will test RAM again in 11 hours.](docs/watch.png)
+![A map of physical RAM in rows of cells: green where dimmscrub has tested the RAM, and x where it couldn't. Above the map: dimmscrub, told to hurry, tested 44.4 GiB of 124.4 GiB in 70 seconds without finding a flip, and will test RAM again in 11 hours.](docs/watch.png)
 
 ## How it works
 
