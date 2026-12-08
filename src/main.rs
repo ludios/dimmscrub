@@ -214,9 +214,9 @@ impl Speed {
     fn skips(self) -> &'static str {
         match self {
             Speed::Normal   => "",
-            Speed::Fast     => "the wait for idle",
-            Speed::VeryFast => "the wait for idle and the holds",
-            Speed::Speedrun => "the wait for idle, the holds and the pacing",
+            Speed::Fast     => "no wait for idle",
+            Speed::VeryFast => "no wait for idle or holds",
+            Speed::Speedrun => "no wait for idle, holds, or pacing",
         }
     }
 
