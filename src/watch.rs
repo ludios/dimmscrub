@@ -111,8 +111,12 @@ fn fact(label: &str, style: &'static str, value: String) -> Vec<Piece> {
 }
 
 /// The fact that `label` is at the time that `clock` tells, with how far off that is, or what
-/// came of it (`off`, drawn in `style`; may be empty).
-fn timed(label: &str, clock: String, style: &'static str, off: String) -> Vec<Piece> {
+/// came of it (`off`, drawn in `style`; may be empty). A `clock` that starts with "~" is a guess;
+/// the others get a space in its place, so that the times of adjacent facts line up.
+fn timed(label: &str, mut clock: String, style: &'static str, off: String) -> Vec<Piece> {
+    if !clock.starts_with('~') {
+        clock.insert(0, ' ');
+    }
     if off.is_empty() {
         return fact(label, PLAIN, clock);
     }
@@ -1213,7 +1217,8 @@ mod tests {
         let lines = told(&seen, now);
         assert_eq!(lines[0], "Flips    1  at 0x21008");
         assert_eq!(lines[1], "Scanner  Writing pattern 1  3 s left");
-        assert!(lines[2].starts_with("Pass 1   window 3/4  0x10000 | Started  ") && lines[2].ends_with("  60 min ago"), "{lines:?}");
+        // The clocks line up: a space is where the guess has "~".
+        assert!(lines[2].starts_with("Pass 1   window 3/4  0x10000 | Started   ") && lines[2].ends_with("  60 min ago"), "{lines:?}");
         assert!(lines[3].starts_with("Tested   ██████░░░░░░░░░░░░░░  34% | Ends     ~") && lines[3].ends_with("  in 60 min"), "{lines:?}");
         assert_eq!(lines[4], "         44/128 KiB  44 KiB/h");
         // The machine was too busy for the window that waits, which is due in 3 s.
@@ -1238,7 +1243,7 @@ mod tests {
         seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(60));
         let lines = told(&seen, now);
         assert_eq!(lines[1], "Scanner  Not running");
-        assert!(lines[3].split("  34% | Deadline ").nth(1).is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time: {lines:?}");
+        assert!(lines[3].split("  34% | Deadline  ").nth(1).is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time: {lines:?}");
         assert_eq!(lines[4], "         44/128 KiB");
         seen.running = true;
         assert!(told(&seen, now)[4].ends_with("  60 s late"));
