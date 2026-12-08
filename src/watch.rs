@@ -623,10 +623,10 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
         label = format!("Pass {}", status.pass);
         // The window that the pass is at, as counted since a restart, if one continued the pass.
         let window = format!("window {}/{}", status.visited.saturating_add(1), status.windows);
-        // The highest speed that the pass went at, which the line of a pass in progress doesn't
-        // have room for.
+        // The highest speed that the pass went at. While the scanner is at work on the pass, the
+        // line doesn't have room for it, and "Speed" tells the speed of the moment.
         let mut speed = String::new();
-        if status.fastest > Speed::Normal {
+        if status.fastest > Speed::Normal && (halted || !seen.live()) {
             speed = format!(", speed up to {}", status.fastest.name());
         }
         progress = match (recorded, resting) {
@@ -635,8 +635,8 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
             (false, true)  => format!("ended{speed}"),
             // A scanner that stops during the rest after a pass says that it stopped, not that it rests.
             (false, false) if status.visited >= status.windows => format!("visited all {} windows{speed}", status.windows),
-            (false, false) if status.first > 0 => format!("{window} since restart"),
-            (false, false) => format!("{window}  {:#x}", status.next),
+            (false, false) if status.first > 0 => format!("{window} since restart{speed}"),
+            (false, false) => format!("{window}  {:#x}{speed}", status.next),
         };
     }
     let mut pass = fact(&label, if recorded { YELLOW } else { PLAIN }, progress);
@@ -799,12 +799,13 @@ fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: 
 }
 
 /// What `help` tells: each label, its style, and what it means.
-const HELP: [(&str, &str, &str); 25] = [
+const HELP: [(&str, &str, &str); 26] = [
     ("Flips",   BOLD,  "wrong values that the pass read back; at the right, other passes' flips"),
     ("Scanner", BOLD,  "what dimmscrub does now: it claims a window of RAM, writes pattern 1,"),
     ("",        PLAIN, "holds it, compares it, does the same with pattern 2, and releases"),
     ("Machine", BOLD,  "the machine's load, as last measured in a hold or a wait, and its limit"),
     ("Next",    BOLD,  "when the next pass starts"),
+    ("Speed",   BOLD,  "what the scanner skips until the pass ends; [ and ] set it"),
     ("Pass",    BOLD,  "the pass drawn, and its window, as counted since a restart, if any"),
     ("Tested",  BOLD,  "RAM that the pass has tested, of the RAM that the machine has now"),
     ("Ends",    BOLD,  "a guess from the pass's pace so far"),
@@ -1383,9 +1384,13 @@ mod tests {
         seen.speed = Speed::Speedrun;
         assert_eq!(told(&seen, now)[2], "Speed    speedrun: skips the wait for idle, the holds and the pacing");
         assert_eq!(offered(&seen, now), "q[?f");
-        // The highest speed that the pass has gone at is told once the pass isn't in progress.
+        // The highest speed that the pass has gone at is told unless the scanner is at work on
+        // the pass: of a scanner that was killed, of a pass that has ended, and of a record.
         seen.status.as_mut().unwrap().fastest = Speed::VeryFast;
         assert!(told(&seen, now)[3].starts_with("Pass 1   window 3/4  0x10000 | Started  "));
+        seen.running = false;
+        assert!(told(&seen, now)[2].starts_with("Pass 1   window 3/4  0x10000, speed up to veryfast | Started  "));
+        seen.running = true;
         // The flips' addresses leave the speed in its place, under "Scanner".
         assert!(flip_list(&seen, 0, 80, 24, false, now).0[2].starts_with("Speed    speedrun: "));
         // A hold that the speed skips doesn't measure the machine's load.
