@@ -19,6 +19,9 @@ Not done (reviewers raised these on 2026-12-08):
 - `echo fast > /run/dimmscrub.speed` empties the file before it writes, so a scanner that reads in between takes `normal` for up to a second, and logs both changes. A name that isn't a speed's is `normal` without a warning.
 - A speed that is set while a window waits for memory is taken up (and logged) only at the wait's next round, up to a minute later; the wait for memory goes on either way.
 - A file that can't be deleted (a bind mount, a read-only `/run`) keeps its speed for later passes; `reset()` logs a warning then.
+- An arrow key whose ESC arrives more than 100 ms before its `[A` (a stalled link), or whose halves a terminal resize falls between (an interrupted `poll` counts as a timeout), still lowers the speed; before 2405d99af67f the wait was a second, and a key within a second of the Esc key did nothing instead. A key within 100 ms of Esc is still taken for Alt with that key. Reviewers proposed keys that escape sequences don't contain (`-` and `+`); the user chose `[` and `]`.
+- `reset()` reads the file and then deletes it, so a speed that a viewer renames into place in between is deleted without the log line, or under the earlier speed's name.
+- The viewer shows "Machine  unknown  watched under 1 s" after `--hold 0`, or after a wait for idle that a raised speed ended in its first second. Making `load_since` return nothing under a second would drop the "unknown" load everywhere.
 - `test_speed` runs without a state directory, so its restart never continues a pass: the VM tests don't check that a restart which continues a pass keeps the speed.
 - The VM test doesn't check that `speedrun` takes the pacing off a real scan (only the unit test of `Pacer` does), nor the wait for memory at a raised speed.
 
