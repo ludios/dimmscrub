@@ -743,11 +743,12 @@ fn scrolled(lines: Vec<String>, offset: usize, rows: usize) -> (Vec<String>, usi
 
 /// In place of the map and the facts about the pass: the addresses at which the pass drawn found
 /// flips (those that the scanner keeps), the latest first, in rows, from row `offset` or the last
-/// row that fills the picture; and the number of that last row. The other arguments are `draw`'s.
+/// row that fills the picture; and the number of that last row. The other arguments are `draw`'s;
+/// on a short picture, the lines above and below the addresses give way to them.
 fn flip_list(seen: &Seen, offset: usize, asked: bool, width: usize, height: usize, terminal: bool, now: SystemTime) -> (Vec<String>, usize) {
     // "Flips" and "Scanner".
     let mut lines = fact_lines(seen, asked, width, terminal, now);
-    lines.truncate(2);
+    lines.truncate(2.min(height.saturating_sub(2)));
     let Some((status, _)) = seen.pass() else {
         return (lines, 0);
     };
@@ -757,11 +758,16 @@ fn flip_list(seen: &Seen, offset: usize, asked: bool, width: usize, height: usiz
         line.finish()
     };
     let count = status.flip_addresses.len();
-    lines.push(line(&fact(&format!("Pass {}", status.pass), PLAIN, format!("{count} address{} listed, the latest first", if count == 1 { "" } else { "es" }))));
-    let below = [
+    let label = if status.pass > 0 { format!("Pass {}", status.pass) } else { "Pass".to_string() };
+    lines.push(line(&fact(&label, PLAIN, format!("{count} address{} listed, the latest first", if count == 1 { "" } else { "es" }))));
+    let mut below = vec![
         fact("Kept", PLAIN, format!("the latest {MAX_FLIPS_PUBLISHED} addresses; each scan of a window lists its first {MAX_FLIPS_LOGGED}")),
         fact("Journal", PLAIN, "journalctl -u dimmscrub -p crit".to_string()),
     ];
+    // A short picture keeps a row of addresses rather than these.
+    if height < lines.len() + below.len() + 1 {
+        below.clear();
+    }
     let addresses: Vec<String> = status.flip_addresses.iter().rev().map(|address| format!("{address:#x}")).collect();
     let rows = addresses.chunks((width / 16).max(1)).map(|row| line(&[(RED, row.iter().map(|address| format!("{address:<16}")).collect::<String>().trim_end().to_string())])).collect();
     let (rows, last) = scrolled(rows, offset, height.saturating_sub(lines.len() + below.len()).max(1));
@@ -781,7 +787,7 @@ const HELP: [(&str, &str, &str); 23] = [
     ("Tested",  BOLD,  "RAM that the pass has tested, of the RAM that the machine has now"),
     ("Ends",    BOLD,  "a guess from the pass's pace so far"),
     ("",        PLAIN, ""),
-    ("█ ▓ ▒",   GREEN, "the pass has tested all of the cell's RAM, half or more, less"),
+    ("█ ▓ ▒",   GREEN, "the pass has tested all of the cell's RAM; half or more; some of it"),
     ("x",       DIM,   "the pass got past the cell, and couldn't claim any of it"),
     ("░",       DIM,   "the pass hasn't reached the cell yet"),
     ("B",       ALARM, "the pass found a flip at an address that f lists"),
@@ -789,7 +795,7 @@ const HELP: [(&str, &str, &str); 23] = [
     ("w h r",   BOLD,  "the same, in under half of the cell"),
     (":",       BOLD,  "the rest of the window that dimmscrub is at"),
     ("",        PLAIN, ""),
-    ("f",       BOLD,  "the addresses of the pass's flips, in place of the map"),
+    ("f",       BOLD,  "the addresses of the pass's latest flips, in place of the map; or back"),
     ("< >",     BOLD,  "an earlier or a later pass, from its record"),
     ("l",       BOLD,  "the pass that dimmscrub is at"),
     ("r",       BOLD,  "start the next pass now, while dimmscrub rests"),
@@ -955,14 +961,14 @@ pub fn watch() -> io::Result<()> {
         }
         let now = SystemTime::now();
         let asked = Path::new(RESCAN_FILE).exists();
-        let mut lines = draw(&seen, asked, width, height - 1, true, now);
-        // The last line that the view can be scrolled to.
-        let mut last = 0;
-        if shown.help {
-            (lines, last) = help(shown.offset, width, height - 1, true);
+        // What is shown, and the last line that it can be scrolled to.
+        let (mut lines, last) = if shown.help {
+            help(shown.offset, width, height - 1, true)
         } else if shown.flips {
-            (lines, last) = flip_list(&seen, shown.offset, asked, width, height - 1, true, now);
-        }
+            flip_list(&seen, shown.offset, asked, width, height - 1, true, now)
+        } else {
+            (draw(&seen, asked, width, height - 1, true, now), 0)
+        };
         shown.offset = shown.offset.min(last);
         // The keys are on the terminal's last line.
         lines.resize_with(height - 1, || Row::new(width, true).finish());
@@ -995,19 +1001,19 @@ pub fn watch() -> io::Result<()> {
         let pressed = &pressed[..count];
         // Each in turn, so that keys pressed quickly all count.
         for &key in pressed {
+            // Another pass's addresses are shown from the latest.
             if key == b'<' && let Some(earlier) = seen.earlier(shown.pass) {
-                shown.pass = Some(earlier);
+                shown = Shown { pass: Some(earlier), offset: 0, ..shown };
             } else if key == b'>' && let Some(number) = shown.pass {
-                shown.pass = seen.later(number);
+                shown = Shown { pass: seen.later(number), offset: 0, ..shown };
             } else if key == b'l' {
-                shown.pass = None;
+                shown = Shown { pass: None, offset: 0, ..shown };
             } else if key == b'f' {
                 shown = Shown { pass: shown.pass, flips: !shown.flips, ..Shown::default() };
             } else if key == b'?' {
                 shown = Shown { help: !shown.help, offset: 0, ..shown };
             } else if key == b'j' {
-                // `last` keeps this within what there is to show.
-                shown.offset += 1;
+                shown.offset = (shown.offset + 1).min(last);
             } else if key == b'k' {
                 shown.offset = shown.offset.saturating_sub(1);
             }
@@ -1351,6 +1357,8 @@ mod tests {
         assert_eq!(lines[2..5], ["Pass 1   12 addresses listed, the latest first", "0xc000          0xb000          0xa000          0x9000          0x8000", "0x7000          0x6000          0x5000          0x4000          0x3000"]);
         assert!(lines[5].starts_with("Kept     the latest 256 addresses; ") && lines[6] == "Journal  journalctl -u dimmscrub -p crit", "{lines:?}");
         assert!(lines.iter().all(|line| line.chars().count() <= 80), "{lines:?}");
+        // A short picture keeps a row of addresses.
+        assert_eq!(flip_list(&seen, 0, false, 80, 3, false, now).0[1..], ["Pass 1   12 addresses listed, the latest first", "0xc000          0xb000          0xa000          0x9000          0x8000"]);
         // An offset past the last row shows the last rows.
         let (lines, _) = flip_list(&seen, 9, false, 80, 7, false, now);
         assert_eq!(lines[3..5], ["0x7000          0x6000          0x5000          0x4000          0x3000", "0x2000          0x1000"]);
