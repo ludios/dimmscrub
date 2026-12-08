@@ -1,7 +1,8 @@
 """
 Hold a reference to a page of anonymous memory in a pipe that nobody reads
 (vmsplice). The page looks movable to the kernel, but each attempt to migrate
-it fails, so the kernel can't empty the page's pageblock for dimmscrub.
+it fails, so the kernel can't empty a run of frames that has the page's frame
+for dimmscrub.
 
 Prints the page's physical address, then waits to be killed.
 """

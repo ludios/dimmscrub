@@ -4,8 +4,9 @@
 //! that has a part of an online memory block (/sys/devices/system/memory/memoryN). The size is
 //! picked at start (`window_bytes`). The kernel's ramclaim driver lets us claim the window's
 //! frames a pageblock (2 MiB) at a time: it moves everyone else's pages out of the pageblock and
-//! hands us its frames, unless something in the pageblock can't be moved. The frames that we got
-//! are filled with a pattern, evicted from the CPU caches, left alone, and compared.
+//! hands us its frames. If something in the pageblock can't be moved, it hands us the runs of
+//! frames around that, which we claim one by one. The frames that we got are filled with a
+//! pattern, evicted from the CPU caches, left alone, and compared.
 
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("dimmscrub is for x86-64 only, as the kernel's ramclaim driver is");
@@ -51,13 +52,18 @@ const RAMCLAIM_IOC_CLAIM:           u32 = 0x4010_C101;
 const RAMCLAIM_IOC_RETIRE:          u32 = 0x4008_C102;
 const RAMCLAIM_IOC_UNMOVABLE:       u32 = 0x4018_C103;
 /// The fewest frames of a run that gets a claim of its own, in a pageblock that the kernel
-/// doesn't give whole. Each such claim makes every CPU flush its batches of pages, whatever the
-/// run's length, and each claimed run is a mapping of its own, of which the kernel allows a
-/// process 65530 unless `vm.max_map_count` says otherwise. With 8, a pageblock of 512 frames has
-/// at most 57 runs, so a window of 512 MiB has under 15000 of them, and twice as many mappings.
-/// On a machine of 124 GiB after 1.5 days of use, the runs of 8 frames or more held 96% of all
-/// frames in runs, and were 61% of the runs.
+/// doesn't give whole. A claim costs the kernel the same work on every CPU whatever the run's
+/// length (see `Window::claim_pageblock`), and each claimed run is a mapping of its own. On a
+/// machine of 124 GiB after 1.5 days of use, the runs of 8 frames or more held 96% of all frames
+/// in runs, and were 61% of the runs.
 const SHORTEST_RUN: usize = 8;
+/// How many stretches of claimed frames a window may have before only whole pageblocks are
+/// claimed in the rest of it. Each stretch is a mapping, and cuts the window's reserved address
+/// space into one piece more; the kernel allows a process 65530 mappings unless
+/// `vm.max_map_count` says otherwise. A window of 512 MiB can't have this many (a pageblock of
+/// 512 frames has at most 57 runs of SHORTEST_RUN frames, and the window 256 pageblocks), but
+/// `--max-window` allows larger windows.
+const MOST_STRETCHES: usize = 16000;
 /// Locked for as long as dimmscrub runs, so that only one dimmscrub runs at a time.
 const LOCK_FILE: &str = "/run/dimmscrub.lock";
 /// Where the scanner tells viewers what it is doing: a `Status`.
@@ -88,9 +94,11 @@ const CRITICAL: u8 = 2;
 
 /// Set by SIGTERM, SIGINT and SIGHUP: finish the current step, give the window back, exit.
 static STOP: AtomicBool = AtomicBool::new(false);
-/// Whether the log has said that the kernel's ramclaim driver is too old to tell which frames
-/// of a pageblock can't be moved.
-static OLD_DRIVER_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Set when the kernel's ramclaim driver has turned out to be from before
+/// RAMCLAIM_IOC_UNMOVABLE: it isn't asked again which frames of a pageblock can't be moved.
+static OLD_DRIVER: AtomicBool = AtomicBool::new(false);
+/// Whether the log has an error of RAMCLAIM_IOC_UNMOVABLE that `note_unanswered` doesn't know.
+static UNANSWERED_LOGGED: AtomicBool = AtomicBool::new(false);
 /// The status that we published last, kept open so that it stays locked (see `Status::publish`).
 static PUBLISHED_STATUS: Mutex<Option<fs::File>> = Mutex::new(None);
 /// The speed that the scanner goes at (see `Speed::look`), as its place in `Speed::ALL`.
@@ -1114,6 +1122,26 @@ fn movable_runs(claims: &fs::File, first_frame: u64, frames: usize) -> io::Resul
     Ok(clear_runs(&unmovable, frames))
 }
 
+/// Take note that the kernel didn't tell which frames of a pageblock can't be moved, with
+/// `error`: the pageblock is then left out whole. A driver from before RAMCLAIM_IOC_UNMOVABLE
+/// (ENOTTY) and an error that isn't known are each logged once; memory hotplug in progress
+/// (EBUSY) passes, and isn't logged.
+fn note_unanswered(error: &io::Error) {
+    match error.raw_os_error() {
+        Some(libc::EBUSY) => {}
+        Some(libc::ENOTTY) => {
+            if !OLD_DRIVER.swap(true, Ordering::Relaxed) {
+                log(WARNING, &format!("{RAMCLAIM} doesn't tell which frames of a pageblock can't be moved ({error}), so a pageblock with one such frame is left out whole; a newer kernel of github.com/ludios/linux reaches more RAM"));
+            }
+        }
+        _ => {
+            if !UNANSWERED_LOGGED.swap(true, Ordering::Relaxed) {
+                log(WARNING, &format!("{RAMCLAIM} didn't tell which frames of a pageblock can't be moved: {error}; such a pageblock is left out whole"));
+            }
+        }
+    }
+}
+
 /// Why pageblocks of a window weren't claimed whole: how many for each reason.
 #[derive(Debug, Default, PartialEq)]
 struct Unclaimed {
@@ -1167,14 +1195,106 @@ struct Window {
 }
 
 impl Window {
+    /// Claim the frames at page positions `pages` of the window, which must lie in one
+    /// pageblock and come after every claimed page, and note them in `mapped`; `map_claimed`
+    /// maps them later.
+    /// Returns the error with which the kernel refused the claim, if it did.
+    fn claim_run(&mut self, pages: Range<usize>) -> Option<io::Error> {
+        let descriptor = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM").as_raw_fd();
+        let words = pages.start * PAGE / WORD..pages.end * PAGE / WORD;
+        assert!(!pages.is_empty() && words.end <= self.words, "pages {pages:?} of a window of {} words", self.words);
+        assert!(self.mapped.last().is_none_or(|last| last.end <= words.start), "pages {pages:?} after {:?}", self.mapped.last());
+        let range = RamclaimRange { pfn: self.first_frame + pages.start as u64, nr_pages: pages.len() as u64 };
+        if unsafe { libc::ioctl(descriptor, RAMCLAIM_IOC_CLAIM as _, &range) } != 0 {
+            return Some(io::Error::last_os_error());
+        }
+        match self.mapped.last_mut() {
+            Some(last) if last.end == words.start => last.end = words.end,
+            _ => self.mapped.push(words),
+        }
+        None
+    }
+
+    /// Claim the pageblock at page positions `pages` of the window: all of it, or else the runs
+    /// of SHORTEST_RUN frames or more around what the kernel can't move (unless the window has
+    /// MOST_STRETCHES stretches of claimed frames already). `pacer` keeps the claims to PACE.
+    /// Returns how many frames were claimed, and, unless that is all of them, an error: that of
+    /// the last claim that the kernel refused, which is EBUSY where it couldn't empty the
+    /// pageblock or a run; after another error, the pageblock's other runs weren't tried.
+    fn claim_pageblock(&mut self, pages: Range<usize>, pacer: &mut Pacer) -> (usize, Option<io::Error>) {
+        let Some(whole) = self.claim_run(pages.clone()) else {
+            pacer.wait(pages.len() * PAGE);
+            return (pages.len(), None);
+        };
+        // The kernel only looked at such a pageblock, or is short of memory.
+        if matches!(whole.raw_os_error(), Some(libc::ENXIO | libc::ENOMEM)) {
+            return (0, Some(whole));
+        }
+        // Asked before any wait: the pages that the kernel has just failed to move show as
+        // unmovable only until the CPU that tried puts them back on their lists.
+        let mut runs = Vec::new();
+        if whole.raw_os_error() == Some(libc::EBUSY) && self.mapped.len() < MOST_STRETCHES && !OLD_DRIVER.load(Ordering::Relaxed) {
+            let claims = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM");
+            match movable_runs(claims, self.first_frame + pages.start as u64, pages.len()) {
+                Ok(found) => runs = found,
+                Err(error) => note_unanswered(&error),
+            }
+        }
+        pacer.wait(pages.len() * PAGE);
+        let mut claimed = 0;
+        let mut refusal = whole;
+        for run in runs {
+            if STOP.load(Ordering::Relaxed) {
+                break;
+            }
+            // The kernel has just refused the whole pageblock.
+            if run.len() < SHORTEST_RUN || run.len() == pages.len() {
+                continue;
+            }
+            if let Some(error) = self.claim_run(pages.start + run.start..pages.start + run.end) {
+                let busy = error.raw_os_error() == Some(libc::EBUSY);
+                refusal = error;
+                if !busy {
+                    break;
+                }
+            } else {
+                claimed += run.len();
+            }
+            // A claim makes the kernel flush every CPU's batches of pages, and wait for all CPUs
+            // once more if it gets as far as moving pages, however short its run is: it counts
+            // as a CHUNK at least, which keeps the claims of runs under 2100 a second.
+            pacer.wait((run.len() * PAGE).max(CHUNK));
+        }
+        (claimed, Some(refusal))
+    }
+
+    /// Map the claimed frames, which `mapped` lists, at their place in the window's stretch of
+    /// address space: each stretch of them with one mapping.
+    /// Fails if the kernel refuses a mapping, as it does for a process that has
+    /// `vm.max_map_count` of them.
+    fn map_claimed(&self) -> io::Result<()> {
+        let descriptor = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM").as_raw_fd();
+        for words in &self.mapped {
+            // A mapping of RAMCLAIM at a frame's physical address is of that frame.
+            let physical = self.address(words.start);
+            let address = unsafe { self.start.add(words.start) };
+            let protection = libc::PROT_READ | libc::PROT_WRITE;
+            let mapped = unsafe { libc::mmap(address.cast(), words.len() * WORD, protection, libc::MAP_SHARED | libc::MAP_FIXED, descriptor, physical as libc::off_t) };
+            if mapped == libc::MAP_FAILED {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(error.kind(), format!("mapping {} bytes at physical 0x{physical:x}: {error}", words.len() * WORD)));
+            }
+        }
+        Ok(())
+    }
+
     /// Claim what can be claimed of the window of `bytes` bytes whose first frame is
-    /// `first_frame`, a pageblock at a time, and map it; of a pageblock that the kernel doesn't
-    /// give whole, the runs of SHORTEST_RUN frames or more around what the kernel can't move. A
-    /// `Pacer` keeps the claims to PACE, because the kernel moves the old contents of the frames
-    /// elsewhere, even of some that it then refuses.
+    /// `first_frame`, a pageblock at a time (see `claim_pageblock`), and map it. A `Pacer` keeps
+    /// the claims to PACE, because the kernel moves the old contents of the frames elsewhere,
+    /// even of some that it then refuses.
     /// A stop request ends the claiming early, and so does a shortage of memory, which counts
-    /// the pageblocks that are left as `Unclaimed::short`.
-    /// Fails if RAMCLAIM can't be used.
+    /// the pageblocks that weren't tried, or of which nothing was claimed, as `Unclaimed::short`.
+    /// Fails if RAMCLAIM can't be used, or if the kernel refuses the address space or a mapping.
     fn claim(first_frame: u64, bytes: usize) -> io::Result<Window> {
         let claims = open_ramclaim()?;
         let pageblock = pageblock_bytes(&claims)?;
@@ -1188,6 +1308,7 @@ impl Window {
         }
         let mut window = Window { claims: Some(claims), start: start.cast(), words: bytes / WORD, first_frame, mapped: Vec::new(), unclaimed: Unclaimed::default() };
         let mut pacer = Pacer::new();
+        let mut warned = false;
         for offset in (0..bytes).step_by(pageblock) {
             if STOP.load(Ordering::Relaxed) {
                 break;
@@ -1200,7 +1321,7 @@ impl Window {
                 break;
             }
             let pages = offset / PAGE..(offset + pageblock) / PAGE;
-            let (claimed, refusal) = window.claim_pageblock(pages.clone(), &mut pacer)?;
+            let (claimed, refusal) = window.claim_pageblock(pages.clone(), &mut pacer);
             let Some(refusal) = refusal else {
                 continue;
             };
@@ -1216,96 +1337,16 @@ impl Window {
                     break;
                 }
                 _ => {
-                    if window.unclaimed.other == 0 {
-                        log(WARNING, &format!("claiming in the pageblock at physical 0x{:x}: {refusal}; left out, as are others of its window that fail in unknown ways", window.address(pages.start * PAGE / WORD)));
+                    if !warned {
+                        log(WARNING, &format!("claiming in the pageblock at physical 0x{:x}: {refusal}; what wasn't claimed of it yet is left out, as it is in the window's other pageblocks that fail in unknown ways", window.address(pages.start * PAGE / WORD)));
+                        warned = true;
                     }
                     window.unclaimed.other += 1 - part;
                 }
             }
         }
+        window.map_claimed()?;
         Ok(window)
-    }
-
-    /// Claim the pageblock at page positions `pages` of the window, and map what the kernel
-    /// gives: all of it, or else the runs of SHORTEST_RUN frames or more around what the kernel
-    /// can't move. `pacer` keeps the claims to PACE.
-    /// Returns how many frames were claimed, and, unless that is all of them, the error of the
-    /// claim that ended the try: EBUSY if the kernel couldn't empty the pageblock or the last of
-    /// its runs that it refused, or another error, after which the pageblock's other runs
-    /// weren't tried.
-    /// Fails if a claimed run can't be mapped.
-    fn claim_pageblock(&mut self, pages: Range<usize>, pacer: &mut Pacer) -> io::Result<(usize, Option<io::Error>)> {
-        let whole = match self.claim_run(pages.clone())? {
-            None => {
-                pacer.wait(pages.len() * PAGE);
-                return Ok((pages.len(), None));
-            }
-            Some(error) => error,
-        };
-        if whole.raw_os_error() != Some(libc::EBUSY) {
-            // The kernel only looked at such a pageblock, or is short of memory.
-            return Ok((0, Some(whole)));
-        }
-        pacer.wait(pages.len() * PAGE);
-        let claims = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM");
-        let runs = match movable_runs(claims, self.first_frame + pages.start as u64, pages.len()) {
-            Ok(runs) => runs,
-            Err(error) => {
-                // A driver from before the question existed gives whole pageblocks only.
-                if error.raw_os_error() == Some(libc::ENOTTY) && !OLD_DRIVER_LOGGED.swap(true, Ordering::Relaxed) {
-                    log(WARNING, &format!("{RAMCLAIM} doesn't tell which frames of a pageblock can't be moved ({error}), so a pageblock with one such frame is left out whole; a newer kernel of github.com/ludios/linux reaches more RAM"));
-                }
-                return Ok((0, Some(whole)));
-            }
-        };
-        let mut claimed = 0;
-        let mut refusal = whole;
-        for run in runs {
-            // The kernel has just refused the whole pageblock.
-            if run.len() < SHORTEST_RUN || run.len() == pages.len() {
-                continue;
-            }
-            match self.claim_run(pages.start + run.start..pages.start + run.end)? {
-                None => claimed += run.len(),
-                Some(error) => {
-                    let busy = error.raw_os_error() == Some(libc::EBUSY);
-                    refusal = error;
-                    if !busy {
-                        break;
-                    }
-                }
-            }
-            pacer.wait(run.len() * PAGE);
-        }
-        Ok((claimed, Some(refusal)))
-    }
-
-    /// Claim the frames at page positions `pages` of the window, which must lie in one
-    /// pageblock and come after every mapped page, and map them.
-    /// Returns the error with which the kernel refused the claim, if it did.
-    /// Fails if the claimed frames can't be mapped.
-    fn claim_run(&mut self, pages: Range<usize>) -> io::Result<Option<io::Error>> {
-        let descriptor = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM").as_raw_fd();
-        let words = pages.start * PAGE / WORD..pages.end * PAGE / WORD;
-        assert!(!pages.is_empty() && words.end <= self.words, "pages {pages:?} of a window of {} words", self.words);
-        assert!(self.mapped.last().is_none_or(|last| last.end <= words.start), "pages {pages:?} after {:?}", self.mapped.last());
-        let range = RamclaimRange { pfn: self.first_frame + pages.start as u64, nr_pages: pages.len() as u64 };
-        if unsafe { libc::ioctl(descriptor, RAMCLAIM_IOC_CLAIM as _, &range) } != 0 {
-            return Ok(Some(io::Error::last_os_error()));
-        }
-        // A mapping of RAMCLAIM at a frame's physical address is of that frame.
-        let address = unsafe { self.start.cast::<u8>().add(pages.start * PAGE) };
-        let protection = libc::PROT_READ | libc::PROT_WRITE;
-        let mapped = unsafe { libc::mmap(address.cast(), pages.len() * PAGE, protection, libc::MAP_SHARED | libc::MAP_FIXED, descriptor, (range.pfn * PAGE as u64) as libc::off_t) };
-        if mapped == libc::MAP_FAILED {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(error.kind(), format!("mapping physical 0x{:x}: {error}", range.pfn * PAGE as u64)));
-        }
-        match self.mapped.last_mut() {
-            Some(last) if last.end == words.start => last.end = words.end,
-            _ => self.mapped.push(words),
-        }
-        Ok(None)
     }
 
     /// A window of `bytes` (a multiple of the page size) of anonymous memory, all of it mapped,

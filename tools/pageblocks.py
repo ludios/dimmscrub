@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Says how much of this machine's RAM a claim of one pageblock at a time could reach.
+"""Says how much of this machine's RAM dimmscrub's claims could reach.
 
 Reads /proc/kpageflags, /proc/iomem and /proc/pagetypeinfo (so it needs root), and sorts each
 pageblock (2 MiB on most machines) of RAM by what its frames hold now. For the pageblocks that
 have a frame that is neither free nor movable, it also says how much RAM lies in runs of free
-or movable frames, and in how many runs: a kernel that lets a claim take part of a pageblock
-could give dimmscrub such runs. It changes nothing. Usage: sudo python3 tools/pageblocks.py
+or movable frames, and in how many runs: with a ramclaim driver that has
+RAMCLAIM_IOC_UNMOVABLE, dimmscrub claims such runs of 8 frames or more, except in a pageblock
+with a reserved frame or a hugetlb page. It changes nothing.
+Usage: sudo python3 tools/pageblocks.py
 
 The result is a snapshot, and an estimate: the flags don't show a page that is pinned (for
 direct I/O or by a device), which a claim can't move either. Checked against Linux 6.18; the
@@ -24,7 +26,7 @@ PAGE = 4096
 DIRTY, LRU, SLAB, WRITEBACK, BUDDY, SWAPBACKED = 4, 5, 7, 8, 10, 14
 HUGE, UNEVICTABLE, HWPOISON, OFFLINE, PGTABLE, RESERVED, MLOCKED = 17, 18, 19, 23, 26, 32, 33
 
-# What a frame holds. A frame of one of OBSTACLES keeps its pageblock from being claimed: the
+# What a frame holds. A frame of one of OBSTACLES keeps its pageblock from being claimed whole: the
 # kernel can't move it, or (hugetlb) a claim would leave it alone.
 OBSTACLES = ["not RAM", "reserved", "slab", "page table", "hugetlb", "poisoned", "ballooned"]
 # A frame of one of these is free, or holds a page that the kernel can usually move.
@@ -182,7 +184,7 @@ def main():
     verdicts = [
         ("movable", "every frame was free, or a file's or a program's page: a claim gets these, unless a page is pinned"),
         ("other", "some frames were of the kind \"other\", and the rest as above: a claim gets some of these"),
-        ("obstacle", "a frame was an obstacle: a claim doesn't get these"),
+        ("obstacle", "a frame was an obstacle: a claim doesn't get these whole"),
     ]
     for verdict, meaning in verdicts:
         print(f"  {size(pageblocks[verdict] * pageblock)} {pageblocks[verdict] * 100 / counted:5.1f}%  {meaning}")
