@@ -4,9 +4,9 @@ dimmscrub tests the physical RAM of a running Linux machine in the background, u
 
 It matters most on machines without ECC, but it's meant for every Linux machine. Where ECC works, the memory controller corrects a single wrong bit before dimmscrub sees it, so the evidence turns up in the kernel's error counters instead (see [On a machine with ECC](#on-a-machine-with-ecc)).
 
-[`dimmscrub watch`](#watching) on a machine with 60.5 GiB of RAM:
+[`dimmscrub watch`](#watching) on a machine with 124.4 GiB of RAM:
 
-![A map of physical RAM in rows of cells: green where dimmscrub has tested the RAM, x where it couldn't, dark where it hasn't reached the RAM yet, and cyan H where written values wait to be checked. Below the map: 45.1 GiB of 60.5 GiB tested so far, and dimmscrub hasn't found a flip.](docs/watch.png)
+![A map of physical RAM in rows of cells: green where dimmscrub has tested the RAM, and x where it couldn't. Above the map: dimmscrub tested 44.3 GiB of 124.4 GiB without finding a flip, and starts again in 11 hours.](docs/watch.png)
 
 ## How it works
 
