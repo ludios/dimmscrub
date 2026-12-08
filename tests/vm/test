@@ -347,11 +347,12 @@ test_progress() {
     [[ $log == *'Pass 1 '*'ended'* ]] || fail "< in watch didn't go to pass 1: $log"
     # A boot during the rest.
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
-    log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 2 --every 24 2>&1; cat /run/dimmscrub.speed 2>&1; true")
+    log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 2 --every 24 2>&1 && ! test -e /run/dimmscrub.speed") ||
+        fail "dimmscrub failed after a boot, or left the speed in place after two passes: $log"
     ! grep -qE "next pass in|isn't a start time" <<< "$log" || fail "a restart after a boot rested, or found the progress file damaged: $log"
     grep -q '^<6>dimmscrub: pass 3 is the first since boot, so it goes at speedrun$' <<< "$log" && grep -q '^<6>dimmscrub: pass 3: tested .*; sped up to speedrun$' <<< "$log" ||
         fail "the first pass after a boot didn't go at speedrun: $log"
-    grep -q '^<6>dimmscrub: pass 4: tested [^;]*$' <<< "$log" && [[ $log == *'/run/dimmscrub.speed: No such file or directory' ]] ||
+    grep -q '^<6>dimmscrub: pass 4: tested [^;]*$' <<< "$log" ||
         fail "the pass after a boot's first one didn't follow at once at the normal speed: $log"
     # A boot during a pass, which --every 0 starts at once.
     guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 --max-window 30 > /dev/null 2>&1; true"
@@ -361,13 +362,16 @@ test_progress() {
     log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 2>&1")
     grep -q '^<6>dimmscrub: starting a new pass, as the machine has booted since the pass in progress began$' <<< "$log" || fail "a boot didn't make dimmscrub give up the pass in progress: $log"
     grep -q '^<6>dimmscrub: pass 6: tested [^;]*; sped up to speedrun$' <<< "$log" || fail "the first pass after a boot that interrupted pass 5 wasn't a whole pass 6 at speedrun: $log"
-    # A restart during a boot's first pass continues it at speedrun, from the second window on.
+    # A restart during a boot's first pass continues it at speedrun, once the progress names this
+    # boot, which it does when the pass's first window is done.
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
-    guest "STATE_DIRECTORY=$state $dimmscrub --hold 0 --max-window 2 > /tmp/dimmscrub.log 2>&1 &
-        for i in \$(seq 100); do grep -q 'window 0x[0-9a-f]*: tested' /tmp/dimmscrub.log && break; sleep 0.05; done; pkill -x dimmscrub; wait"
-    grep -q "$(guest 'cat /proc/sys/kernel/random/boot_id')" <<< "$(guest "cat $state/progress")" || fail "the progress doesn't name this boot after the first window of its first pass: $(guest "cat $state/progress; cat /tmp/dimmscrub.log")"
+    guest "STATE_DIRECTORY=$state setsid -f sh -c 'exec $dimmscrub --hold 0 --max-window 2 < /dev/null > /tmp/dimmscrub.log 2>&1'
+        for i in \$(seq 200); do grep -q \" \$(cat /proc/sys/kernel/random/boot_id)\$\" $state/progress && exit; sleep 0.05; done
+        cat $state/progress /tmp/dimmscrub.log; exit 1" || fail "the progress didn't name this boot within 10 s of the start of the boot's first pass"
+    stop_dimmscrub > /dev/null
     log=$(guest "STATE_DIRECTORY=$state timeout 120 $dimmscrub --hold 0 --passes 1 --max-window 2 2>&1")
-    grep -q '^<6>dimmscrub: pass 7: tested .*; a restart continued it from 0x[0-9a-f]*; sped up to speedrun$' <<< "$log" || fail "a restart didn't continue the boot's first pass at speedrun: $log"
+    grep -q '^<6>dimmscrub: speed is now speedrun ' <<< "$log" && grep -q '^<6>dimmscrub: pass 7: tested .*; a restart continued it from 0x[0-9a-f]*; sped up to speedrun$' <<< "$log" ||
+        fail "a restart didn't continue the boot's first pass at speedrun: $log"
 }
 
 # `dimmscrub status` draws a pass in progress: first a held window, then tested frames. `dimmscrub

@@ -234,7 +234,7 @@ impl Speed {
     /// Name this speed in SPEED_FILE, for the scanner to go at (see `look`), all at once, so that
     /// a reader doesn't find half a name.
     fn write(self) -> io::Result<()> {
-        // Named after this process, because other viewers may write at the same moment.
+        // Named after this process, because others may write at the same moment.
         let temporary = format!("{SPEED_FILE}.{}", std::process::id());
         fs::write(&temporary, self.name())?;
         fs::rename(&temporary, SPEED_FILE)
@@ -1954,10 +1954,15 @@ impl Scanner<'_> {
             Speed::reset();
         }
         let now = SystemTime::now();
-        // A pass in progress goes on at once, and a boot's first pass starts at once. Any other
-        // pass starts within `config.every`, even if the clock has been set back.
-        let max_rest = if progress.next > 0 || first_of_boot { Duration::ZERO } else { self.config.every };
+        // A pass in progress goes on at once. The next pass starts within `config.every`, even if
+        // the clock has been set back.
+        let max_rest = if progress.next > 0 { Duration::ZERO } else { self.config.every };
         progress.started = progress.started.min(now + max_rest);
+        // A boot's first pass starts now, and not at a start that was planned before the boot and
+        // went by while the machine was off.
+        if first_of_boot {
+            progress.started = now;
+        }
         progress.boot = boot;
         // A deadline that went by while dimmscrub wasn't running would make all the windows left
         // due at once, on a machine that has just started; they get a whole `config.within`
@@ -1987,10 +1992,10 @@ impl Scanner<'_> {
                 number += 1;
                 self.begin_pass(number, progress.started);
                 if first_of_boot {
-                    log(INFO, &format!("pass {number} is the first since boot, so it goes at speedrun"));
                     // As a viewer sets a speed, so that viewers show it, and can lower it.
-                    if let Err(error) = Speed::Speedrun.write() {
-                        log(WARNING, &format!("{SPEED_FILE}: not written, so the pass goes at the normal speed: {error}"));
+                    match Speed::Speedrun.write() {
+                        Ok(()) => log(INFO, &format!("pass {number} is the first since boot, so it goes at speedrun")),
+                        Err(error) => log(WARNING, &format!("{SPEED_FILE}: not written, so pass {number}, the first since boot, doesn't get the speed speedrun: {error}")),
                     }
                 }
             }
@@ -1999,10 +2004,14 @@ impl Scanner<'_> {
                 return Ok(());
             }
             passes += 1;
-            // A boot's first pass skipped the holds, so the next pass follows it at once.
-            let rest = if first_of_boot { Duration::ZERO } else { self.config.every };
+            let now = SystemTime::now();
+            progress.started = now.max(progress.started + self.config.every);
+            // A boot's first pass that skipped the holds is followed at once by the next pass,
+            // even if the clock was set back during it.
+            if first_of_boot && self.status.fastest >= Speed::VeryFast {
+                progress.started = now;
+            }
             first_of_boot = false;
-            progress.started = SystemTime::now().max(progress.started + rest);
             progress.next = 0;
             progress.save(self.progress_file.as_deref());
             if passes == self.config.passes {
