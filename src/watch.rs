@@ -229,7 +229,8 @@ struct Seen {
     /// order, without those whose records can't be read.
     passes: Vec<u32>,
     /// Each pass that found flips, and how many, in the passes' order, as the records tell; for
-    /// the scanner's current pass, as `status` tells, which knows of a flip before the record does.
+    /// the scanner's current pass, the larger of the record's number and `status`'s, because
+    /// either can be the first to tell of a flip.
     flipped: Vec<(u32, usize)>,
     /// The record of the pass to draw instead of the one that `status` tells of.
     record: Option<Record>,
@@ -293,11 +294,12 @@ impl Seen {
             let end = blocks.last().map_or(0, |index| (index + 1) * block_frames);
             record = shown.and_then(|number| Record::load(directory, number, end));
         }
-        // No record is of a later pass than the scanner's current one, so this keeps the order.
         if let Some(status) = &status {
-            flipped.retain(|&(number, _)| number != status.pass);
-            if status.flips > 0 {
-                flipped.push((status.pass, status.flips));
+            match flipped.iter_mut().find(|(number, _)| *number == status.pass) {
+                Some((_, count)) => *count = status.flips.max(*count),
+                // No record is of a later pass than the scanner's current one, so this keeps the order.
+                None if status.flips > 0 => flipped.push((status.pass, status.flips)),
+                None => {}
             }
         }
         Ok(Seen {
@@ -496,11 +498,14 @@ fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, 
 /// passes left out if not all fit. The label is an alarm if any pass found a flip.
 fn flips(seen: &Seen, status: &Status, width: usize) -> Vec<Piece> {
     let mut others: Vec<String> = seen.flipped.iter().filter(|(number, _)| *number != status.pass).map(|(number, count)| format!("{count} in pass {number}")).collect();
-    let alarming = status.flips > 0 || !others.is_empty();
+    // For the scanner's pass, `seen.flipped` may know of a flip before the status does.
+    let known = seen.flipped.iter().find(|(number, _)| *number == status.pass).map_or(0, |&(_, count)| count);
+    let count = status.flips.max(known);
+    let alarming = count > 0 || !others.is_empty();
     let mut pieces = vec![
         (if alarming { ALARM } else { BOLD }, "Flips".to_string()),
         (PLAIN, " ".repeat(LABEL - 5)),
-        (if status.flips > 0 { RED } else { PLAIN }, status.flips.to_string()),
+        (if count > 0 { RED } else { PLAIN }, count.to_string()),
     ];
     let room = width.saturating_sub(length(&pieces) + 2);
     let mut right = (RED, others.join("   "));
@@ -1208,6 +1213,10 @@ mod tests {
         let lines = told(&seen, false, now);
         assert!(lines[0].starts_with("Flips    0  ") && lines[0].ends_with("  2 in pass 1   1 in pass 2"), "{lines:?}");
         assert_eq!(facts(&seen, false, 80, now)[0][0][0], (ALARM, "Flips".to_string()));
+        // The record of the scanner's pass can tell of a flip before the status does.
+        seen.flipped.push((3, 1));
+        assert!(told(&seen, false, now)[0].starts_with("Flips    1  "));
+        seen.flipped.pop();
         // Where not every pass with flips fits, the earliest are left out.
         assert_eq!(facts(&seen, false, 30, now)[0][0].last().unwrap().1, "… 1 in pass 2");
         // No pass with a record found a flip.
