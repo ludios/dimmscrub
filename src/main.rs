@@ -1751,13 +1751,16 @@ impl Scanner<'_> {
     }
 
     /// Keep the record of the current pass, if we keep records. A failure is only logged: after a
-    /// restart, the pass then lacks what it found since its last record.
-    fn save_record(&self) {
+    /// restart, the pass then lacks what it found since its last record. Returns false after a
+    /// failure.
+    fn save_record(&self) -> bool {
         if let Some(directory) = &self.status.records
             && let Err(error) = self.try_save_record(directory)
         {
             log(WARNING, &format!("{}: record of pass {} not saved: {error}", directory.display(), self.status.pass));
+            return false;
         }
+        true
     }
 
     /// Begin pass `number`, which starts at `started`: forget what the last pass did, and delete
@@ -1828,12 +1831,16 @@ impl Scanner<'_> {
                 }
             }
             // The record first: a window that it has, and the progress doesn't, is only scanned
-            // again.
+            // again. Without its record, the progress doesn't count the window either: a restart
+            // would take the progress for that of the newest record, which is another pass's if
+            // this pass doesn't have one yet.
             self.status.next = address + window_bytes;
             self.status.visited = scanned + 1;
-            self.save_record();
+            let recorded = self.save_record();
             progress.next = address + window_bytes;
-            progress.save(self.progress_file.as_deref());
+            if recorded {
+                progress.save(self.progress_file.as_deref());
+            }
             previous = SystemTime::now();
         }
         // A speed that a viewer set was for this pass.
