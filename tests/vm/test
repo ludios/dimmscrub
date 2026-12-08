@@ -398,8 +398,9 @@ test_rescan() {
 # A speed named in /run/dimmscrub.speed ends a window's wait for the machine to be idle (fast),
 # and the holds (veryfast), and takes the pace off (speedrun). It lasts until the pass ends.
 # ] in `dimmscrub watch` sets the next higher speed, and an arrow key, which sends [ in an escape
-# sequence, doesn't set a lower one, even after another ESC. A scanner that starts a new pass
-# drops the speed that an earlier scanner's pass had, and logs that.
+# sequence, doesn't set a lower one, even after another ESC. A skipped hold doesn't publish a
+# load. A scanner that starts a new pass drops the speed that an earlier scanner's pass had, and
+# logs that.
 test_speed() {
     local picture
     # At the normal speed, the first window waits a minute to see whether the VM is idle, and a
@@ -413,6 +414,7 @@ test_speed() {
     guest 'echo veryfast > /run/dimmscrub.speed'
     await_log 'speed is now veryfast \(no wait for idle or holds\), until the pass ends' 5
     await_log 'window 0x[0-9a-f]+: tested [1-9]' 10
+    guest '! grep -q "^load " /run/dimmscrub.status' || fail "the status told a load that a skipped hold measured"
     guest 'echo speedrun > /run/dimmscrub.speed'
     await_log 'speed is now speedrun \(no wait for idle, holds, or pacing\), until the pass ends' 5
     await_log 'pass 1: tested .*; sped up to speedrun' 120

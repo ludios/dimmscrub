@@ -1409,7 +1409,9 @@ fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &
         // The speed as the hold left it: a higher one, if one was set meanwhile.
         status.fastest = status.fastest.max(Speed::current());
         if held.is_some() {
-            status.load = held.clone();
+            // Viewers aren't told a load at a speed that skips the holds: a skipped hold had too
+            // little time to measure in.
+            status.load = held.clone().filter(|_| Speed::current() < Speed::VeryFast);
         }
         status.begin(Step::Comparing, ends(paced, Speed::Speedrun));
         // A wait that was cut short may still have been long enough for a word to flip.

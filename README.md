@@ -107,7 +107,7 @@ The facts above the map:
 |------|---------------|
 | Flips | how many wrong values the pass has read back, and the addresses of the latest; at the right, each other kept pass that found flips, as `2 in pass 1` (the latest passes, where not all fit) |
 | Scanner | what dimmscrub is doing now, and for how much longer (at most, while it waits for the machine to be idle); "Not running" after it was killed |
-| Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy`; left out at a speed that skips the holds |
+| Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy`; left out after a hold that a speed skipped |
 | Next | while dimmscrub rests: when the next pass starts |
 | Speed | while dimmscrub runs: the speed's name (`normal` unless it has been raised), and what dimmscrub skips at a raised speed; while dimmscrub rests, it is the speed of the next pass; empty while dimmscrub isn't running |
 | Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew, and "since restart" is then in the address's place; `sped up to veryfast` if the pass went at a raised speed, except while dimmscrub is at work on that pass |

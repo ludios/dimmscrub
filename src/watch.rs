@@ -646,9 +646,8 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<(Vec<Piece>, Option<
         if seen.asked {
             beside = fact("Next", PLAIN, "asked to start now".to_string());
         }
-    } else if seen.running && scanner.step != Step::Resting && seen.speed < Speed::VeryFast && let Some(load) = &scanner.load {
-        // Measured during the pass: after it, the measurement is old. A speed that skips the
-        // holds leaves them without time to measure in.
+    } else if seen.running && scanner.step != Step::Resting && let Some(load) = &scanner.load {
+        // Measured during the pass: after it, the measurement is old.
         let keeps_waiting = scanner.step == Step::AwaitingIdle && !load.idle;
         beside = fact("Machine", if keeps_waiting { YELLOW } else { PLAIN }, load.text.clone());
     }
@@ -1479,12 +1478,6 @@ mod tests {
         seen.running = true;
         // The flips' addresses leave the speed in its place, under "Scanner".
         assert!(flip_list(&seen, 0, 80, 24, false, now).0[2].starts_with("Speed    speedrun: "));
-        // A hold that the speed skips doesn't measure the machine's load.
-        seen.status.as_mut().unwrap().load = Some(crate::Load { idle: false, text: "unknown  watched under 1 s".to_string() });
-        assert_eq!(told(&seen, now)[1], "Scanner  Writing pattern 1");
-        seen.speed = Speed::Fast;
-        assert_eq!(told(&seen, now)[1], "Scanner  Writing pattern 1 | Machine  unknown  watched under 1 s");
-        seen.speed = Speed::Speedrun;
         // The speed of the next pass, set during the rest after a pass that went at veryfast.
         seen.status.as_mut().unwrap().step = Step::Resting;
         let lines = told(&seen, now);
