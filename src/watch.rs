@@ -860,7 +860,7 @@ const HELP: [(&str, &str, &str); 26] = [
     (":",       BOLD,  "the rest of the window that dimmscrub is at"),
     ("",        PLAIN, ""),
     ("f",       BOLD,  "the addresses of the pass's latest flips, in place of the map; or back"),
-    ("< >",     BOLD,  "an earlier or a later pass, from its record"),
+    ("< >",     BOLD,  "an earlier or a later pass, from its record; its Pass line is yellow"),
     ("l",       BOLD,  "the pass that dimmscrub is at"),
     ("r",       BOLD,  "start the next pass now, while dimmscrub rests"),
     ("[ ]",     BOLD,  "a lower or a higher speed until the pass ends: fast skips the wait"),
