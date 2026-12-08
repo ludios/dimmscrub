@@ -72,6 +72,7 @@ clean_up() {
         systemctl stop dimmscrub
         pkill -x dimmscrub
         pkill -f "/dimmscrub/tests/vm/[p]in.py"
+        pkill -f "/dimmscrub/tests/vm/[h]eld.py"
         pkill -f "/dimmscrub/tests/vm/[h]ugepages.py"
         for i in $(seq 1200); do pgrep -x dimmscrub > /dev/null || break; sleep 0.1; done
         if mountpoint -q /mnt/fill; then umount /mnt/fill; fi
@@ -256,8 +257,9 @@ test_memory_short() {
         fail "another window came before window 0x0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
 }
 
-# A page that the kernel can't move (here, one that a pipe holds a reference to) keeps its
-# pageblock out of the claim: dimmscrub tests the rest of the window, and doesn't write to the page.
+# A page that the kernel can't move, and finds that out only when it tries (here, one that a pipe
+# holds a reference to), keeps its frame out of the claim, and at most its pageblock: dimmscrub
+# tests the rest of the window, and doesn't write to the page.
 test_pinned() {
     local address window log
     address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /dimmscrub/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"
@@ -266,12 +268,36 @@ test_pinned() {
     log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 0 2>&1; true")
     grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the pass didn't finish: $log"
     window=$(window_of "$address" "$log")
-    grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: [1-9]" <<< "$log" ||
-        fail "window $window, which has the pinned page at $address, wasn't tested without a pageblock: $log"
+    grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: ([1-9]|.*; [1-9][0-9]* more claimed only in part\$)" <<< "$log" ||
+        fail "window $window, which has the pinned page at $address, wasn't tested without a pageblock or a part of one: $log"
     # Bit b of byte n of the bitmap is frame 8 * n + b.
     guest "python3 -c 'import sys; frame = $address // 4096; bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read(); sys.exit(frame // 8 < len(bitmap) and bitmap[frame // 8] >> frame % 8 & 1)'" ||
         fail "dimmscrub counts the pinned page's frame at $address as tested"
     guest 'pgrep -f "/dimmscrub/tests/vm/[p]in.py" > /dev/null' || fail "pin.py is gone: $(guest 'cat /tmp/pin.out')"
+}
+
+# A frame that the kernel can't move and knows it can't (here, one that another program has
+# claimed) costs dimmscrub only that frame: it tests the frames before and after it in the
+# pageblock, and doesn't write to the frame.
+test_held() {
+    local address window log
+    address=$(guest 'rm -f /tmp/held.out; setsid -f sh -c "exec python3 /dimmscrub/tests/vm/held.py < /dev/null > /tmp/held.out 2>&1"
+        for i in $(seq 300); do [ -s /tmp/held.out ] && break; sleep 0.1; done; cat /tmp/held.out')
+    [[ $address == 0x* ]] || fail "held.py didn't give an address: $address"
+    log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 0 2>&1; true")
+    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the pass didn't finish: $log"
+    window=$(window_of "$address" "$log")
+    grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: .*; [1-9][0-9]* more claimed only in part\$" <<< "$log" ||
+        fail "window $window, which has the held frame at $address, doesn't have a pageblock that was claimed in part: $log"
+    # Bit b of byte n of the bitmap is frame 8 * n + b. The frames next to the held one are tested, and it isn't.
+    guest "python3 -c '
+import sys
+frame = $address // 4096
+bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read()
+tested = [bitmap[f // 8] >> f % 8 & 1 for f in (frame - 1, frame, frame + 1)]
+sys.exit(tested != [1, 0, 1])'" ||
+        fail "of the held frame at $address and the frames before and after it, dimmscrub didn't test just the two around it"
+    guest 'pgrep -f "/dimmscrub/tests/vm/[h]eld.py" > /dev/null' || fail "held.py is gone: $(guest 'cat /tmp/held.out')"
 }
 
 # On an idle machine, the first window waits only to see that the machine is idle, and the holds
@@ -457,7 +483,7 @@ test_speed() {
     stop_dimmscrub > /dev/null
 }
 
-all_tests=(pass inject flip sigterm sigkill second_instance no_driver huge_window failed_window service hugetlb memory_short pinned idle busy progress status rescan speed)
+all_tests=(pass inject flip sigterm sigkill second_instance no_driver huge_window failed_window service hugetlb memory_short pinned held idle busy progress status rescan speed)
 
 main() {
     if [[ ${1:-} == test_* ]]; then

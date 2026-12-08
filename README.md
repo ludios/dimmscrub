@@ -16,11 +16,11 @@ Linux divides physical RAM into units of several sizes. On x86-64, the only arch
 - A [pageblock](https://blogs.oracle.com/linux/linux-memory-compaction-part-1) is usually 512 frames (2 MiB) that start at a multiple of 2 MiB; dimmscrub asks the kernel for the size. The kernel tries to keep the pages that it can move to other frames (most programs' memory, and cached files) and the pages that it can't move (mostly its own data) in separate pageblocks.
 - A [memory block](https://docs.kernel.org/admin-guide/mm/memory-hotplug.html#memory-hot-un-plug-granularity) is the unit in which RAM can be added to or removed from a running machine: 128 MiB or more. `/sys/devices/system/memory` lists them, and the kernel uses the RAM of the blocks that are *online*.
 
-In mainline Linux, a program can get frames of its choosing only a whole memory block at a time, by taking the block offline, and the kernel refuses if a single page in the block can't be moved. So dimmscrub needs a kernel with the [ramclaim driver](https://github.com/ludios/linux/blob/prime/Documentation/misc-devices/ramclaim.rst), which is on the `prime` branch of [ludios/linux](https://github.com/ludios/linux), with the small changes to memory management that it needs. Through `/dev/ramclaim`, root can *claim* a run of frames inside one pageblock. The kernel [migrates](https://docs.kernel.org/mm/page_migration.html) whatever the frames hold to other frames, so that programs keep their data, and hands the emptied frames over, or refuses if something in the pageblock can't be moved. If dimmscrub dies, the kernel takes the frames back. The driver can also *retire* a claimed frame that turned out to be bad, which keeps the frame out of use until the next boot.
+In mainline Linux, a program can get frames of its choosing only a whole memory block at a time, by taking the block offline, and the kernel refuses if a single page in the block can't be moved. So dimmscrub needs a kernel with the [ramclaim driver](https://github.com/ludios/linux/blob/prime/Documentation/misc-devices/ramclaim.rst), which is on the `prime` branch of [ludios/linux](https://github.com/ludios/linux), with the small changes to memory management that it needs. Through `/dev/ramclaim`, root can *claim* a run of frames inside one pageblock. The kernel [migrates](https://docs.kernel.org/mm/page_migration.html) whatever the frames hold to other frames, so that programs keep their data, and hands the emptied frames over, or refuses if something in the run can't be moved. If dimmscrub dies, the kernel takes the frames back. The driver can also *retire* a claimed frame that turned out to be bad, which keeps the frame out of use until the next boot.
 
 dimmscrub tests RAM one *window* at a time: a stretch of physical addresses, by default at most 512 MiB long. A *pass* goes through every window that has online RAM in it, from the lowest address to the highest. For each window, dimmscrub:
 
-1. claims the window's frames, a pageblock at a time, and leaves out the pageblocks that the kernel refuses;
+1. claims the window's frames, a pageblock at a time; where the kernel refuses a pageblock, dimmscrub asks it which of the pageblock's frames hold a page that it can't move, and claims each run of 8 frames or more between them;
 2. writes a *pattern*, which gives each 64-bit word a value made from the word's position and from a seed that changes in every pass;
 3. flushes the pattern out of the CPU's caches with [`clflush`](https://www.felixcloutier.com/x86/clflush), so that it sits in the DRAM chips;
 4. waits `--hold` seconds (30 by default), which is the *hold*;
@@ -28,7 +28,7 @@ dimmscrub tests RAM one *window* at a time: a stretch of physical addresses, by 
 6. repeats steps 2 to 5 with the complement of the pattern, which has every bit reversed;
 7. gives back the frames that it hasn't retired.
 
-One page that can't be moved costs dimmscrub its whole pageblock. Such pages are mostly the kernel's own, but also pages that something has [pinned](https://docs.kernel.org/core-api/pin_user_pages.html) for the moment, for direct I/O or a device. The kernel also refuses a pageblock that has a page of a [hugetlb pool](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html), free or in use. The contents of cached files can be moved, but the kernel's own data about files, such as cached directory entries, can't, so on a machine with large file system caches, a fifth of RAM or more can be out of reach. Each pass logs how much of RAM it tested, and each window's line in the log says how many of its pageblocks were left out.
+A page that the kernel can't move costs dimmscrub the page's frame, and the frames next to it that are in runs of fewer than 8. Such pages are mostly the kernel's own data. The contents of cached files can be moved, but the kernel's data about files, such as cached directory entries, can't: on a desktop with 124 GiB of RAM and large file system caches, the kernel's data took a sixth of RAM after a day and a half, in two thirds of the pageblocks. A page that something has [pinned](https://docs.kernel.org/core-api/pin_user_pages.html) for the moment, for direct I/O or a device, can cost dimmscrub the run that it is in, because the kernel finds out that it can't move the page only when it tries. The kernel also refuses every frame of a pageblock that has a page of a [hugetlb pool](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html), free or in use, or a frame that the kernel reserved at boot. Each pass logs how much of RAM it tested, and each window's line in the log says how many of its pageblocks were left out, and how many were claimed only in part.
 
 ## When it scans
 
@@ -131,7 +131,7 @@ Between passes, the picture is of the pass that ended (even after a restart). Af
 
 A `FLIP` line in the log gives the physical address, the value written, the value read, and a second read from RAM. A second read that is right points at the path between RAM and the CPU rather than at the frame.
 
-If the second read is wrong too, dimmscrub retires the frame while the frame is still its own, so that nothing else can get it first. The kernel marks the frame as [poisoned](https://docs.kernel.org/mm/hwpoison.html), as it does when it soft-offlines a page, and counts it in `HardwareCorrupted` of `/proc/meminfo`. The frame stays out of use until reboot. The line that reports the retirement also gives a `memmap=4K$0x...` [kernel parameter](https://docs.kernel.org/admin-guide/kernel-parameters.html); add it to the kernel's command line to keep the frame out of use after reboots too (some bootloaders, such as GRUB, need the `$` escaped). A retired frame can't be moved, so later passes leave its pageblock out.
+If the second read is wrong too, dimmscrub retires the frame while the frame is still its own, so that nothing else can get it first. The kernel marks the frame as [poisoned](https://docs.kernel.org/mm/hwpoison.html), as it does when it soft-offlines a page, and counts it in `HardwareCorrupted` of `/proc/meminfo`. The frame stays out of use until reboot. The line that reports the retirement also gives a `memmap=4K$0x...` [kernel parameter](https://docs.kernel.org/admin-guide/kernel-parameters.html); add it to the kernel's command line to keep the frame out of use after reboots too (some bootloaders, such as GRUB, need the `$` escaped). A retired frame can't be moved, so later passes go around it.
 
 When the second read is wrong in more than 16 frames of one window, dimmscrub doesn't retire any of them, because that many point at unstable settings rather than at bad cells. Flips that recur at one address point at a bad cell. Single flips scattered over many addresses point at timings, voltage or temperature, which retiring frames doesn't fix.
 
@@ -143,7 +143,7 @@ dimmscrub can find a cell that is stuck, or that loses its value between refresh
 
 - DDR5 chips correct one wrong bit in each 128-bit word inside the chip (on-die ECC), so a weak cell stays hidden until a second one in the same word fails too.
 - Errors that need heavy memory traffic or heat, such as those of XMP/EXPO timings that are too tight, show up rarely, because dimmscrub moves little data and leaves the DIMMs cool.
-- dimmscrub never tests the frames of the kernel's own data (slab caches, page tables, the kernel image), nor the other frames of their pageblocks.
+- dimmscrub never tests the frames of the kernel's own data (slab caches, page tables, the kernel image), nor the frames next to them that are in runs of fewer than 8.
 - dimmscrub doesn't see a flip in a frame while the frame holds someone else's data.
 
 ## Patterns, and how MemTest86 and Memtest86+ differ
@@ -163,7 +163,7 @@ A weak cell whose retention depends on the values around it fails under some pat
 | Tests | about a dozen each, from address tests and moving inversions to bit fade and row hammer; Memtest86+ also has a bus stress test aimed at marginal settings, and its row hammer test is off by default | one pattern and its complement |
 | Time from a word's write to its read | in the bit fade test, 5 minutes (MemTest86) or 2 minutes (Memtest86+) | `--hold` (30 s by default), plus the time to write the window |
 | Speed | as fast as the CPU can write and read, on all cores at once in most tests | 512 MiB/s, while the machine is idle where it can be |
-| RAM tested | nearly all of it | the pageblocks that dimmscrub can claim |
+| RAM tested | nearly all of it | the frames that dimmscrub can claim |
 | When | in a sitting, while the machine does nothing else | in the background, by default a pass at most once every 11 hours |
 
 MemTest86 and Memtest86+ find faults that dimmscrub misses:
@@ -188,7 +188,7 @@ A flip that dimmscrub itself reports, and that its second read confirms, is a re
 
 ## Side effects
 
-- Each pass moves other programs' pages, and cached pages of files, out of the pageblocks that dimmscrub claims, and out of some that the kernel then refuses. A window that is tried again after memory ran short moves them again. Cached pages stay cached, unless memory is short. A [transparent huge page](https://docs.kernel.org/admin-guide/mm/transhuge.html) may be split, if the kernel doesn't find a free huge page to move it to.
+- Each pass moves other programs' pages, and cached pages of files, out of the frames that dimmscrub claims, and out of some runs that the kernel then refuses. A window that is tried again after memory ran short moves them again. Cached pages stay cached, unless memory is short. A [transparent huge page](https://docs.kernel.org/admin-guide/mm/transhuge.html) may be split, if the kernel doesn't find a free huge page to move it to.
 - Claimed frames don't count as dimmscrub's memory anywhere: not in its RSS, nor against a cgroup's limit. While dimmscrub has them, `MemFree` and `MemAvailable` are lower by about what it has claimed, and for some seconds after it gives them back, they can still be lower by a part of that.
 - A memory block can't be taken offline while dimmscrub has frames of it.
 - If resctrl isn't mounted, dimmscrub mounts it on `/sys/fs/resctrl` wherever the kernel and CPU support it, even without bandwidth counters, and leaves it mounted with the default options. Something that wants other options must then remount it.

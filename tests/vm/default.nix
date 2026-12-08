@@ -13,7 +13,7 @@
 # changes, or when `prime` is rebased and no longer has the commit.
 { nixpkgs ? <nixpkgs>
 , linux
-, linuxRev ? "4e1fd21058a7c5ee8d2442d99980e54d9d230eda"
+, linuxRev ? "eba027bcdc721bbbe2a541be4802682fce953f06"
 }:
 
 let
