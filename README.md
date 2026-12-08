@@ -88,18 +88,30 @@ dimmscrub exits with status 1 when a check at start fails (for example, on a ker
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
 
-Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color, as in the [screenshot](#dimmscrub) at the top. While dimmscrub rests between passes, `r` in `dimmscrub watch` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does. `<` and `>` in `dimmscrub watch` go to an earlier or a later pass of those that dimmscrub keeps a record of; the map and the lines about the pass then tell what that pass did, and "Now" and "Machine" still tell what dimmscrub is doing.
+Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color. The last line of `dimmscrub watch` lists its keys, and dims those that do nothing at the moment. While dimmscrub rests between passes, `r` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does. `<` and `>` go to an earlier or a later pass of those that dimmscrub keeps a record of; the map and the facts about the pass then tell what that pass did, and "Scanner" still tells what dimmscrub is doing.
 
-The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Each row starts with its address, and every cell stands for the same amount of RAM. A cell shows the first of these that applies to it:
+The facts above the map:
+
+| Fact | What it tells |
+|------|---------------|
+| Flips | how many wrong values the pass has read back, and the addresses of the latest; at the right, each other kept pass that found flips, as `2 in pass 1` |
+| Scanner | what dimmscrub is doing now, and for how much longer; "Not running" after it was killed |
+| Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy` |
+| Next | while dimmscrub rests: when the next pass starts |
+| Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew |
+| Tested | how much of the machine's RAM the pass has tested, and how fast |
+| Started, Ends, Deadline | "Ends" guesses from the pass's pace so far; "Deadline" is there if the pass has one (`--within`) |
+
+The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Each row starts with its address, and every cell stands for the same amount of RAM, which the legend under the map tells. A cell shows the first of these that applies to it:
 
 - `B`: this pass found a flip in the cell.
 - `W`, `H`, `R`: dimmscrub has claimed some of the cell's frames now, and is writing, holding, or comparing them. The letter is in lower case where those are under half of the cell's frames.
 - `█`, `▓`, `▒`: this pass has tested all of the cell's frames, half of them or more, or fewer than half but at least one.
-- `:`: the cell has frames in the window that "Now" names.
+- `:`: the cell has frames in the window that dimmscrub is at.
 - `x`: the pass got past the cell and couldn't claim any of its frames.
 - `░`: the pass hasn't reached the cell yet.
 
-Below the map, "Ends" guesses when the pass will end from its pace so far, and gives the pass's deadline if it has one. "Machine" is what dimmscrub measured during its last hold or wait. "Flips" also names the other kept passes that found flips. Between passes, the picture is of the pass that ended (even after a restart), and "Now" says when the next one starts. After the scanner has stopped, the picture keeps what it had tested, and says that it isn't running.
+Between passes, the picture is of the pass that ended (even after a restart). After the scanner has stopped, the picture keeps what it had tested. When any kept pass found a flip, `dimmscrub status` ends with the command that shows the log of the flips.
 
 ## When it finds a flip
 

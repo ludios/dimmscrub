@@ -339,8 +339,20 @@ fn idle_cpus(percent: f64, online: u64) -> f64 {
 struct Load {
     /// Whether that counts as idle.
     idle: bool,
-    /// What was measured, and the limit that it was held against.
+    /// What viewers show for it: "idle", "busy" or "unknown", then what was measured and the limit
+    /// that it was held against, such as "idle  0.83 < 3.20 CPUs busy".
     text: String,
+}
+
+impl Load {
+    /// The load `measured`, which counts as idle below `limit`; `text` shows both with `decimals`
+    /// decimals, after `what` (empty, or a name and a space) and before `unit`.
+    fn measured(measured: f64, limit: f64, decimals: usize, what: &str, unit: &str) -> Load {
+        let idle = measured < limit;
+        let verdict = if idle { "idle" } else { "busy" };
+        let sign    = if idle { "<" } else { "≥" };
+        Load { idle, text: format!("{verdict}  {what}{measured:.decimals$} {sign} {limit:.decimals$} {unit}") }
+    }
 }
 
 /// How busy the machine has been since boot, to be compared with a later reading.
@@ -366,7 +378,7 @@ impl Activity {
         let now = Activity::now();
         let seconds = now.at.duration_since(self.at).as_secs_f64();
         if seconds < 1.0 {
-            return Load { idle: false, text: "watched for less than a second, which says too little".to_string() };
+            return Load { idle: false, text: "unknown  watched under 1 s".to_string() };
         }
         let traffic = match (&self.traffic, &now.traffic) {
             // A group made meanwhile started at 0.
@@ -374,14 +386,10 @@ impl Activity {
             _ => None,
         };
         if let Some(bytes) = traffic {
-            let rate = bytes as f64 / seconds;
-            let text = format!("DRAM traffic {:.0} MB/s (idle below {:.0})", rate / 1e6, config.idle_traffic / 1e6);
-            return Load { idle: rate < config.idle_traffic, text };
+            return Load::measured(bytes as f64 / seconds / 1e6, config.idle_traffic / 1e6, 0, "DRAM ", "MB/s");
         }
-        let busy  = now.busy_ticks.saturating_sub(self.busy_ticks) as f64 / USER_HZ / seconds;
-        let limit = idle_cpus(config.idle_cpu, online_cpus());
-        let text = format!("{busy:.2} CPUs busy (idle below {limit:.2})");
-        Load { idle: busy < limit, text }
+        let busy = now.busy_ticks.saturating_sub(self.busy_ticks) as f64 / USER_HZ / seconds;
+        Load::measured(busy, idle_cpus(config.idle_cpu, online_cpus()), 2, "", "CPUs busy")
     }
 }
 
@@ -2316,7 +2324,7 @@ mod tests {
         status.step = Step::Holding;
         status.until = Some(time(1_800_000_030.5));
         status.deadline = Some(time(1_800_003_600.0));
-        status.load = Some(Load { idle: true, text: "DRAM traffic 812 MB/s (idle below 2000)".to_string() });
+        status.load = Some(Load { idle: true, text: "idle  DRAM 812 < 2000 MB/s".to_string() });
         status.flip_addresses = vec![0x1234_5678, 0xf_0000_0008];
         status.records = Some(PathBuf::from("/var/lib/dimmscrub/passes"));
         assert_eq!(Status::parse(&status.to_text()), Some(status.clone()));
