@@ -230,6 +230,20 @@ impl Speed {
         Speed::named(fs::read_to_string(SPEED_FILE).unwrap_or_default().trim())
     }
 
+    /// Name this speed in SPEED_FILE, for the scanner to go at (see `look`). Fails if another
+    /// viewer writes the file at the same moment.
+    fn write(self) -> io::Result<()> {
+        replace(Path::new(SPEED_FILE), self.name().as_bytes(), false)?;
+        Ok(())
+    }
+
+    /// The next higher speed if `faster`, and else the next lower one; this speed, if it is the
+    /// last one that way.
+    fn stepped(self, faster: bool) -> Speed {
+        let place = if faster { self as usize + 1 } else { (self as usize).saturating_sub(1) };
+        Speed::ALL[place.min(Speed::ALL.len() - 1)]
+    }
+
     /// The speed that the scanner goes at: what `look` last found.
     fn current() -> Speed {
         Speed::ALL[usize::from(SPEED.load(Ordering::Relaxed))]
@@ -2340,6 +2354,8 @@ mod tests {
         assert!(Speed::ALL.is_sorted());
         assert_eq!(Speed::named(""), Speed::Normal);
         assert_eq!(Speed::named("Fast"), Speed::Normal);
+        assert_eq!(Speed::ALL.map(|speed| speed.stepped(true)), [Speed::Fast, Speed::VeryFast, Speed::Speedrun, Speed::Speedrun]);
+        assert_eq!(Speed::ALL.map(|speed| speed.stepped(false)), [Speed::Normal, Speed::Normal, Speed::Fast, Speed::VeryFast]);
     }
 
     #[test]

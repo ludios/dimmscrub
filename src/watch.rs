@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Coverage, MAX_FLIPS_LOGGED, MAX_FLIPS_PUBLISHED, PAGE, RESCAN_FILE, Record, STATUS_FILE, STOP, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, recorded_passes};
+use super::{Coverage, MAX_FLIPS_LOGGED, MAX_FLIPS_PUBLISHED, PAGE, RESCAN_FILE, Record, SPEED_FILE, STATUS_FILE, STOP, Speed, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, recorded_passes};
 
 // How text is drawn on a terminal, as the parameters of an SGR escape sequence.
 const PLAIN:   &str = "";
@@ -224,6 +224,8 @@ struct Seen {
     /// Whether the scanner has been asked to start its next pass: RESCAN_FILE is there, which it
     /// is from a request until the scanner takes it.
     asked: bool,
+    /// The speed that SPEED_FILE names, which a running scanner goes at within about a second.
+    speed: Speed,
     /// The frames tested so far in the pass that `status` tells of.
     tested: Coverage,
     /// The frames of the window that the scanner's last scan began on.
@@ -313,6 +315,7 @@ impl Seen {
             status,
             running,
             asked: Path::new(RESCAN_FILE).exists(),
+            speed: Speed::read(),
             tested,
             window,
             passes,
@@ -548,8 +551,9 @@ fn flips(seen: &Seen, status: &Status, width: usize) -> Vec<Piece> {
 }
 
 /// The facts above the map at time `now`, on a picture `width` characters wide: for each line,
-/// its first fact and its second, which may be empty. "Scanner", "Machine" and "Next" tell of the
-/// scanner; the others, of the pass drawn (see `Seen::pass`).
+/// its first fact and its second, which may be empty. "Scanner", "Machine", "Next" and "Speed"
+/// (which is there while a running scanner's speed is above Normal) tell of the scanner; the
+/// others, of the pass drawn (see `Seen::pass`).
 fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
     let Some(scanner) = &seen.status else {
         let mut said = format!("Nothing published: {STATUS_FILE} doesn't exist");
@@ -677,13 +681,16 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
         amounts += &format!("  {}/h", size((counted_bytes as f64 * 3600.0 / counted.as_secs_f64()) as u64));
     }
 
-    vec![
-        [flips(seen, status, width), Vec::new()],
-        [does, beside],
+    let mut lines = vec![[flips(seen, status, width), Vec::new()], [does, beside]];
+    if seen.running && seen.speed > Speed::Normal {
+        lines.push([fact("Speed", YELLOW, format!("{}: skips {}", seen.speed.name(), seen.speed.skips())), Vec::new()]);
+    }
+    lines.extend([
         [pass, times.next().unwrap_or_default()],
         [tested, times.next().unwrap_or_default()],
         [vec![(PLAIN, amounts)], times.next().unwrap_or_default()],
-    ]
+    ]);
+    lines
 }
 
 /// The facts about `seen` at time `now` (see `facts`), as lines of at most `width` characters.
@@ -779,12 +786,13 @@ fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: 
 }
 
 /// What `help` tells: each label, its style, and what it means.
-const HELP: [(&str, &str, &str); 23] = [
+const HELP: [(&str, &str, &str); 26] = [
     ("Flips",   BOLD,  "wrong values that the pass read back; at the right, other passes' flips"),
     ("Scanner", BOLD,  "what dimmscrub does now: it claims a window of RAM, writes pattern 1,"),
     ("",        PLAIN, "holds it, compares it, does the same with pattern 2, and releases"),
     ("Machine", BOLD,  "the machine's load, as last measured in a hold or a wait, and its limit"),
     ("Next",    BOLD,  "when the next pass starts"),
+    ("Speed",   BOLD,  "what the scanner skips until the pass ends, as [ and ] have set it"),
     ("Pass",    BOLD,  "the pass drawn, and its window, as counted since a restart, if any"),
     ("Tested",  BOLD,  "RAM that the pass has tested, of the RAM that the machine has now"),
     ("Ends",    BOLD,  "a guess from the pass's pace so far"),
@@ -801,6 +809,8 @@ const HELP: [(&str, &str, &str); 23] = [
     ("< >",     BOLD,  "an earlier or a later pass, from its record"),
     ("l",       BOLD,  "the pass that dimmscrub is at"),
     ("r",       BOLD,  "start the next pass now, while dimmscrub rests"),
+    ("[ ]",     BOLD,  "a slower or a faster scan until the pass ends: fast skips the wait"),
+    ("",        PLAIN, "for idle; veryfast, the holds as well; speedrun, the pacing as well"),
     ("j k",     BOLD,  "scroll down or up"),
     ("q",       BOLD,  "quit"),
 ];
@@ -919,13 +929,16 @@ struct Shown {
 
 /// The keys of `watch` under what it shows of `seen` at time `now` (`shown`): each key, the word
 /// for what it does, and whether it does that now. r does while the scanner rests until a time
-/// that is still to come, and hasn't been asked already (`Seen::asked`); < and >, while there is a
-/// pass to go to (see `Seen::earlier` and `Seen::later`); j, before line `last` of what scrolls.
+/// that is still to come, and hasn't been asked already (`Seen::asked`); [ and ], while the
+/// scanner runs and there is a lower or a higher speed; < and >, while there is a pass to go to
+/// (see `Seen::earlier` and `Seen::later`); j, before line `last` of what scrolls.
 fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<(u8, &'static str, bool)> {
     vec![
         (b'q', "Quit", true),
         // Before the others, so that a narrow terminal cuts them off rather than this.
         (b'r', "Rescan", seen.rest(now).is_some() && !seen.asked),
+        (b'[', "Slower", seen.running && seen.speed > Speed::Normal),
+        (b']', "Faster", seen.running && seen.speed < Speed::Speedrun),
         (b'?', if shown.help { "Back" } else { "Help" }, true),
         // As long as "Flips", so that the keys after it keep their places.
         (b'f', if shown.flips { "Map  " } else { "Flips" }, true),
@@ -938,10 +951,11 @@ fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<(u8, &'
 }
 
 /// Show the picture on the terminal, drawn anew every second, until q is pressed or a signal
-/// asks us to stop; r asks a resting scanner for its next pass at once; < and > go to an earlier
-/// or later pass, and l to the scanner's; f shows the addresses of the pass's flips in place of
-/// the map, and ? the help in place of the picture, both of which j and k scroll. Fails unless
-/// we are root and have a terminal.
+/// asks us to stop; r asks a resting scanner for its next pass at once; [ and ] set a running
+/// scanner's speed a step lower or higher; < and > go to an earlier or later pass, and l to the
+/// scanner's; f shows the addresses of the pass's flips in place of the map, and ? the help in
+/// place of the picture, both of which j and k scroll. Fails unless we are root and have a
+/// terminal.
 pub fn watch() -> io::Result<()> {
     require_root()?;
     let _terminal = Terminal::take()?;
@@ -975,6 +989,10 @@ pub fn watch() -> io::Result<()> {
         let keys = keys(&seen, &shown, last, now);
         let mut line = Row::new(width, true);
         for &(key, word, works) in &keys {
+            // A key whose word doesn't fit is left out, with the keys after it.
+            if line.room < 2 + word.len() {
+                break;
+            }
             // A key that does nothing now keeps its place.
             line.put(if works { REVERSE } else { DIM }, char::from(key).encode_utf8(&mut [0; 4]));
             line.put(if works { PLAIN } else { DIM }, &format!(" {word}  "));
@@ -999,6 +1017,7 @@ pub fn watch() -> io::Result<()> {
             Ok(count) => count,
         };
         let pressed = &pressed[..count];
+        let mut speed = seen.speed;
         // Each in turn, so that keys pressed quickly all count.
         for &key in pressed {
             // Another pass's addresses are shown from the latest.
@@ -1016,7 +1035,12 @@ pub fn watch() -> io::Result<()> {
                 shown.offset = (shown.offset + 1).min(last);
             } else if key == b'k' {
                 shown.offset = shown.offset.saturating_sub(1);
+            } else if (key == b'[' || key == b']') && seen.running {
+                speed = speed.stepped(key == b']');
             }
+        }
+        if speed != seen.speed && let Err(error) = speed.write() {
+            return Err(io::Error::new(error.kind(), format!("{SPEED_FILE}: {error}")));
         }
         // Before q, which may come in the same read.
         if may_ask && pressed.contains(&b'r') {
@@ -1052,7 +1076,7 @@ mod tests {
         status.counted_frames = 11;
         let tested = (0..10).chain([32]).collect();
         let window = [9, 16, 17, 18].into_iter().collect();
-        Seen { block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, asked: false, tested, window, passes: Vec::new(), flipped: Vec::new(), record: None }
+        Seen { block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, asked: false, speed: Speed::Normal, tested, window, passes: Vec::new(), flipped: Vec::new(), record: None }
     }
 
     /// The map of `seen` where `columns` by `rows` cells fit, its rows joined by "|".
@@ -1217,12 +1241,12 @@ mod tests {
         assert!(lines[2].starts_with("Pass 2   record, ended | Started  "), "{lines:?}");
         assert!(lines[3].starts_with("Tested   ███████░░░░░░░░░░░░░  37% | Ended    ") && lines[3].ends_with("  took 2.0 h"), "{lines:?}");
         assert_eq!(lines[4], "         48/128 KiB");
-        assert_eq!(offered(&seen, now), "q?f<>l");
+        assert_eq!(offered(&seen, now), "q]?f<>l");
         // A record that was left when the scanner was killed.
         seen.record.as_mut().unwrap().status.step = Step::Writing;
         assert!(told(&seen, now)[2].starts_with("Pass 2   record, not finished | Started  "));
         seen.record.as_mut().unwrap().status.pass = 1;
-        assert_eq!(offered(&seen, now), "q?f>l");
+        assert_eq!(offered(&seen, now), "q]?f>l");
         assert_eq!([seen.earlier(None), seen.earlier(Some(2)), seen.earlier(Some(1))], [Some(2), Some(1), None]);
         assert_eq!([seen.later(1), seen.later(2)], [Some(2), None]);
         // The current pass, without flips of its own.
@@ -1231,7 +1255,7 @@ mod tests {
         let status = seen.status.as_mut().unwrap();
         status.flips = 0;
         status.flip_addresses.clear();
-        assert_eq!(offered(&seen, now), "q?f<");
+        assert_eq!(offered(&seen, now), "q]?f<");
         let lines = told(&seen, now);
         assert!(lines[0].starts_with("Flips    0  ") && lines[0].ends_with("  2 in pass 1   1 in pass 2"), "{lines:?}");
         assert_eq!(facts(&seen, 80, now)[0][0][0], (ALARM, "Flips".to_string()));
@@ -1275,20 +1299,42 @@ mod tests {
     fn r_is_offered_only_to_a_scanner_that_rests_until_a_set_time() {
         let mut seen = seen();
         let now = SystemTime::now();
-        assert_eq!(offered(&seen, now), "q?f", "a pass is in progress");
+        assert_eq!(offered(&seen, now), "q]?f", "a pass is in progress");
         let status = seen.status.as_mut().unwrap();
         status.step = Step::Resting;
-        assert_eq!(offered(&seen, now), "q?f", "the rest's end isn't published yet");
+        assert_eq!(offered(&seen, now), "q]?f", "the rest's end isn't published yet");
         seen.status.as_mut().unwrap().until = Some(now);
-        assert_eq!(offered(&seen, now), "q?f", "the rest is over");
+        assert_eq!(offered(&seen, now), "q]?f", "the rest is over");
         seen.status.as_mut().unwrap().until = Some(now + Duration::from_secs(1));
-        assert_eq!(offered(&seen, now), "qr?f");
+        assert_eq!(offered(&seen, now), "qr]?f");
         seen.asked = true;
-        assert_eq!(offered(&seen, now), "q?f", "the scanner has been asked already");
+        assert_eq!(offered(&seen, now), "q]?f", "the scanner has been asked already");
         seen.asked = false;
         seen.running = false;
         assert_eq!(offered(&seen, now), "q?f");
         seen.status = None;
+        assert_eq!(offered(&seen, now), "q?f");
+    }
+
+    #[test]
+    fn a_raised_speed_is_told_and_its_keys_offered_while_the_scanner_runs() {
+        let mut seen = seen();
+        let now = SystemTime::now();
+        assert_eq!(told(&seen, now).len(), 5, "the normal speed doesn't get a line");
+        seen.speed = Speed::Fast;
+        let lines = told(&seen, now);
+        assert_eq!(lines[1..3], ["Scanner  Writing pattern 1", "Speed    fast: skips the wait for idle"]);
+        assert!(lines[3].starts_with("Pass 1   "), "{lines:?}");
+        assert_eq!(offered(&seen, now), "q[]?f");
+        seen.speed = Speed::Speedrun;
+        assert_eq!(told(&seen, now)[2], "Speed    speedrun: skips the wait for idle, the holds and the pacing");
+        assert_eq!(offered(&seen, now), "q[?f");
+        // The speed of the next pass, set during the rest.
+        seen.status.as_mut().unwrap().step = Step::Resting;
+        assert!(told(&seen, now)[2].starts_with("Speed    speedrun: "));
+        // A speed that a scanner left behind when it was killed.
+        seen.running = false;
+        assert_eq!(told(&seen, now).len(), 5);
         assert_eq!(offered(&seen, now), "q?f");
     }
 
@@ -1367,8 +1413,8 @@ mod tests {
         let (lines, _) = flip_list(&seen, 9, 80, 7, false, now);
         assert_eq!(lines[3..5], ["0x7000          0x6000          0x5000          0x4000          0x3000", "0x2000          0x1000"]);
         let shown = Shown { flips: true, offset: 1, ..Shown::default() };
-        assert_eq!(keys(&seen, &shown, 1, now)[3], (b'f', "Map  ", true));
-        assert_eq!(keys(&seen, &shown, 1, now)[7..], [(b'j', "Down", false), (b'k', "Up", true)]);
+        assert_eq!(keys(&seen, &shown, 1, now)[5], (b'f', "Map  ", true));
+        assert_eq!(keys(&seen, &shown, 1, now)[9..], [(b'j', "Down", false), (b'k', "Up", true)]);
         // The help fits a picture of 80 characters, and scrolls on a shorter one.
         assert!(HELP.iter().all(|entry| LABEL + entry.2.chars().count() <= 80 && entry.0.chars().count() < LABEL));
         let (lines, last) = help(0, 80, 40, false);

@@ -397,12 +397,15 @@ test_rescan() {
 
 # A speed named in /run/dimmscrub.speed ends a window's wait for the machine to be idle (fast),
 # and the holds (veryfast), and takes the pace off (speedrun). It lasts until the pass ends.
+# ] in `dimmscrub watch` sets the next higher speed.
 test_speed() {
+    local picture
     # At the normal speed, the first window waits a minute to see whether the VM is idle, and a
     # pass of about 100 windows that each hold two patterns for 30 s takes well over an hour.
     start_dimmscrub '--hold 30 --within 24'
     await_step AwaitingIdle 10
-    guest 'echo fast > /run/dimmscrub.speed'
+    picture=$(guest "(sleep 2; printf ']'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null")
+    [[ $picture == *' Faster'*'Speed'*'fast: skips the wait for idle'* ]] || fail "] in watch didn't set the speed to fast: $picture"
     await_log 'speed is now fast \(skips the wait for idle\), until the pass ends' 5
     await_step Holding 10
     guest 'echo veryfast > /run/dimmscrub.speed'

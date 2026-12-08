@@ -40,7 +40,7 @@ A window also waits while memory is short, even past the pass's deadline. dimmsc
 
 dimmscrub claims, writes and compares a window at 512 MiB/s (its *pace*), so that other programs keep nearly all of the memory bandwidth; a 512 MiB window takes about 5 s of this on top of its holds. It runs at nice level 19, and sets its [`oom_score_adj`](https://docs.kernel.org/filesystems/proc.html#proc-pid-oom-adj-proc-pid-oom-score-adj-adjust-the-oom-killer-score) to 1000, so that the kernel prefers to kill dimmscrub when memory runs out.
 
-Root can make the pass that is in progress go faster, by naming a *speed* in `/run/dimmscrub.speed`, as `echo veryfast > /run/dimmscrub.speed` does. Each speed skips what the one before it skips, and something more:
+Root can make the pass that is in progress go faster, by naming a *speed* in `/run/dimmscrub.speed`, as `echo veryfast > /run/dimmscrub.speed` does, and as `[` and `]` in `dimmscrub watch` do. Each speed skips what the one before it skips, and something more:
 
 | Speed | What dimmscrub skips |
 |---|---|
@@ -99,7 +99,7 @@ dimmscrub exits with status 1 when a check at start fails (for example, on a ker
     sudo dimmscrub watch      # what the running dimmscrub is doing, drawn anew every second; q quits
     sudo dimmscrub status     # the same picture, printed once
 
-Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color. The last line of `dimmscrub watch` lists its keys, and dims those that do nothing at the moment. While dimmscrub rests between passes, `r` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does. `<` and `>` go to an earlier or a later pass of those that dimmscrub keeps a record of; the map and the facts about the pass then tell what that pass did, and "Scanner" still tells what dimmscrub is doing. `l` goes back to the pass that dimmscrub is at. `f` lists the addresses of the pass's flips (dimmscrub keeps the latest 256 of a pass) in place of the map and of the facts about the pass, and `?` explains the picture; `j` and `k` scroll both, and `f` or `?` again goes back.
+Both need root, because the map is made of physical frame numbers, which the kernel shows only to root. On a terminal, the picture is in color. The last line of `dimmscrub watch` lists its keys, as many as fit (all of them from 95 columns), and dims those that do nothing at the moment. While dimmscrub rests between passes, `r` makes it start the next pass at once, as `touch /run/dimmscrub.rescan` does. `]` sets the next higher [speed](#when-it-scans) and `[` the next lower one, until the pass ends. `<` and `>` go to an earlier or a later pass of those that dimmscrub keeps a record of; the map and the facts about the pass then tell what that pass did, and "Scanner" still tells what dimmscrub is doing. `l` goes back to the pass that dimmscrub is at. `f` lists the addresses of the pass's flips (dimmscrub keeps the latest 256 of a pass) in place of the map and of the facts about the pass, and `?` explains the picture; `j` and `k` scroll both, and `f` or `?` again goes back.
 
 The facts above the map:
 
@@ -109,6 +109,7 @@ The facts above the map:
 | Scanner | what dimmscrub is doing now, and for how much longer (at most, while it waits for the machine to be idle); "Not running" after it was killed |
 | Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy` |
 | Next | while dimmscrub rests: when the next pass starts |
+| Speed | while the speed is above `normal`: its name, and what dimmscrub skips at it |
 | Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew, and "since restart" is then in the address's place |
 | Tested | how much of the machine's RAM the pass has tested, and how fast |
 | Started, Ends or Ended, Deadline | "Ends" guesses from the pass's pace so far; "Deadline" is there if the pass has one (`--within`) |
