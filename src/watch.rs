@@ -744,30 +744,29 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
         lines.truncate(height.max(1));
         return lines;
     }
-    // On a short picture, the map keeps a row: the blank lines either side of the map go before
-    // the map has under 4 rows, then the legend, and then the facts, from the last one.
+    // On a short picture, the map keeps a row: the legend is left out where it would leave the map
+    // room for under 4 rows, and then the facts, from the last one.
     lines.truncate(height.saturating_sub(1));
     // As many lines as the legend can take: with a size as long as a cell's can be.
     let mut below = legend(width, terminal, "1023.0 GiB").len();
-    let mut blanks = 2;
-    if height < lines.len() + blanks + below + 4 {
-        blanks = 0;
-    }
     if height < lines.len() + below + 4 {
         below = 0;
     }
-    let (rows, cell_frames) = map(seen, width, height.saturating_sub(lines.len() + blanks + below).max(1), terminal);
-    let blank = || Row::new(width, terminal).finish();
-    if blanks > 0 {
-        lines.push(blank());
-    }
-    lines.extend(rows);
-    if blanks > 0 {
-        lines.push(blank());
-    }
+    let (rows, cell_frames) = map(seen, width, height.saturating_sub(lines.len() + below).max(1), terminal);
+    let mut under = Vec::new();
     if below > 0 {
-        lines.extend(legend(width, terminal, &size(cell_frames * PAGE as u64)));
+        under = legend(width, terminal, &size(cell_frames * PAGE as u64));
     }
+    // A blank line above the map and another between the map and the legend, only in rows that
+    // the map and the legend leave unused, so that the blank lines never make the cells larger.
+    let mut blank = None;
+    if !under.is_empty() && lines.len() + 1 + rows.len() + 1 + under.len() <= height {
+        blank = Some(Row::new(width, terminal).finish());
+    }
+    lines.extend(blank.clone());
+    lines.extend(rows);
+    lines.extend(blank);
+    lines.extend(under);
     lines
 }
 
@@ -1477,21 +1476,29 @@ mod tests {
             lines.iter().map(|line| line.trim_start().chars().take_while(|character| *character != ' ').collect()).collect()
         };
         assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
-        assert_eq!(draw(&seen, 80, 24, true, now)[5], "\x1b[K", "a blank line on a terminal clears what was there");
+        let lines = draw(&seen, 80, 24, true, now);
+        assert_eq!([lines[5].as_str(), lines[7].as_str()], ["\x1b[K"; 2], "on a terminal, a blank line clears what was there");
         // A second fact that doesn't fit beside the first one follows the first ones.
         assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Started", "Ends", "", "0x0", "", "Tested", "Window"]);
         // So does one that doesn't fit beside a long first fact.
         seen.status.as_mut().unwrap().load = Some(crate::Load { idle: true, text: "idle  DRAM 123456 < 2000000 MB/s".to_string() });
         assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Machine", "", "0x0", "", "Tested", "Window"]);
         seen.status.as_mut().unwrap().load = None;
-        // The blank lines either side of the map go before the map has under 4 rows; then the
-        // legend; then the facts, from the last one.
-        assert_eq!(starts(&seen, 80, 13), ["Flips", "Scanner", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
-        assert_eq!(starts(&seen, 80, 12), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
-        assert_eq!(starts(&seen, 80, 11), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
+        // The legend is left out where it would leave the map room for under 4 rows, and the blank
+        // lines with it; then the facts, from the last one.
+        assert_eq!(starts(&seen, 80, 11), ["Flips", "Scanner", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
         assert_eq!(starts(&seen, 80, 10), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0"]);
         assert_eq!(starts(&seen, 80, 3), ["Flips", "Scanner", "0x0"]);
         assert_eq!(starts(&seen, 80, 0), ["0x0"]);
+        // The blank lines take only rows that the map and the legend leave unused: 64 blocks of 8
+        // frames fill 8 rows of 64 cells of a frame each, between 5 lines of facts and 2 of legend.
+        seen.blocks = (0..64).collect();
+        for (height, blanks) in [(16, false), (17, true)] {
+            let lines = draw(&seen, 80, height, false, now);
+            assert_eq!(lines.iter().filter(|line| line.trim_start().starts_with("0x")).count(), 8, "{lines:?}");
+            assert_eq!(lines[5].is_empty(), blanks, "{lines:?}");
+            assert!(lines[lines.len() - 2].ends_with("  4 KiB/cell"), "{lines:?}");
+        }
         // Without a pass, there isn't a map.
         seen.status = None;
         assert_eq!(draw(&seen, 80, 24, false, now).len(), 2);
