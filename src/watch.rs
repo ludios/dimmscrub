@@ -793,13 +793,12 @@ fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: 
 }
 
 /// What `help` tells: each label, its style, and what it means.
-const HELP: [(&str, &str, &str); 26] = [
+const HELP: [(&str, &str, &str); 25] = [
     ("Flips",   BOLD,  "wrong values that the pass read back; at the right, other passes' flips"),
     ("Scanner", BOLD,  "what dimmscrub does now: it claims a window of RAM, writes pattern 1,"),
     ("",        PLAIN, "holds it, compares it, does the same with pattern 2, and releases"),
     ("Machine", BOLD,  "the machine's load, as last measured in a hold or a wait, and its limit"),
     ("Next",    BOLD,  "when the next pass starts"),
-    ("Speed",   BOLD,  "what the scanner skips until the pass ends; [ and ] set it"),
     ("Pass",    BOLD,  "the pass drawn, and its window, as counted since a restart, if any"),
     ("Tested",  BOLD,  "RAM that the pass has tested, of the RAM that the machine has now"),
     ("Ends",    BOLD,  "a guess from the pass's pace so far"),
@@ -816,7 +815,7 @@ const HELP: [(&str, &str, &str); 26] = [
     ("< >",     BOLD,  "an earlier or a later pass, from its record"),
     ("l",       BOLD,  "the pass that dimmscrub is at"),
     ("r",       BOLD,  "start the next pass now, while dimmscrub rests"),
-    ("[ ]",     BOLD,  "a slower or a faster scan until the pass ends: fast skips the wait"),
+    ("[ ]",     BOLD,  "a lower or a higher speed until the pass ends: fast skips the wait"),
     ("",        PLAIN, "for idle; veryfast, the holds as well; speedrun, the pacing as well"),
     ("j k",     BOLD,  "scroll down or up"),
     ("q",       BOLD,  "quit"),
@@ -964,26 +963,27 @@ struct Shown {
     offset: usize,
 }
 
-/// The keys of `watch` under what it shows of `seen` at time `now` (`shown`): each key, the word
-/// for what it does, and whether it does that now. r does while the scanner rests until a time
-/// that is still to come, and hasn't been asked already (`Seen::asked`); [ and ], while the
-/// scanner runs and there is a lower or a higher speed; < and >, while there is a pass to go to
-/// (see `Seen::earlier` and `Seen::later`); j, before line `last` of what scrolls.
-fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<(u8, &'static str, bool)> {
+/// An entry of the bar of keys: a key, or a pair of keys, each with whether it does something
+/// now; and the word for what they do.
+type Entry = (Vec<(u8, bool)>, &'static str);
+
+/// The bar of keys of `watch` under what it shows of `seen` at time `now` (`shown`). r does
+/// something while the scanner rests until a time that is still to come, and hasn't been asked
+/// already (`Seen::asked`); [ and ], while the scanner runs and there is a lower or a higher
+/// speed; < and >, while there is a pass to go to (see `Seen::earlier` and `Seen::later`); j,
+/// before line `last` of what scrolls.
+fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<Entry> {
     vec![
-        (b'q', "Quit", true),
+        (vec![(b'q', true)], "Quit"),
         // Before the others, so that a narrow terminal cuts them off rather than this.
-        (b'r', "Rescan", seen.rest(now).is_some() && !seen.asked),
-        (b'[', "Slower", seen.raised().is_some()),
-        (b']', "Faster", seen.running && seen.speed < Speed::Speedrun),
-        (b'?', if shown.help { "Back" } else { "Help" }, true),
+        (vec![(b'r', seen.rest(now).is_some() && !seen.asked)], "Rescan"),
+        (vec![(b'[', seen.raised().is_some()), (b']', seen.running && seen.speed < Speed::Speedrun)], "Speed"),
+        (vec![(b'?', true)], if shown.help { "Back" } else { "Help" }),
         // As long as "Flips", so that the keys after it keep their places.
-        (b'f', if shown.flips { "Map  " } else { "Flips" }, true),
-        (b'<', "Earlier", seen.earlier(shown.pass).is_some()),
-        (b'>', "Later", shown.pass.is_some()),
-        (b'l', "Live", shown.pass.is_some()),
-        (b'j', "Down", shown.offset < last),
-        (b'k', "Up", shown.offset > 0),
+        (vec![(b'f', true)], if shown.flips { "Map  " } else { "Flips" }),
+        (vec![(b'<', seen.earlier(shown.pass).is_some()), (b'>', shown.pass.is_some())], "Pass"),
+        (vec![(b'l', shown.pass.is_some())], "Live"),
+        (vec![(b'j', shown.offset < last), (b'k', shown.offset > 0)], "Scroll"),
     ]
 }
 
@@ -1024,19 +1024,23 @@ pub fn watch() -> io::Result<()> {
         shown.offset = shown.offset.min(last);
         // The keys are on the terminal's last line.
         lines.resize_with(height - 1, || Row::new(width, true).finish());
-        let keys = keys(&seen, &shown, last, now);
+        let bar = keys(&seen, &shown, last, now);
         let mut line = Row::new(width, true);
-        for &(key, word, works) in &keys {
-            // A key whose word doesn't fit is left out, with the keys after it.
-            if line.room < 2 + word.len() {
+        for (keys, word) in &bar {
+            // An entry that doesn't fit is left out, with those after it.
+            if line.room < 2 * keys.len() + word.len() {
                 break;
             }
-            // A key that does nothing now keeps its place.
-            line.put(if works { REVERSE } else { DIM }, char::from(key).encode_utf8(&mut [0; 4]));
-            line.put(if works { PLAIN } else { DIM }, &format!(" {word}  "));
+            for &(key, works) in keys {
+                // A key that does nothing now keeps its place.
+                line.put(if works { REVERSE } else { DIM }, char::from(key).encode_utf8(&mut [0; 4]));
+                line.put(PLAIN, " ");
+            }
+            let works = keys.iter().any(|&(_, works)| works);
+            line.put(if works { PLAIN } else { DIM }, &format!("{word}  "));
         }
         lines.push(line.finish());
-        let may_ask = keys.iter().any(|&(key, _, works)| key == b'r' && works);
+        let may_ask = bar.iter().any(|(keys, _)| keys.contains(&(b'r', true)));
         // Between the two ?2026 sequences, a terminal that knows them doesn't show a picture
         // that is half drawn. The lines fill the terminal, and each clears the rest of its own.
         let picture = format!("\x1b[?2026h\x1b[H{}\x1b[?2026l", lines.join("\r\n"));
@@ -1142,7 +1146,7 @@ mod tests {
     /// The keys that do something under the picture of `seen` at time `now`.
     fn offered(seen: &Seen, now: SystemTime) -> String {
         let shown = Shown { pass: seen.record.as_ref().map(|record| record.status.pass), ..Shown::default() };
-        keys(seen, &shown, 0, now).iter().filter(|key| key.2).map(|key| char::from(key.0)).collect()
+        keys(seen, &shown, 0, now).iter().flat_map(|(keys, _)| keys).filter(|key| key.1).map(|key| char::from(key.0)).collect()
     }
 
     #[test]
@@ -1479,8 +1483,8 @@ mod tests {
         let (lines, _) = flip_list(&seen, 9, 80, 7, false, now);
         assert_eq!(lines[3..5], ["0x7000          0x6000          0x5000          0x4000          0x3000", "0x2000          0x1000"]);
         let shown = Shown { flips: true, offset: 1, ..Shown::default() };
-        assert_eq!(keys(&seen, &shown, 1, now)[5], (b'f', "Map  ", true));
-        assert_eq!(keys(&seen, &shown, 1, now)[9..], [(b'j', "Down", false), (b'k', "Up", true)]);
+        assert_eq!(keys(&seen, &shown, 1, now)[4], (vec![(b'f', true)], "Map  "));
+        assert_eq!(keys(&seen, &shown, 1, now)[7], (vec![(b'j', false), (b'k', true)], "Scroll"));
         // The help fits a picture of 80 characters, and scrolls on a shorter one.
         assert!(HELP.iter().all(|entry| LABEL + entry.2.chars().count() <= 80 && entry.0.chars().count() < LABEL));
         let (lines, last) = help(0, 80, 40, false);

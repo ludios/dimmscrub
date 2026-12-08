@@ -407,7 +407,7 @@ test_speed() {
     start_dimmscrub '--hold 30 --within 24'
     await_step AwaitingIdle 10
     picture=$(guest "(sleep 2; printf ']\033[A\033[B'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; cat /run/dimmscrub.speed")
-    [[ $picture == *' Faster'*'Speed'*'fast: skips the wait for idle'*fast ]] || fail "] and two arrow keys in watch didn't leave the speed at fast: $picture"
+    [[ $picture == *' Speed  '*'Speed    '*'fast: skips the wait for idle'*fast ]] || fail "] and two arrow keys in watch didn't leave the speed at fast: $picture"
     await_log 'speed is now fast \(skips the wait for idle\), until the pass ends' 5
     await_step Holding 10
     guest 'echo veryfast > /run/dimmscrub.speed'
