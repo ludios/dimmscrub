@@ -1321,19 +1321,25 @@ fn retire_bad_pages(window: &Window, bad_pages: &BadPages) {
 }
 
 /// Wait `config.hold`, or only until the speed is one that skips the holds, and watch how busy
-/// the machine is meanwhile. Returns None if the wait was cut short by a stop request or by a
-/// shortage of available memory, otherwise how busy the machine was. Memory pressure alone
-/// doesn't cut the wait short: stalls such as those of swap-ins go on whether or not the window
-/// is freed.
+/// the machine is meanwhile. Returns None if we were asked to stop, or available memory was
+/// short, by the wait's end (even of a wait that took no time), which cuts the wait short;
+/// otherwise how busy the machine was. Memory pressure alone doesn't cut the wait short: stalls
+/// such as those of swap-ins go on whether or not the window is freed.
 fn hold(config: &Config) -> Option<Load> {
     let activity = Activity::now();
     let end = Instant::now() + config.hold;
-    while Instant::now() < end && Speed::look() < Speed::VeryFast {
-        if !pause(end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1))) || !memory_to_spare(0) {
+    loop {
+        let mut left = end.saturating_duration_since(Instant::now());
+        if Speed::look() >= Speed::VeryFast {
+            left = Duration::ZERO;
+        }
+        if !pause(left.min(Duration::from_secs(1))) || !memory_to_spare(0) {
             return None;
         }
+        if left.is_zero() {
+            return Some(activity.load_since(config));
+        }
     }
-    Some(activity.load_since(config))
 }
 
 /// How the waits of a scan went; there is one after each pattern is written.
