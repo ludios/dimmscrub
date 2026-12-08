@@ -111,12 +111,8 @@ fn fact(label: &str, style: &'static str, value: String) -> Vec<Piece> {
 }
 
 /// The fact that `label` is at the time that `clock` tells, with how far off that is, or what
-/// came of it (`off`, drawn in `style`; may be empty). A `clock` that starts with "~" is a guess;
-/// the others get a space in its place, so that the times of adjacent facts line up.
-fn timed(label: &str, mut clock: String, style: &'static str, off: String) -> Vec<Piece> {
-    if !clock.starts_with('~') {
-        clock.insert(0, ' ');
-    }
+/// came of it (`off`, drawn in `style`; may be empty).
+fn timed(label: &str, clock: String, style: &'static str, off: String) -> Vec<Piece> {
     if off.is_empty() {
         return fact(label, PLAIN, clock);
     }
@@ -664,7 +660,12 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
         } else if seen.live() && !halted && status.visited > 0 {
             // A guess from the pass's pace so far.
             let left = counted.mul_f64(status.windows.saturating_sub(status.visited) as f64 / status.visited as f64);
-            times.push(timed("Ends", format!("~{}", clock(now + left)), PLAIN, format!("in {}", span(left))));
+            let mut ends = timed("Ends", clock(now + left), PLAIN, format!("in {}", span(left)));
+            // The "~" that marks a guess takes the space after the label, so that the clock lines
+            // up with the others.
+            ends[0].1.pop();
+            ends.insert(1, (PLAIN, "~".to_string()));
+            times.push(ends);
         }
         if let Some(deadline) = status.deadline {
             let late = |by: Duration| (YELLOW, format!("{} late", span(by)));
@@ -1216,9 +1217,11 @@ mod tests {
         let lines = told(&seen, now);
         assert_eq!(lines[0], "Flips    1  at 0x21008");
         assert_eq!(lines[1], "Scanner  Writing pattern 1  3 s left");
-        // The clocks line up: a space is where the guess has "~".
-        assert!(lines[2].starts_with("Pass 1   window 3/4  0x10000 | Started   ") && lines[2].ends_with("  60 min ago"), "{lines:?}");
-        assert!(lines[3].starts_with("Tested   ██████░░░░░░░░░░░░░░  34% | Ends     ~") && lines[3].ends_with("  in 60 min"), "{lines:?}");
+        // The clocks line up: the "~" of the guess is in the space after its label.
+        let started = clock(now - Duration::from_secs(3600), now);
+        let ends = clock(now + Duration::from_secs(3600), now);
+        assert!(lines[2].starts_with(&format!("Pass 1   window 3/4  0x10000 | Started  {started} ")) && lines[2].ends_with("  60 min ago"), "{lines:?}");
+        assert!(lines[3].starts_with(&format!("Tested   ██████░░░░░░░░░░░░░░  34% | Ends    ~{ends} ")) && lines[3].ends_with("  in 60 min"), "{lines:?}");
         assert_eq!(lines[4], "         44/128 KiB  44 KiB/h");
         // The machine was too busy for the window that waits, which is due in 3 s.
         let status = seen.status.as_mut().unwrap();
@@ -1242,7 +1245,7 @@ mod tests {
         seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(60));
         let lines = told(&seen, now);
         assert_eq!(lines[1], "Scanner  Not running");
-        assert!(lines[3].split("  34% | Deadline  ").nth(1).is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time: {lines:?}");
+        assert!(lines[3].split("  34% | Deadline ").nth(1).is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time: {lines:?}");
         assert_eq!(lines[4], "         44/128 KiB");
         seen.running = true;
         assert!(told(&seen, now)[4].ends_with("  60 s late"));
