@@ -62,7 +62,8 @@ const PASSES_KEPT: u32 = 32;
 /// A viewer makes this file to ask a scanner that rests between passes for its next pass at once.
 const RESCAN_FILE: &str = "/run/dimmscrub.rescan";
 /// A viewer writes the name of a `Speed` here, to set it for the current pass, or for the next one
-/// while the scanner rests; without the file, the speed is Normal.
+/// while the scanner rests, and the scanner does for a boot's first pass; without the file, the
+/// speed is Normal.
 const SPEED_FILE: &str = "/run/dimmscrub.speed";
 const MAX_FLIPS_LOGGED: usize = 32;
 /// The most flips whose addresses `Status` keeps.
@@ -90,7 +91,7 @@ struct Config {
     /// Exit after this many passes over all windows; 0 means never.
     passes: u32,
     /// Start a pass at most this often, except that a boot, or a viewer's request, ends the wait
-    /// for the next one.
+    /// for the next one, and that the pass after a boot's first one follows it at once.
     every: Duration,
     /// Finish each pass this long after its start, scanning while the machine is busy if need be.
     within: Duration,
@@ -188,8 +189,8 @@ fn publish(file: &str, bytes: &[u8]) {
     }
 }
 
-/// Which of its waits a scan skips. A viewer sets the speed through SPEED_FILE, and the scanner
-/// goes back to Normal when the pass ends.
+/// Which of its waits a scan skips. A viewer sets the speed through SPEED_FILE, as the scanner
+/// does for a boot's first pass, and the scanner goes back to Normal when the pass ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Speed {
     /// None of them.
@@ -1895,10 +1896,16 @@ impl Scanner<'_> {
     }
 
     /// Make passes over all windows until stopped or `config.passes` is reached. Passes start
-    /// at least `config.every` apart, except that a boot, or a viewer's request, ends the wait
-    /// for the next one.
+    /// at least `config.every` apart, except that a viewer's request ends the wait for the next
+    /// one, and so does a boot: the first pass of a boot is a new one that starts at once and goes
+    /// at Speedrun, while most of RAM can still be claimed, and the pass after it follows at once,
+    /// because the first one skipped the holds.
     fn run(&mut self) -> io::Result<()> {
         let mut progress = Progress::load(self.progress_file.as_deref());
+        let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
+        // Whether the next pass is the first of this boot. A scanner that doesn't keep its
+        // progress can't tell a boot from a restart.
+        let mut first_of_boot = self.progress_file.is_some() && progress.boot != boot;
         // The number of the latest pass that has a record, and whether that pass goes on.
         let mut number = 0;
         let mut continuing = false;
@@ -1918,7 +1925,7 @@ impl Scanner<'_> {
                     // Viewers see the pass as it was when it ended, until the next one begins.
                     self.status = Status { load: None, records: Some(directory), ..record.status };
                     self.coverage = record.tested;
-                } else if progress.next > 0 {
+                } else if progress.next > 0 && !first_of_boot {
                     continuing = true;
                     // A window that the progress counts as done, and the record lacks (because
                     // its save failed), is scanned again.
@@ -1933,10 +1940,12 @@ impl Scanner<'_> {
                 }
             }
         }
-        // A pass in progress without a record, such as one that a dimmscrub which kept none began,
-        // gives way to a new pass, which starts now, so that its record tells all that it tested.
+        // A pass in progress that a boot interrupted gives way to the boot's first pass. One
+        // without a record, such as one that a dimmscrub which kept none began, gives way to a new
+        // pass, which starts now, so that its record tells all that it tested.
         if progress.next > 0 && !continuing {
-            log(INFO, "starting a new pass, as the pass in progress doesn't have a record");
+            let why = if first_of_boot { "the machine has booted since the pass in progress began" } else { "the pass in progress doesn't have a record" };
+            log(INFO, &format!("starting a new pass, as {why}"));
             progress.next = 0;
             progress.started = SystemTime::now();
         }
@@ -1944,12 +1953,10 @@ impl Scanner<'_> {
         if !continuing {
             Speed::reset();
         }
-        let boot = read_trimmed("/proc/sys/kernel/random/boot_id")?;
         let now = SystemTime::now();
-        // A pass in progress goes on at once. The next pass starts at once if the machine has
-        // booted since the last save, and otherwise within `config.every`, even if the clock has
-        // been set back.
-        let max_rest = if progress.next > 0 || progress.boot != boot { Duration::ZERO } else { self.config.every };
+        // A pass in progress goes on at once, and a boot's first pass starts at once. Any other
+        // pass starts within `config.every`, even if the clock has been set back.
+        let max_rest = if progress.next > 0 || first_of_boot { Duration::ZERO } else { self.config.every };
         progress.started = progress.started.min(now + max_rest);
         progress.boot = boot;
         // A deadline that went by while dimmscrub wasn't running would make all the windows left
@@ -1959,7 +1966,11 @@ impl Scanner<'_> {
             progress.started = now;
         }
         // Saved at once, so that a restart before the first window is done keeps the pass's start.
-        progress.save(self.progress_file.as_deref());
+        // A boot's first pass is saved only with its first window: until then, the progress names
+        // an earlier boot, so that such a restart begins the pass again, at Speedrun.
+        if !first_of_boot {
+            progress.save(self.progress_file.as_deref());
+        }
         if progress.next > 0 {
             log(INFO, &format!("continuing the current pass from {:#x}", progress.next));
         }
@@ -1975,13 +1986,23 @@ impl Scanner<'_> {
             if !continuing {
                 number += 1;
                 self.begin_pass(number, progress.started);
+                if first_of_boot {
+                    log(INFO, &format!("pass {number} is the first since boot, so it goes at speedrun"));
+                    // As a viewer sets a speed, so that viewers show it, and can lower it.
+                    if let Err(error) = Speed::Speedrun.write() {
+                        log(WARNING, &format!("{SPEED_FILE}: not written, so the pass goes at the normal speed: {error}"));
+                    }
+                }
             }
             continuing = false;
             if !self.pass(&mut progress)? {
                 return Ok(());
             }
             passes += 1;
-            progress.started = SystemTime::now().max(progress.started + self.config.every);
+            // A boot's first pass skipped the holds, so the next pass follows it at once.
+            let rest = if first_of_boot { Duration::ZERO } else { self.config.every };
+            first_of_boot = false;
+            progress.started = SystemTime::now().max(progress.started + rest);
             progress.next = 0;
             progress.save(self.progress_file.as_deref());
             if passes == self.config.passes {
