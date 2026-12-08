@@ -94,13 +94,13 @@ The facts above the map:
 
 | Fact | What it tells |
 |------|---------------|
-| Flips | how many wrong values the pass has read back, and the addresses of the latest; at the right, each other kept pass that found flips, as `2 in pass 1` |
-| Scanner | what dimmscrub is doing now, and for how much longer; "Not running" after it was killed |
+| Flips | how many wrong values the pass has read back, and the addresses of the latest; at the right, each other kept pass that found flips, as `2 in pass 1` (the latest passes, where not all fit) |
+| Scanner | what dimmscrub is doing now, and for how much longer (at most, while it waits for the machine to be idle); "Not running" after it was killed |
 | Machine | what dimmscrub measured during its last hold or wait, and the limit below which the machine counts as idle: `idle  0.83 < 3.20 CPUs busy` |
 | Next | while dimmscrub rests: when the next pass starts |
-| Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew |
+| Pass | the pass drawn, and the window that it is at, as `window 211/260` with the window's address; a restart that continues a pass counts the windows anew, and "since restart" is then in the address's place |
 | Tested | how much of the machine's RAM the pass has tested, and how fast |
-| Started, Ends, Deadline | "Ends" guesses from the pass's pace so far; "Deadline" is there if the pass has one (`--within`) |
+| Started, Ends or Ended, Deadline | "Ends" guesses from the pass's pace so far; "Deadline" is there if the pass has one (`--within`) |
 
 The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Each row starts with its address, and every cell stands for the same amount of RAM, which the legend under the map tells. A cell shows the first of these that applies to it:
 

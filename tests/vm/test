@@ -373,7 +373,7 @@ test_status() {
     await_log ': tested [1-9]' 60
     picture=$(guest "$binary status")
     grep -qE '^ +0x[0-9a-f]+ .*█' <<< "$picture" || fail "the map doesn't show the frames that the first window tested: $picture"
-    grep -qE '^Tested +(█|░)+ +[<0-9.]+%' <<< "$picture" && grep -qE '^ +[0-9.]+/[0-9.]+ [MG]iB' <<< "$picture" || fail "status doesn't say how much is tested: $picture"
+    grep -qE '^Tested +(█|░)+ +[<0-9.]+%' <<< "$picture" && grep -qE '^ +[0-9.]+( [KM]iB)?/[0-9.]+ [MG]iB' <<< "$picture" || fail "status doesn't say how much is tested: $picture"
     # script gives watch a terminal, which starts without a size, as one on a serial line may be.
     picture=$(guest "(sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *'Tested'*' Quit'*exit=0 ]] || fail "watch didn't draw the pass, or didn't end when q was pressed: $picture"

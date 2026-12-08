@@ -146,14 +146,14 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// `part` of `whole`, both in bytes, in the unit that suits `whole`, such as "98.0/124.4 GiB".
+/// `part` of `whole`, both in bytes, such as "98.0/124.4 GiB"; where another unit suits `part`,
+/// such as "50 MiB/124.4 GiB", so that a little doesn't read as nothing.
 fn pair(part: u64, whole: u64) -> String {
-    if whole >= 1 << 30 {
-        format!("{:.1}/{:.1} GiB", part as f64 / f64::from(1 << 30), whole as f64 / f64::from(1 << 30))
-    } else if whole >= 1 << 20 {
-        format!("{}/{} MiB", part >> 20, whole >> 20)
-    } else {
-        format!("{}/{} KiB", part >> 10, whole >> 10)
+    let part = size(part);
+    let whole = size(whole);
+    match part.split_once(' ') {
+        Some((number, unit)) if whole.ends_with(unit) => format!("{number}/{whole}"),
+        _ => format!("{part}/{whole}"),
     }
 }
 
@@ -470,6 +470,7 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
 /// all of RAM fit. With a power of two for the columns too, blocks (of the usual sizes) begin and
 /// end in the same columns from row to row. `terminal` says whether the rows go to a terminal.
 fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, u64) {
+    assert!(rows > 0, "a map has a row");
     let columns = 1 << width.saturating_sub(GUTTER).max(1).ilog2();
     let frames = seen.blocks.len() as u64 * seen.block_frames;
     let mut cell_frames = 1;
@@ -507,11 +508,14 @@ fn flips(seen: &Seen, status: &Status, width: usize) -> Vec<Piece> {
         (PLAIN, " ".repeat(LABEL - 5)),
         (if count > 0 { RED } else { PLAIN }, count.to_string()),
     ];
+    let latest: Vec<String> = status.flip_addresses.iter().rev().map(|address| format!("{address:#x}")).collect();
     let room = width.saturating_sub(length(&pieces) + 2);
+    // The other passes leave room for the pass's latest address.
+    let kept = latest.first().map_or(0, |address| "  at ".len() + address.len());
     let mut right = (RED, others.join("   "));
-    while others.len() > 1 && right.1.chars().count() > room {
+    while !others.is_empty() && right.1.chars().count() > room.saturating_sub(kept) {
         others.remove(0);
-        right.1 = format!("… {}", others.join("   "));
+        right.1 = format!("… {}", others.join("   ")).trim_end().to_string();
     }
     // So that a 0 is known to be of every pass that has a record.
     let recorded = seen.passes.iter().filter(|&&number| number != status.pass).count();
@@ -523,8 +527,8 @@ fn flips(seen: &Seen, status: &Status, width: usize) -> Vec<Piece> {
         room += 2;
     }
     let mut addresses = String::new();
-    for address in status.flip_addresses.iter().rev() {
-        let next = format!("{}{address:#x}", if addresses.is_empty() { "  at " } else { " " });
+    for address in latest {
+        let next = format!("{}{address}", if addresses.is_empty() { "  at " } else { " " });
         if next.len() > room {
             break;
         }
@@ -578,7 +582,8 @@ fn facts(seen: &Seen, asked: bool, width: usize, now: SystemTime) -> Vec<[Vec<Pi
     let waiting = matches!(scanner.step, Step::AwaitingIdle | Step::AwaitingMemory);
     if seen.running && scanner.step != Step::Resting {
         if let Some(left) = scanner.until.and_then(ahead) {
-            doing += &format!("  {} left", span(left));
+            // A window that waits for the machine to be idle is scanned as soon as it is.
+            doing += &format!("  {} {}", span(left), if scanner.step == Step::AwaitingIdle { "at most" } else { "left" });
         } else if waiting {
             doing += &format!("  {} so far", ago(scanner.since));
         }
@@ -603,11 +608,13 @@ fn facts(seen: &Seen, asked: bool, width: usize, now: SystemTime) -> Vec<[Vec<Pi
     if status.pass > 0 {
         label = format!("Pass {}", status.pass);
         // The window that the pass is at, as counted since a restart, if one continued the pass.
-        let window = format!("window {}/{}", (status.visited + 1).min(status.windows), status.windows);
+        let window = format!("window {}/{}", status.visited.saturating_add(1), status.windows);
         progress = match (recorded, resting) {
             (true, true)   => "record, ended".to_string(),
             (true, false)  => "record, not finished".to_string(),
             (false, true)  => "ended".to_string(),
+            // A scanner that stops during the rest after a pass says that it stopped, not that it rests.
+            (false, false) if status.visited >= status.windows => format!("visited all {} windows", status.windows),
             (false, false) if status.first > 0 => format!("{window} since restart"),
             (false, false) => format!("{window}  {:#x}", status.next),
         };
@@ -637,14 +644,14 @@ fn facts(seen: &Seen, asked: bool, width: usize, now: SystemTime) -> Vec<[Vec<Pi
         }
         if let Some(deadline) = status.deadline {
             let late = |by: Duration| (YELLOW, format!("{} late", span(by)));
-            // A record of a pass that didn't end doesn't tell what came of its deadline.
+            // What came of the deadline of a pass that has stopped, the scanner's next start tells.
             let mut kept = (PLAIN, String::new());
             if resting {
                 kept = (PLAIN, "met".to_string());
                 if let Ok(by) = status.since.duration_since(deadline) && !by.is_zero() {
                     kept = late(by);
                 }
-            } else if !recorded {
+            } else if seen.live() {
                 kept = match ahead(deadline) {
                     Some(left) => (PLAIN, format!("in {}", span(left))),
                     None => late(now.duration_since(deadline).unwrap_or_default()),
@@ -677,24 +684,24 @@ fn facts(seen: &Seen, asked: bool, width: usize, now: SystemTime) -> Vec<[Vec<Pi
 }
 
 /// The facts about `seen` at time `now` (see `facts`), as lines of at most `width` characters.
-/// From WIDE characters, a line's second fact is beside its first one, if all of it fits; on a
-/// narrower picture, the second facts follow the first ones, on lines of their own. `asked` and
+/// From WIDE characters, a line's second fact is beside its first one, if all of it fits there;
+/// the other second facts follow the first ones, on lines of their own. `asked` and
 /// `terminal` are as `draw`'s.
 fn fact_lines(seen: &Seen, asked: bool, width: usize, terminal: bool, now: SystemTime) -> Vec<String> {
     let mut lines = Vec::new();
-    // On a narrow picture, the second facts.
+    // The second facts that aren't beside their first ones.
     let mut after = Vec::new();
     for [first, second] in facts(seen, asked, width, now) {
         let mut line = Row::new(width, terminal);
         line.put_all(&first);
         let start = SECOND.max(length(&first) + 2);
-        if width < WIDE && !second.is_empty() {
+        if !second.is_empty() && width >= WIDE && start + length(&second) <= width {
+            line.put(PLAIN, &" ".repeat(start - length(&first)));
+            line.put_all(&second);
+        } else if !second.is_empty() {
             let mut own = Row::new(width, terminal);
             own.put_all(&second);
             after.push(own.finish());
-        } else if !second.is_empty() && start + length(&second) <= width {
-            line.put(PLAIN, &" ".repeat(start - length(&first)));
-            line.put_all(&second);
         }
         lines.push(line.finish());
     }
@@ -714,8 +721,8 @@ fn draw(seen: &Seen, asked: bool, width: usize, height: usize, terminal: bool, n
     // On a short picture, the map keeps a row: the legend goes before the map has under 4 rows,
     // and then the facts go, from the last one.
     lines.truncate(height.saturating_sub(1));
-    // As many lines as the legend can take: with the longest size that a cell can have.
-    let mut below = legend(width, terminal, "1023 MiB").len();
+    // As many lines as the legend can take: with a size as long as a cell's can be.
+    let mut below = legend(width, terminal, "1023.0 GiB").len();
     if height < lines.len() + below + 4 {
         below = 0;
     }
@@ -1116,7 +1123,7 @@ mod tests {
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingIdle;
         status.load = Some(crate::Load { idle: false, text: "busy  4.00 ≥ 3.20 CPUs busy".to_string() });
-        assert_eq!(told(&seen, false, now)[1], "Scanner  Waiting for idle  3 s left | Machine  busy  4.00 ≥ 3.20 CPUs busy");
+        assert_eq!(told(&seen, false, now)[1], "Scanner  Waiting for idle  3 s at most | Machine  busy  4.00 ≥ 3.20 CPUs busy");
         assert_eq!(facts(&seen, false, 80, now)[1][1][1].0, YELLOW);
         // A wait for memory doesn't have an end.
         let status = seen.status.as_mut().unwrap();
@@ -1129,13 +1136,15 @@ mod tests {
         seen.status.as_mut().unwrap().first = 4096;
         assert!(told(&seen, false, now)[2].starts_with("Pass 1   window 3/4 since restart | "));
         seen.status.as_mut().unwrap().first = 0;
-        // A scanner that was killed in the middle of a pass.
+        // A scanner that was killed in the middle of a pass, which isn't held against its deadline.
         seen.running = false;
+        seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(60));
         let lines = told(&seen, false, now);
         assert_eq!(lines[1], "Scanner  Not running");
-        assert!(lines[3].ends_with("  34%"), "it doesn't guess an end: {lines:?}");
+        assert!(lines[3].split("  34% | Deadline ").nth(1).is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time: {lines:?}");
         assert_eq!(lines[4], "         44/128 KiB");
         seen.running = true;
+        assert!(told(&seen, false, now)[4].ends_with("  60 s late"));
         // The pass ended 10 min ago, after 50 min, a minute before its deadline, and the next one
         // starts in 2 h.
         let status = seen.status.as_mut().unwrap();
@@ -1156,10 +1165,11 @@ mod tests {
         // A restart continued the pass, and this scanner has tested only one frame since.
         seen.status.as_mut().unwrap().counted_frames = 1;
         assert!(told(&seen, false, now)[4].starts_with("         44/128 KiB  4 KiB/h | "));
-        // The scanner said that it stopped.
+        // The scanner said that it stopped, which it did during the rest.
         seen.running = false;
         seen.status.as_mut().unwrap().step = Step::Stopped;
-        assert!(told(&seen, false, now)[1].starts_with("Scanner  Stopped "));
+        let lines = told(&seen, false, now);
+        assert!(lines[1].starts_with("Scanner  Stopped ") && lines[2].starts_with("Pass 1   visited all 4 windows | "), "{lines:?}");
         // Nothing published, and something that this version can't read.
         seen.status = None;
         assert_eq!(told(&seen, false, now), ["Scanner  Nothing published: /run/dimmscrub.status doesn't exist", "Check    systemctl status dimmscrub"]);
@@ -1192,6 +1202,9 @@ mod tests {
         let lines = told(&seen, false, now);
         assert!(lines[0].starts_with("Flips    1  at 0x2000  ") && lines[0].ends_with("  2 in pass 1   1 in pass 3") && lines[0].chars().count() == 80, "{lines:?}");
         assert_eq!(lines[1], "Scanner  Pass 3  Writing pattern 1");
+        // The other passes leave room for the latest address.
+        let narrow: String = facts(&seen, false, 34, now)[0][0].iter().map(|piece| piece.1.as_str()).collect();
+        assert_eq!(narrow, "Flips    1  at 0x2000            …");
         assert!(lines[2].starts_with("Pass 2   record, ended | Started  "), "{lines:?}");
         assert!(lines[3].starts_with("Tested   ███████░░░░░░░░░░░░░  37% | Ended    ") && lines[3].ends_with("  took 2.0 h"), "{lines:?}");
         assert_eq!(lines[4], "         48/128 KiB");
@@ -1219,7 +1232,7 @@ mod tests {
         seen.flipped.pop();
         // Where not every pass with flips fits, the earliest are left out.
         assert_eq!(facts(&seen, false, 30, now)[0][0].last().unwrap().1, "… 1 in pass 2");
-        // No pass with a record found a flip.
+        // The passes with records didn't find a flip.
         seen.flipped.clear();
         assert!(told(&seen, false, now)[0].ends_with("  0 in 2 other recorded passes"));
         assert_eq!(facts(&seen, false, 80, now)[0][0][0], (BOLD, "Flips".to_string()));
@@ -1275,7 +1288,7 @@ mod tests {
             assert_eq!(span(Duration::from_secs(seconds)), text);
         }
         assert_eq!([size(4096), size(32 << 20), size(3 << 29)], ["4 KiB", "32 MiB", "1.5 GiB"]);
-        assert_eq!([pair(4096, 8192), pair(4096, 32 << 20), pair(3 << 29, 5 << 30)], ["4/8 KiB", "0/32 MiB", "1.5/5.0 GiB"]);
+        assert_eq!([pair(4096, 8192), pair(4096, 32 << 20), pair(3 << 29, 5 << 30)], ["4/8 KiB", "4 KiB/32 MiB", "1.5/5.0 GiB"]);
         assert_eq!([share(0, 100), share(339, 61945), share(1, 100_000), share(1, 1000), share(99, 1000), share(1, 10), share(999, 1000)], ["0%", "0.5%", "<0.1%", "0.1%", "9.9%", "10%", "99%"]);
     }
 
@@ -1300,19 +1313,23 @@ mod tests {
         let mut seen = seen();
         let now = SystemTime::now();
         seen.status.as_mut().unwrap().started = now - Duration::from_secs(60);
-        let starts = |width: usize, height: usize| -> Vec<String> {
-            let lines = draw(&seen, false, width, height, false, now);
+        let starts = |seen: &Seen, width: usize, height: usize| -> Vec<String> {
+            let lines = draw(seen, false, width, height, false, now);
             assert!(lines.len() <= height.max(1) && lines.iter().all(|line| line.chars().count() <= width), "{lines:?}");
             lines.iter().map(|line| line.trim_start().chars().take_while(|character| *character != ' ').collect()).collect()
         };
-        assert_eq!(starts(80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
         // A second fact that doesn't fit beside the first one follows the first ones.
-        assert_eq!(starts(79, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Started", "Ends", "0x0", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Started", "Ends", "0x0", "Tested", "Window"]);
+        // So does one that doesn't fit beside a long first fact.
+        seen.status.as_mut().unwrap().load = Some(crate::Load { idle: true, text: "idle  DRAM 123456 < 2000000 MB/s".to_string() });
+        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Machine", "0x0", "Tested", "Window"]);
+        seen.status.as_mut().unwrap().load = None;
         // The legend goes before the map has under 4 rows; then the facts go, from the last one.
-        assert_eq!(starts(80, 11), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
-        assert_eq!(starts(80, 10), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0"]);
-        assert_eq!(starts(80, 3), ["Flips", "Scanner", "0x0"]);
-        assert_eq!(starts(80, 0), ["0x0"]);
+        assert_eq!(starts(&seen, 80, 11), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 10), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0"]);
+        assert_eq!(starts(&seen, 80, 3), ["Flips", "Scanner", "0x0"]);
+        assert_eq!(starts(&seen, 80, 0), ["0x0"]);
         // Without a pass, there isn't a map.
         seen.status = None;
         assert_eq!(draw(&seen, false, 80, 24, false, now).len(), 2);
