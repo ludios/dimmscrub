@@ -421,16 +421,15 @@ test_speed() {
     # Logged before the pass's line.
     await_log 'speed is now normal' 5
     guest '! test -e /run/dimmscrub.speed' || fail "the scanner left the speed in place after the pass"
-    # The next pass is at the normal speed again. At fast, its first window isn't done before
-    # the stop, so the restart doesn't continue the pass.
+    # The next pass is at the normal speed again.
     await_step AwaitingIdle 10
-    guest 'echo fast > /run/dimmscrub.speed'
+    guest 'echo speedrun > /run/dimmscrub.speed'
     stop_dimmscrub > /dev/null
     guest 'test -e /run/dimmscrub.speed' || fail "a scanner that stopped during a pass deleted the pass's speed"
     start_dimmscrub '--hold 30 --within 24'
     await_step AwaitingIdle 10
     guest '! test -e /run/dimmscrub.speed' || fail "a scanner that began a new pass kept the speed of an earlier scanner's pass"
-    await_log '/run/dimmscrub.speed: deleted without going at fast' 5
+    await_log '/run/dimmscrub.speed: deleted the speed speedrun, which this scanner' 5
     stop_dimmscrub > /dev/null
 }
 
