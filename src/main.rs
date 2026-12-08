@@ -220,14 +220,14 @@ impl Speed {
         }
     }
 
-    /// The speed called `name`; Normal if `name` isn't a speed's name.
-    fn named(name: &str) -> Speed {
-        Speed::ALL.into_iter().find(|speed| speed.name() == name).unwrap_or(Speed::Normal)
+    /// The speed called `name`; None if `name` isn't a speed's name.
+    fn named(name: &str) -> Option<Speed> {
+        Speed::ALL.into_iter().find(|speed| speed.name() == name)
     }
 
     /// The speed that SPEED_FILE names; Normal if the file isn't there, or doesn't name a speed.
     fn read() -> Speed {
-        Speed::named(fs::read_to_string(SPEED_FILE).unwrap_or_default().trim())
+        Speed::named(fs::read_to_string(SPEED_FILE).unwrap_or_default().trim()).unwrap_or(Speed::Normal)
     }
 
     /// Name this speed in SPEED_FILE, for the scanner to go at (see `look`), all at once, so that
@@ -662,7 +662,8 @@ impl Status {
     }
 
     /// The contents of STATUS_FILE: a line for each field, as its name, a space, and its value.
-    /// Times are in seconds since 1970. A field that is None, or empty, doesn't get a line.
+    /// Times are in seconds since 1970. A field that is None, or empty, doesn't get a line, and
+    /// neither does `fastest` while it is Normal.
     fn to_text(&self) -> String {
         let seconds = |time: SystemTime| format!("{:.3}", time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
         let mut fields = vec![
@@ -716,7 +717,7 @@ impl Status {
         }
         let mut fastest = Speed::Normal;
         if let Some(name) = fields.get("fastest") {
-            fastest = Speed::ALL.into_iter().find(|speed| speed.name() == *name)?;
+            fastest = Speed::named(name)?;
         }
         let mut flip_addresses = Vec::new();
         for address in fields.get("flip_addresses").unwrap_or(&"").split_whitespace() {
@@ -1400,7 +1401,7 @@ fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &
         }
         status.begin(Step::Holding, ends(config.hold, Speed::VeryFast));
         let held = hold(config);
-        // A hold may have found a higher speed, which the comparison and the next fill go at.
+        // The speed as the hold left it: a higher one, if one was set meanwhile.
         status.fastest = status.fastest.max(Speed::current());
         if held.is_some() {
             status.load = held.clone();
@@ -1800,7 +1801,7 @@ impl Scanner<'_> {
                 if !self.wait_for_turn(address, due(previous, deadline, windows.len() - scanned)) {
                     return Ok(false);
                 }
-                // The speed that ended the wait, and that the window is claimed and filled at.
+                // The speed that the wait ended at, which the window's scan begins at.
                 self.status.fastest = self.status.fastest.max(Speed::current());
                 let result = self.scan_window(address);
                 // A stop request ends a window's claiming early, so a window scanned while we are
@@ -2394,11 +2395,11 @@ mod tests {
         assert_eq!(names, ["normal", "fast", "veryfast", "speedrun"]);
         for (place, speed) in Speed::ALL.into_iter().enumerate() {
             assert_eq!(speed as usize, place, "`Speed::current` finds a speed by its place");
-            assert_eq!(Speed::named(&speed.name()), speed);
+            assert_eq!(Speed::named(&speed.name()), Some(speed));
         }
         assert!(Speed::ALL.is_sorted());
-        assert_eq!(Speed::named(""), Speed::Normal);
-        assert_eq!(Speed::named("Fast"), Speed::Normal);
+        assert_eq!(Speed::named(""), None);
+        assert_eq!(Speed::named("Fast"), None);
         assert_eq!(Speed::ALL.map(|speed| speed.stepped(true)), [Speed::Fast, Speed::VeryFast, Speed::Speedrun, Speed::Speedrun]);
         assert_eq!(Speed::ALL.map(|speed| speed.stepped(false)), [Speed::Normal, Speed::Normal, Speed::Fast, Speed::VeryFast]);
     }
