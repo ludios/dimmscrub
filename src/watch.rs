@@ -740,16 +740,27 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
         lines.truncate(height.max(1));
         return lines;
     }
-    // On a short picture, the map keeps a row: the legend goes before the map has under 4 rows,
-    // and then the facts go, from the last one.
+    // On a short picture, the map keeps a row: the blank lines either side of the map go before
+    // the map has under 4 rows, then the legend, and then the facts, from the last one.
     lines.truncate(height.saturating_sub(1));
     // As many lines as the legend can take: with a size as long as a cell's can be.
     let mut below = legend(width, terminal, "1023.0 GiB").len();
+    let mut blanks = 2;
+    if height < lines.len() + blanks + below + 4 {
+        blanks = 0;
+    }
     if height < lines.len() + below + 4 {
         below = 0;
     }
-    let (rows, cell_frames) = map(seen, width, height.saturating_sub(lines.len() + below).max(1), terminal);
+    let (rows, cell_frames) = map(seen, width, height.saturating_sub(lines.len() + blanks + below).max(1), terminal);
+    let blank = || Row::new(width, terminal).finish();
+    if blanks > 0 {
+        lines.push(blank());
+    }
     lines.extend(rows);
+    if blanks > 0 {
+        lines.push(blank());
+    }
     if below > 0 {
         lines.extend(legend(width, terminal, &size(cell_frames * PAGE as u64)));
     }
@@ -1460,14 +1471,18 @@ mod tests {
             assert!(lines.len() <= height.max(1) && lines.iter().all(|line| line.chars().count() <= width), "{lines:?}");
             lines.iter().map(|line| line.trim_start().chars().take_while(|character| *character != ' ').collect()).collect()
         };
-        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
+        assert_eq!(draw(&seen, 80, 24, true, now)[5], "\x1b[K", "a blank line on a terminal clears what was there");
         // A second fact that doesn't fit beside the first one follows the first ones.
-        assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Started", "Ends", "0x0", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 79, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Started", "Ends", "", "0x0", "", "Tested", "Window"]);
         // So does one that doesn't fit beside a long first fact.
         seen.status.as_mut().unwrap().load = Some(crate::Load { idle: true, text: "idle  DRAM 123456 < 2000000 MB/s".to_string() });
-        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Machine", "0x0", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 24), ["Flips", "Scanner", "Pass", "Tested", "44/128", "Machine", "", "0x0", "", "Tested", "Window"]);
         seen.status.as_mut().unwrap().load = None;
-        // The legend goes before the map has under 4 rows; then the facts go, from the last one.
+        // The blank lines either side of the map go before the map has under 4 rows; then the
+        // legend; then the facts, from the last one.
+        assert_eq!(starts(&seen, 80, 13), ["Flips", "Scanner", "Pass", "Tested", "44/128", "", "0x0", "", "Tested", "Window"]);
+        assert_eq!(starts(&seen, 80, 12), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
         assert_eq!(starts(&seen, 80, 11), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0", "Tested", "Window"]);
         assert_eq!(starts(&seen, 80, 10), ["Flips", "Scanner", "Pass", "Tested", "44/128", "0x0"]);
         assert_eq!(starts(&seen, 80, 3), ["Flips", "Scanner", "0x0"]);
