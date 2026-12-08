@@ -630,9 +630,8 @@ fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
             speed = format!(", sped up to {}", status.fastest.name());
         }
         progress = match (recorded, resting) {
-            (true, true)   => format!("record, ended{speed}"),
+            (_, true)      => format!("ended{speed}"),
             (true, false)  => format!("record, not finished{speed}"),
-            (false, true)  => format!("ended{speed}"),
             // A scanner that stops during the rest after a pass says that it stopped, not that it rests.
             (false, false) if status.visited >= status.windows => format!("visited all {} windows{speed}", status.windows),
             (false, false) if status.first > 0 => format!("{window} since restart{speed}"),
@@ -1311,7 +1310,7 @@ mod tests {
         // The other passes leave room for the latest address.
         let narrow: String = facts(&seen, 34, now)[0][0].iter().map(|piece| piece.1.as_str()).collect();
         assert_eq!(narrow, "Flips    1  at 0x2000            …");
-        assert!(lines[2].starts_with("Pass 2   record, ended | Started  "), "{lines:?}");
+        assert!(lines[2].starts_with("Pass 2   ended | Started  "), "{lines:?}");
         assert!(lines[3].starts_with("Tested   ███████░░░░░░░░░░░░░  37% | Ended    ") && lines[3].ends_with("  took 2.0 h"), "{lines:?}");
         assert_eq!(lines[4], "         48/128 KiB");
         assert_eq!(offered(&seen, now), "q]?f<>l");

@@ -342,7 +342,7 @@ test_progress() {
     grep -qE '^Pass 2 ' <<< "$log" && grep -qE '^ +0x[0-9a-f]+ .*(█|▓|▒)' <<< "$log" || fail "status didn't show pass 2 after a restart: $log"
     [[ $(guest "ls $state/passes | tr '\n' ' '") == '1 2 ' ]] || fail "the state directory doesn't have a record of passes 1 and 2: $(guest "ls -l $state/passes")"
     log=$(guest "(sleep 2; printf '<'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null")
-    [[ $log == *'Pass 1 '*'record, ended'* ]] || fail "< in watch didn't go to pass 1: $log"
+    [[ $log == *'Pass 1 '*'ended'* ]] || fail "< in watch didn't go to pass 1: $log"
     guest "sed -i 's/ [^ ]*\$/ another-boot/' $state/progress"
     log=$(guest "STATE_DIRECTORY=$state timeout 10 $dimmscrub --hold 1 --every 24 2>&1; true")
     next=$(guest "cut -d ' ' -f 2 $state/progress")
