@@ -8,7 +8,7 @@ Decided by the user on 2026-12-06: the state directory keeps a record of each of
 Rejected:
 
 - Keeping flips apart from passes, in a file kept until deleted, with a "since" date: the user first chose it, then chose flips per pass once `<` and `>` were planned.
-- Saving `/run/dimmscrub.tested`'s bitmap in the state directory: one bit per frame up to the highest tested one (up to 4 MiB on a 128 GiB machine), rewritten after each window; runs take a few KiB, or some hundreds where many pageblocks can't be claimed, because claims are of whole pageblocks.
+- Saving `/run/dimmscrub.tested`'s bitmap in the state directory: one bit per frame up to the highest tested one (up to 4 MiB on a 128 GiB machine), rewritten after each window; runs took a few KiB, or some hundreds where many pageblocks couldn't be claimed, because claims were of whole pageblocks. Since 2026-12-08 dimmscrub also claims runs of 8 frames or more inside pageblocks, so that a pass on a fragmented machine has hundreds of thousands of runs (xclank: about 330000, some megabytes of text, rewritten after each window); the bitmap would now be the smaller of the two there. Not changed; the viewer, which reads every record each second, was made to read only the first 64 KiB (`RECORD_STATUS_BYTES`), where the status is.
 - Keeping the record in /run only: a reboot loses it. (When this was rejected, a pass went on after a reboot; since 2026-12-08 it doesn't, but the viewer still shows earlier passes after one.)
 - One file for the record and the progress, which would make them agree by construction: more of a rewrite than reconciling them at start.
 
