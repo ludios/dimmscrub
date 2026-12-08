@@ -1386,7 +1386,8 @@ struct Scanned {
 /// If `inject`, one bit of the window's middle word is flipped after the first pattern is
 /// written, as a failing cell would. `status` is told each
 /// step, the flips with the addresses of the reported ones, and how busy the machine was during
-/// each wait that wasn't cut short.
+/// each wait that wasn't cut short; after a wait that ends at a speed which skips the holds, it
+/// is left without a load.
 /// Returns what the scan found. A wait that is cut short ends the scan after that pattern's
 /// comparison, so the second pattern may not run.
 fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
@@ -1408,10 +1409,11 @@ fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &
         let held = hold(config);
         // The speed as the hold left it: a higher one, if one was set meanwhile.
         status.fastest = status.fastest.max(Speed::current());
-        if held.is_some() {
-            // Viewers aren't told a load at a speed that skips the holds: a skipped hold had too
-            // little time to measure in.
-            status.load = held.clone().filter(|_| Speed::current() < Speed::VeryFast);
+        if Speed::current() >= Speed::VeryFast {
+            // A skipped hold had too little time to measure in, and an earlier load is old.
+            status.load = None;
+        } else if held.is_some() {
+            status.load = held.clone();
         }
         status.begin(Step::Comparing, ends(paced, Speed::Speedrun));
         // A wait that was cut short may still have been long enough for a word to flip.
