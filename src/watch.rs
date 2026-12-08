@@ -515,7 +515,8 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
 }
 
 /// The map of `seen`: `rows` rows at most, of at most `width` characters, each after the address
-/// that it starts at; and how many frames each cell stands for: as few (a power of two) as lets
+/// that it starts at, in as many hex digits as the last row's address has; and how many frames
+/// each cell stands for: as few (a power of two) as lets
 /// all of RAM fit. With a power of two for the columns too, blocks (of the usual sizes) begin and
 /// end in the same columns from row to row. `terminal` says whether the rows go to a terminal.
 fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, u64) {
@@ -526,13 +527,17 @@ fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, 
     while frames.div_ceil(cell_frames) > (columns * rows) as u64 {
         cell_frames *= 2;
     }
-    let mut lines = Vec::new();
     let row_frames = columns as u64 * cell_frames;
-    for start in (0..frames).step_by(row_frames as usize) {
+    let starts: Vec<u64> = (0..frames).step_by(row_frames as usize).collect();
+    // The address of the row that starts at frame `start` of the blocks.
+    let address = |start: u64| (seen.blocks[(start / seen.block_frames) as usize] * seen.block_frames + start % seen.block_frames) * PAGE as u64;
+    // The blocks are in address order, so the last row has the most digits.
+    let digits = starts.last().map_or(1, |&start| format!("{:x}", address(start)).len());
+    let mut lines = Vec::new();
+    for start in starts {
         let mut line = Row::new(width, terminal);
-        let block = seen.blocks[(start / seen.block_frames) as usize];
-        let address = (block * seen.block_frames + start % seen.block_frames) * PAGE as u64;
-        line.put(DIM, &format!("{address:>#13x} "));
+        let label = format!("{:#0width$x}", address(start), width = 2 + digits);
+        line.put(DIM, &format!("{label:>13} "));
         for cell in (start..frames.min(start + row_frames)).step_by(cell_frames as usize) {
             let (character, style) = look(seen, cell..frames.min(cell + cell_frames));
             line.put(style, character.encode_utf8(&mut [0; 4]));
@@ -1235,6 +1240,9 @@ mod tests {
     fn each_cell_shows_what_became_of_its_frames() {
         let mut seen = seen();
         assert_eq!(map(&seen, 8, 4), "████████|█Wxxxxxx|WWW:::::|█B░░░░░░");
+        // Each address has as many digits as the last one.
+        let addresses: Vec<String> = super::map(&seen, GUTTER + 8, 4, false).0.iter().map(|line| line.chars().take(GUTTER).collect()).collect();
+        assert_eq!(addresses, ["      0x00000 ", "      0x08000 ", "      0x10000 ", "      0x20000 "]);
         // The map takes a power of two of the columns.
         assert_eq!(map(&seen, 15, 4), map(&seen, 8, 4));
         // 4 frames to a cell.
