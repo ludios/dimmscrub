@@ -221,6 +221,9 @@ struct Seen {
     foreign: bool,
     /// Whether the scanner that published `status` is still running.
     running: bool,
+    /// Whether the scanner has been asked to start its next pass: RESCAN_FILE is there, which it
+    /// is from a request until the scanner takes it.
+    asked: bool,
     /// The frames tested so far in the pass that `status` tells of.
     tested: Coverage,
     /// The frames of the window that the scanner's last scan began on.
@@ -309,6 +312,7 @@ impl Seen {
             foreign: text.is_some() && status.is_none(),
             status,
             running,
+            asked: Path::new(RESCAN_FILE).exists(),
             tested,
             window,
             passes,
@@ -545,9 +549,8 @@ fn flips(seen: &Seen, status: &Status, width: usize) -> Vec<Piece> {
 
 /// The facts above the map at time `now`, on a picture `width` characters wide: for each line,
 /// its first fact and its second, which may be empty. "Scanner", "Machine" and "Next" tell of the
-/// scanner; the others, of the pass drawn (see `Seen::pass`). `asked` says whether the scanner
-/// has been asked to start its next pass (RESCAN_FILE is there).
-fn facts(seen: &Seen, asked: bool, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
+/// scanner; the others, of the pass drawn (see `Seen::pass`).
+fn facts(seen: &Seen, width: usize, now: SystemTime) -> Vec<[Vec<Piece>; 2]> {
     let Some(scanner) = &seen.status else {
         let mut said = format!("Nothing published: {STATUS_FILE} doesn't exist");
         let mut check = "systemctl status dimmscrub";
@@ -594,7 +597,7 @@ fn facts(seen: &Seen, asked: bool, width: usize, now: SystemTime) -> Vec<[Vec<Pi
     let mut beside = Vec::new();
     if let Some((until, left)) = seen.rest(now) {
         beside = timed("Next", clock(until), PLAIN, format!("in {}", span(left)));
-        if asked {
+        if seen.asked {
             beside = fact("Next", PLAIN, "asked to start now".to_string());
         }
     } else if seen.running && scanner.step != Step::Resting && let Some(load) = &scanner.load {
@@ -685,13 +688,13 @@ fn facts(seen: &Seen, asked: bool, width: usize, now: SystemTime) -> Vec<[Vec<Pi
 
 /// The facts about `seen` at time `now` (see `facts`), as lines of at most `width` characters.
 /// From WIDE characters, a line's second fact is beside its first one, if all of it fits there;
-/// the other second facts follow the first ones, on lines of their own. `asked` and
-/// `terminal` are as `draw`'s.
-fn fact_lines(seen: &Seen, asked: bool, width: usize, terminal: bool, now: SystemTime) -> Vec<String> {
+/// the other second facts follow the first ones, on lines of their own. `terminal` is as
+/// `draw`'s.
+fn fact_lines(seen: &Seen, width: usize, terminal: bool, now: SystemTime) -> Vec<String> {
     let mut lines = Vec::new();
     // The second facts that aren't beside their first ones.
     let mut after = Vec::new();
-    for [first, second] in facts(seen, asked, width, now) {
+    for [first, second] in facts(seen, width, now) {
         let mut line = Row::new(width, terminal);
         line.put_all(&first);
         let start = SECOND.max(length(&first) + 2);
@@ -710,10 +713,9 @@ fn fact_lines(seen: &Seen, asked: bool, width: usize, terminal: bool, now: Syste
 }
 
 /// The picture of `seen` at time `now`, as lines of at most `width` characters: `height` lines at
-/// most, or one more if `height` is 0. `asked` says whether the scanner has been asked to start
-/// its next pass. `terminal` says whether the lines go to a terminal.
-fn draw(seen: &Seen, asked: bool, width: usize, height: usize, terminal: bool, now: SystemTime) -> Vec<String> {
-    let mut lines = fact_lines(seen, asked, width, terminal, now);
+/// most, or one more if `height` is 0. `terminal` says whether the lines go to a terminal.
+fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTime) -> Vec<String> {
+    let mut lines = fact_lines(seen, width, terminal, now);
     if seen.pass().is_none() {
         lines.truncate(height.max(1));
         return lines;
@@ -745,9 +747,9 @@ fn scrolled(lines: Vec<String>, offset: usize, rows: usize) -> (Vec<String>, usi
 /// flips (those that the scanner keeps), the latest first, in rows, from row `offset` or the last
 /// row that fills the picture; and the number of that last row. The other arguments are `draw`'s;
 /// on a short picture, the lines above and below the addresses give way to them.
-fn flip_list(seen: &Seen, offset: usize, asked: bool, width: usize, height: usize, terminal: bool, now: SystemTime) -> (Vec<String>, usize) {
+fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: bool, now: SystemTime) -> (Vec<String>, usize) {
     // "Flips" and "Scanner".
-    let mut lines = fact_lines(seen, asked, width, terminal, now);
+    let mut lines = fact_lines(seen, width, terminal, now);
     lines.truncate(2.min(height.saturating_sub(2)));
     let Some((status, _)) = seen.pass() else {
         return (lines, 0);
@@ -846,7 +848,7 @@ pub fn status() -> io::Result<()> {
     let seen = Seen::read(None)?;
     let journal = !seen.flipped.is_empty();
     // On a terminal, the last line is left to the shell's prompt.
-    let mut lines = draw(&seen, Path::new(RESCAN_FILE).exists(), width, height.saturating_sub(1 + usize::from(journal)), size.is_some(), SystemTime::now());
+    let mut lines = draw(&seen, width, height.saturating_sub(1 + usize::from(journal)), size.is_some(), SystemTime::now());
     if journal {
         let mut line = Row::new(width, size.is_some());
         line.put_all(&fact("Journal", PLAIN, "journalctl -u dimmscrub -p crit".to_string()));
@@ -917,14 +919,13 @@ struct Shown {
 
 /// The keys of `watch` under what it shows of `seen` at time `now` (`shown`): each key, the word
 /// for what it does, and whether it does that now. r does while the scanner rests until a time
-/// that is still to come, and hasn't been asked already (`asked` says whether RESCAN_FILE is
-/// there, which it is from a request until the scanner takes it); < and >, while there is a pass
-/// to go to (see `Seen::earlier` and `Seen::later`); j, before line `last` of what scrolls.
-fn keys(seen: &Seen, shown: &Shown, last: usize, asked: bool, now: SystemTime) -> Vec<(u8, &'static str, bool)> {
+/// that is still to come, and hasn't been asked already (`Seen::asked`); < and >, while there is a
+/// pass to go to (see `Seen::earlier` and `Seen::later`); j, before line `last` of what scrolls.
+fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<(u8, &'static str, bool)> {
     vec![
         (b'q', "Quit", true),
         // Before the others, so that a narrow terminal cuts them off rather than this.
-        (b'r', "Rescan", seen.rest(now).is_some() && !asked),
+        (b'r', "Rescan", seen.rest(now).is_some() && !seen.asked),
         (b'?', if shown.help { "Back" } else { "Help" }, true),
         // As long as "Flips", so that the keys after it keep their places.
         (b'f', if shown.flips { "Map  " } else { "Flips" }, true),
@@ -960,19 +961,18 @@ pub fn watch() -> io::Result<()> {
             shown.pass = None;
         }
         let now = SystemTime::now();
-        let asked = Path::new(RESCAN_FILE).exists();
         // What is shown, and the last line that it can be scrolled to.
         let (mut lines, last) = if shown.help {
             help(shown.offset, width, height - 1, true)
         } else if shown.flips {
-            flip_list(&seen, shown.offset, asked, width, height - 1, true, now)
+            flip_list(&seen, shown.offset, width, height - 1, true, now)
         } else {
-            (draw(&seen, asked, width, height - 1, true, now), 0)
+            (draw(&seen, width, height - 1, true, now), 0)
         };
         shown.offset = shown.offset.min(last);
         // The keys are on the terminal's last line.
         lines.resize_with(height - 1, || Row::new(width, true).finish());
-        let keys = keys(&seen, &shown, last, asked, now);
+        let keys = keys(&seen, &shown, last, now);
         let mut line = Row::new(width, true);
         for &(key, word, works) in &keys {
             // A key that does nothing now keeps its place.
@@ -1052,7 +1052,7 @@ mod tests {
         status.counted_frames = 11;
         let tested = (0..10).chain([32]).collect();
         let window = [9, 16, 17, 18].into_iter().collect();
-        Seen { block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, tested, window, passes: Vec::new(), flipped: Vec::new(), record: None }
+        Seen { block_frames: 8, blocks: vec![0, 1, 2, 4], total: 32 * PAGE as u64, status: Some(status), foreign: false, running: true, asked: false, tested, window, passes: Vec::new(), flipped: Vec::new(), record: None }
     }
 
     /// The map of `seen` where `columns` by `rows` cells fit, its rows joined by "|".
@@ -1065,16 +1065,16 @@ mod tests {
 
     /// The facts about `seen` at time `now`, on a picture 80 characters wide: the text of each
     /// line's first fact, and after " | ", of its second, if it has one.
-    fn told(seen: &Seen, asked: bool, now: SystemTime) -> Vec<String> {
+    fn told(seen: &Seen, now: SystemTime) -> Vec<String> {
         let text = |pieces: &Vec<Piece>| pieces.iter().map(|(_, text)| text.as_str()).collect::<String>();
         let line = |[first, second]: &[Vec<Piece>; 2]| if second.is_empty() { text(first) } else { format!("{} | {}", text(first), text(second)) };
-        facts(seen, asked, 80, now).iter().map(line).collect()
+        facts(seen, 80, now).iter().map(line).collect()
     }
 
     /// The keys that do something under the picture of `seen` at time `now`.
-    fn offered(seen: &Seen, asked: bool, now: SystemTime) -> String {
+    fn offered(seen: &Seen, now: SystemTime) -> String {
         let shown = Shown { pass: seen.record.as_ref().map(|record| record.status.pass), ..Shown::default() };
-        keys(seen, &shown, 0, asked, now).iter().filter(|key| key.2).map(|key| char::from(key.0)).collect()
+        keys(seen, &shown, 0, now).iter().filter(|key| key.2).map(|key| char::from(key.0)).collect()
     }
 
     #[test]
@@ -1120,7 +1120,7 @@ mod tests {
         status.started = now - Duration::from_secs(3600);
         status.counted_since = now - Duration::from_secs(3600);
         status.until = Some(now + Duration::from_secs(3));
-        let lines = told(&seen, false, now);
+        let lines = told(&seen, now);
         assert_eq!(lines[0], "Flips    1  at 0x21008");
         assert_eq!(lines[1], "Scanner  Writing pattern 1  3 s left");
         assert!(lines[2].starts_with("Pass 1   window 3/4  0x10000 | Started  ") && lines[2].ends_with("  60 min ago"), "{lines:?}");
@@ -1130,28 +1130,28 @@ mod tests {
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingIdle;
         status.load = Some(crate::Load { idle: false, text: "busy  4.00 ≥ 3.20 CPUs busy".to_string() });
-        assert_eq!(told(&seen, false, now)[1], "Scanner  Waiting for idle  3 s at most | Machine  busy  4.00 ≥ 3.20 CPUs busy");
-        assert_eq!(facts(&seen, false, 80, now)[1][1][1].0, YELLOW);
+        assert_eq!(told(&seen, now)[1], "Scanner  Waiting for idle  3 s at most | Machine  busy  4.00 ≥ 3.20 CPUs busy");
+        assert_eq!(facts(&seen, 80, now)[1][1][1].0, YELLOW);
         // A wait for memory doesn't have an end.
         let status = seen.status.as_mut().unwrap();
         status.step = Step::AwaitingMemory;
         status.since = now - Duration::from_secs(480);
         status.until = None;
         status.load = None;
-        assert_eq!(told(&seen, false, now)[1], "Scanner  Waiting for memory  8 min so far");
+        assert_eq!(told(&seen, now)[1], "Scanner  Waiting for memory  8 min so far");
         // A restart continued the pass, and the windows are counted since.
         seen.status.as_mut().unwrap().first = 4096;
-        assert!(told(&seen, false, now)[2].starts_with("Pass 1   window 3/4 since restart | "));
+        assert!(told(&seen, now)[2].starts_with("Pass 1   window 3/4 since restart | "));
         seen.status.as_mut().unwrap().first = 0;
         // A scanner that was killed in the middle of a pass, which isn't held against its deadline.
         seen.running = false;
         seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(60));
-        let lines = told(&seen, false, now);
+        let lines = told(&seen, now);
         assert_eq!(lines[1], "Scanner  Not running");
         assert!(lines[3].split("  34% | Deadline ").nth(1).is_some_and(|clock| clock.chars().count() == 9), "it tells only the deadline's time: {lines:?}");
         assert_eq!(lines[4], "         44/128 KiB");
         seen.running = true;
-        assert!(told(&seen, false, now)[4].ends_with("  60 s late"));
+        assert!(told(&seen, now)[4].ends_with("  60 s late"));
         // The pass ended 10 min ago, after 50 min, a minute before its deadline, and the next one
         // starts in 2 h.
         let status = seen.status.as_mut().unwrap();
@@ -1160,28 +1160,30 @@ mod tests {
         status.since = now - Duration::from_secs(600);
         status.until = Some(now + Duration::from_secs(7200));
         status.deadline = Some(now - Duration::from_secs(540));
-        let lines = told(&seen, false, now);
+        let lines = told(&seen, now);
         assert!(lines[1].starts_with("Scanner  Resting | Next     ") && lines[1].ends_with("  in 2.0 h"), "{lines:?}");
         assert!(lines[2].starts_with("Pass 1   ended | Started  ") && !lines[2].ends_with(" ago"), "{lines:?}");
         assert!(lines[3].contains(" | Ended    ") && lines[3].ends_with("  took 50 min"), "{lines:?}");
         assert!(lines[4].starts_with("         44/128 KiB  52 KiB/h | Deadline ") && lines[4].ends_with("  met"), "{lines:?}");
-        assert_eq!(told(&seen, true, now)[1], "Scanner  Resting | Next     asked to start now");
+        seen.asked = true;
+        assert_eq!(told(&seen, now)[1], "Scanner  Resting | Next     asked to start now");
+        seen.asked = false;
         // It ended 2 h after its deadline.
         seen.status.as_mut().unwrap().deadline = Some(now - Duration::from_secs(7800));
-        assert!(told(&seen, false, now)[4].ends_with("  2.0 h late"));
+        assert!(told(&seen, now)[4].ends_with("  2.0 h late"));
         // A restart continued the pass, and this scanner has tested only one frame since.
         seen.status.as_mut().unwrap().counted_frames = 1;
-        assert!(told(&seen, false, now)[4].starts_with("         44/128 KiB  4 KiB/h | "));
+        assert!(told(&seen, now)[4].starts_with("         44/128 KiB  4 KiB/h | "));
         // The scanner said that it stopped, which it did during the rest.
         seen.running = false;
         seen.status.as_mut().unwrap().step = Step::Stopped;
-        let lines = told(&seen, false, now);
+        let lines = told(&seen, now);
         assert!(lines[1].starts_with("Scanner  Stopped ") && lines[2].starts_with("Pass 1   visited all 4 windows | "), "{lines:?}");
         // Nothing published, and something that this version can't read.
         seen.status = None;
-        assert_eq!(told(&seen, false, now), ["Scanner  Nothing published: /run/dimmscrub.status doesn't exist", "Check    systemctl status dimmscrub"]);
+        assert_eq!(told(&seen, now), ["Scanner  Nothing published: /run/dimmscrub.status doesn't exist", "Check    systemctl status dimmscrub"]);
         seen.foreign = true;
-        assert_eq!(told(&seen, false, now)[0], "Scanner  Can't read /run/dimmscrub.status");
+        assert_eq!(told(&seen, now)[0], "Scanner  Can't read /run/dimmscrub.status");
     }
 
     #[test]
@@ -1206,21 +1208,21 @@ mod tests {
         seen.record = Some(Record { status, tested: (0..8).chain(16..20).collect() });
         // Neither the window that is being written nor the current pass's flip shows.
         assert_eq!(map(&seen, 8, 4), "██B█████|xxxxxxxx|████xxxx|xxxxxxxx");
-        let lines = told(&seen, false, now);
+        let lines = told(&seen, now);
         assert!(lines[0].starts_with("Flips    1  at 0x2000  ") && lines[0].ends_with("  2 in pass 1   1 in pass 3") && lines[0].chars().count() == 80, "{lines:?}");
         assert_eq!(lines[1], "Scanner  Pass 3  Writing pattern 1");
         // The other passes leave room for the latest address.
-        let narrow: String = facts(&seen, false, 34, now)[0][0].iter().map(|piece| piece.1.as_str()).collect();
+        let narrow: String = facts(&seen, 34, now)[0][0].iter().map(|piece| piece.1.as_str()).collect();
         assert_eq!(narrow, "Flips    1  at 0x2000            …");
         assert!(lines[2].starts_with("Pass 2   record, ended | Started  "), "{lines:?}");
         assert!(lines[3].starts_with("Tested   ███████░░░░░░░░░░░░░  37% | Ended    ") && lines[3].ends_with("  took 2.0 h"), "{lines:?}");
         assert_eq!(lines[4], "         48/128 KiB");
-        assert_eq!(offered(&seen, false, now), "q?f<>l");
+        assert_eq!(offered(&seen, now), "q?f<>l");
         // A record that was left when the scanner was killed.
         seen.record.as_mut().unwrap().status.step = Step::Writing;
-        assert!(told(&seen, false, now)[2].starts_with("Pass 2   record, not finished | Started  "));
+        assert!(told(&seen, now)[2].starts_with("Pass 2   record, not finished | Started  "));
         seen.record.as_mut().unwrap().status.pass = 1;
-        assert_eq!(offered(&seen, false, now), "q?f>l");
+        assert_eq!(offered(&seen, now), "q?f>l");
         assert_eq!([seen.earlier(None), seen.earlier(Some(2)), seen.earlier(Some(1))], [Some(2), Some(1), None]);
         assert_eq!([seen.later(1), seen.later(2)], [Some(2), None]);
         // The current pass, without flips of its own.
@@ -1229,20 +1231,20 @@ mod tests {
         let status = seen.status.as_mut().unwrap();
         status.flips = 0;
         status.flip_addresses.clear();
-        assert_eq!(offered(&seen, false, now), "q?f<");
-        let lines = told(&seen, false, now);
+        assert_eq!(offered(&seen, now), "q?f<");
+        let lines = told(&seen, now);
         assert!(lines[0].starts_with("Flips    0  ") && lines[0].ends_with("  2 in pass 1   1 in pass 2"), "{lines:?}");
-        assert_eq!(facts(&seen, false, 80, now)[0][0][0], (ALARM, "Flips".to_string()));
+        assert_eq!(facts(&seen, 80, now)[0][0][0], (ALARM, "Flips".to_string()));
         // The record of the scanner's pass can tell of a flip before the status does.
         seen.flipped.push((3, 1));
-        assert!(told(&seen, false, now)[0].starts_with("Flips    1  "));
+        assert!(told(&seen, now)[0].starts_with("Flips    1  "));
         seen.flipped.pop();
         // Where not every pass with flips fits, the earliest are left out.
-        assert_eq!(facts(&seen, false, 30, now)[0][0].last().unwrap().1, "… 1 in pass 2");
+        assert_eq!(facts(&seen, 30, now)[0][0].last().unwrap().1, "… 1 in pass 2");
         // The passes with records didn't find a flip.
         seen.flipped.clear();
-        assert!(told(&seen, false, now)[0].ends_with("  0 in 2 other recorded passes"));
-        assert_eq!(facts(&seen, false, 80, now)[0][0][0], (BOLD, "Flips".to_string()));
+        assert!(told(&seen, now)[0].ends_with("  0 in 2 other recorded passes"));
+        assert_eq!(facts(&seen, 80, now)[0][0][0], (BOLD, "Flips".to_string()));
     }
 
     #[test]
@@ -1273,19 +1275,21 @@ mod tests {
     fn r_is_offered_only_to_a_scanner_that_rests_until_a_set_time() {
         let mut seen = seen();
         let now = SystemTime::now();
-        assert_eq!(offered(&seen, false, now), "q?f", "a pass is in progress");
+        assert_eq!(offered(&seen, now), "q?f", "a pass is in progress");
         let status = seen.status.as_mut().unwrap();
         status.step = Step::Resting;
-        assert_eq!(offered(&seen, false, now), "q?f", "the rest's end isn't published yet");
+        assert_eq!(offered(&seen, now), "q?f", "the rest's end isn't published yet");
         seen.status.as_mut().unwrap().until = Some(now);
-        assert_eq!(offered(&seen, false, now), "q?f", "the rest is over");
+        assert_eq!(offered(&seen, now), "q?f", "the rest is over");
         seen.status.as_mut().unwrap().until = Some(now + Duration::from_secs(1));
-        assert_eq!(offered(&seen, false, now), "qr?f");
-        assert_eq!(offered(&seen, true, now), "q?f", "the scanner has been asked already");
+        assert_eq!(offered(&seen, now), "qr?f");
+        seen.asked = true;
+        assert_eq!(offered(&seen, now), "q?f", "the scanner has been asked already");
+        seen.asked = false;
         seen.running = false;
-        assert_eq!(offered(&seen, false, now), "q?f");
+        assert_eq!(offered(&seen, now), "q?f");
         seen.status = None;
-        assert_eq!(offered(&seen, false, now), "q?f");
+        assert_eq!(offered(&seen, now), "q?f");
     }
 
     #[test]
@@ -1321,7 +1325,7 @@ mod tests {
         let now = SystemTime::now();
         seen.status.as_mut().unwrap().started = now - Duration::from_secs(60);
         let starts = |seen: &Seen, width: usize, height: usize| -> Vec<String> {
-            let lines = draw(seen, false, width, height, false, now);
+            let lines = draw(seen, width, height, false, now);
             assert!(lines.len() <= height.max(1) && lines.iter().all(|line| line.chars().count() <= width), "{lines:?}");
             lines.iter().map(|line| line.trim_start().chars().take_while(|character| *character != ' ').collect()).collect()
         };
@@ -1339,7 +1343,7 @@ mod tests {
         assert_eq!(starts(&seen, 80, 0), ["0x0"]);
         // Without a pass, there isn't a map.
         seen.status = None;
-        assert_eq!(draw(&seen, false, 80, 24, false, now).len(), 2);
+        assert_eq!(draw(&seen, 80, 24, false, now).len(), 2);
     }
 
     #[test]
@@ -1351,20 +1355,20 @@ mod tests {
         status.flip_addresses = (1..=12).map(|number| number * 0x1000).collect();
         // Rows of 5 addresses, the latest first; 2 of the 3 rows fit under the 3 lines above them
         // and over the 2 below.
-        let (lines, last) = flip_list(&seen, 0, false, 80, 7, false, now);
+        let (lines, last) = flip_list(&seen, 0, 80, 7, false, now);
         assert_eq!(last, 1);
         assert!(lines[0].starts_with("Flips    12  at 0xc000 0xb000 ") && lines[1].starts_with("Scanner  Writing pattern 1"), "{lines:?}");
         assert_eq!(lines[2..5], ["Pass 1   12 addresses listed, the latest first", "0xc000          0xb000          0xa000          0x9000          0x8000", "0x7000          0x6000          0x5000          0x4000          0x3000"]);
         assert!(lines[5].starts_with("Kept     the latest 256 addresses; ") && lines[6] == "Journal  journalctl -u dimmscrub -p crit", "{lines:?}");
         assert!(lines.iter().all(|line| line.chars().count() <= 80), "{lines:?}");
         // A short picture keeps a row of addresses.
-        assert_eq!(flip_list(&seen, 0, false, 80, 3, false, now).0[1..], ["Pass 1   12 addresses listed, the latest first", "0xc000          0xb000          0xa000          0x9000          0x8000"]);
+        assert_eq!(flip_list(&seen, 0, 80, 3, false, now).0[1..], ["Pass 1   12 addresses listed, the latest first", "0xc000          0xb000          0xa000          0x9000          0x8000"]);
         // An offset past the last row shows the last rows.
-        let (lines, _) = flip_list(&seen, 9, false, 80, 7, false, now);
+        let (lines, _) = flip_list(&seen, 9, 80, 7, false, now);
         assert_eq!(lines[3..5], ["0x7000          0x6000          0x5000          0x4000          0x3000", "0x2000          0x1000"]);
         let shown = Shown { flips: true, offset: 1, ..Shown::default() };
-        assert_eq!(keys(&seen, &shown, 1, false, now)[3], (b'f', "Map  ", true));
-        assert_eq!(keys(&seen, &shown, 1, false, now)[7..], [(b'j', "Down", false), (b'k', "Up", true)]);
+        assert_eq!(keys(&seen, &shown, 1, now)[3], (b'f', "Map  ", true));
+        assert_eq!(keys(&seen, &shown, 1, now)[7..], [(b'j', "Down", false), (b'k', "Up", true)]);
         // The help fits a picture of 80 characters, and scrolls on a shorter one.
         assert!(HELP.iter().all(|entry| LABEL + entry.2.chars().count() <= 80 && entry.0.chars().count() < LABEL));
         let (lines, last) = help(0, 80, 40, false);
