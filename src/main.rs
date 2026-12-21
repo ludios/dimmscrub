@@ -810,7 +810,6 @@ impl Block {
     fn state(self) -> io::Result<String> {
         read_trimmed(self.path("state"))
     }
-
 }
 
 /// Bytes per memory block.
@@ -1560,10 +1559,9 @@ struct Scanned {
 /// Run both patterns for `seed` through `window`, with a hold (see `hold`) between write and
 /// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
 /// If `inject`, one bit of the window's middle word is flipped after the first pattern is
-/// written, as a failing cell would. `status` is told each
-/// step, the flips with the addresses of the reported ones, and how busy the machine was during
-/// each wait that wasn't cut short; after a wait that ends at a speed which skips the holds, it
-/// is left without a load.
+/// written, as a failing cell would. `status` is told each step, the flips with the addresses of
+/// the reported ones, and how busy the machine was during each wait that wasn't cut short; after
+/// a wait that ends at a speed which skips the holds, it is left without a load.
 /// Returns what the scan found. A wait that is cut short ends the scan after that pattern's
 /// comparison, so the second pattern may not run.
 fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
@@ -1733,9 +1731,9 @@ impl FromIterator<u64> for Coverage {
 }
 
 /// What a pass did: the scanner's status at the pass when it was saved (after a window, or when
-/// the pass ended), and the frames that the pass tested. The state directory keeps one for each of the latest PASSES_KEPT passes,
-/// as `Status::records` / the pass's number, for viewers, and so that a restart can continue the
-/// pass.
+/// the pass ended), and the frames that the pass tested. The state directory keeps one for each of
+/// the latest PASSES_KEPT passes, as `Status::records` / the pass's number, for viewers, and so
+/// that a restart can continue the pass.
 struct Record {
     status: Status,
     tested: Coverage,

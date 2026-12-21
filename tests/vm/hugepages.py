@@ -1,7 +1,7 @@
 """
 Hold huge pages from the pool (hugetlb) with known contents (and say so, in a line) until
-SIGUSR1 arrives, then exit with status 0 if the contents are unchanged, else 1. Takes half of the pool's free pages, so
-that dimmscrub meets huge pages in use and free ones.
+SIGUSR1 arrives, then exit with status 0 if the contents are unchanged, else 1. Takes half of the
+pool's free pages, so that dimmscrub meets huge pages in use and free ones.
 """
 
 import mmap

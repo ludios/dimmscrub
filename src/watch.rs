@@ -3,10 +3,10 @@
 //! STATUS_FILE, TESTED_FILE and WINDOW_FILE; or what an earlier pass did, from its `Record`.
 
 use std::fs;
-use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::ops::Range;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -304,9 +304,9 @@ fn recorded_status(directory: &Path, number: u32) -> Option<Status> {
 
 impl Seen {
     /// What the scanner has published, which passes have records, and the machine's memory
-    /// blocks, with the record of pass `shown`, if that is given and there is one that can be read. Fails
-    /// only where the status is there but can't be read or locked, or where the kernel doesn't
-    /// tell of memory blocks. Whatever the scanner hasn't published is taken as empty.
+    /// blocks, with the record of pass `shown`, if that is given and there is one that can be
+    /// read. Fails only where the status is there but can't be read or locked, or where the kernel
+    /// doesn't tell of memory blocks. Whatever the scanner hasn't published is taken as empty.
     fn read(shown: Option<u32>) -> io::Result<Seen> {
         // Read before the frames, which the scanner writes first: frames older than the status
         // could show a window in the step of the next one.
