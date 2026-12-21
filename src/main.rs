@@ -2027,20 +2027,19 @@ impl Scanner<'_> {
         let tested = self.coverage.frames() * PAGE as u64;
         let total  = meminfo("MemTotal");
         let now    = SystemTime::now();
-        let hours  = |time: Duration| time.as_secs_f64() / 3600.0;
         let mut message = format!(
-            "pass {}: tested {} of {} MiB ({}%) in {:.1} h, {} flips",
+            "pass {}: tested {} of {} MiB ({}%) in {}, {} flips",
             self.status.pass,
             tested >> 20,
             total >> 20,
             tested * 100 / total,
-            hours(now.duration_since(self.status.started).unwrap_or_default()),
+            watch::span(now.duration_since(self.status.started).unwrap_or_default()),
             self.status.flips
         );
         let late = now.duration_since(deadline).unwrap_or_default();
         // With --within 0, every window is due at once, and a pass is late by design.
-        if !self.config.within.is_zero() && hours(late) >= 0.1 {
-            message += &format!("; {:.1} h past its deadline", hours(late));
+        if !self.config.within.is_zero() && late >= Duration::from_secs(360) {
+            message += &format!("; {} past its deadline", watch::span(late));
         }
         if continued_from > 0 {
             message += &format!("; a restart continued it from {continued_from:#x}");
@@ -2059,7 +2058,7 @@ impl Scanner<'_> {
         // A request from before this rest was published wasn't made of it.
         let _ = fs::remove_file(RESCAN_FILE);
         if let Ok(rest) = progress.started.duration_since(SystemTime::now()) {
-            log(INFO, &format!("next pass in {:.1} h", rest.as_secs_f64() / 3600.0));
+            log(INFO, &format!("next pass in {}", watch::span(rest)));
             self.status.begin(Step::Resting, Some(progress.started));
         }
         while let Ok(left) = progress.started.duration_since(SystemTime::now()) {
