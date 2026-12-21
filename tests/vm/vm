@@ -129,6 +129,12 @@ up() {
         echo "the VM's kernel is built from a clone of github.com/ludios/linux, which isn't at $linux; set DIMMSCRUB_LINUX to where it is" >&2
         exit 1
     fi
+    # The clone can still have a commit that a rebase took off `prime`, and then the VM builds.
+    local rev
+    rev=$(sed -nE 's/^, linuxRev \? "([0-9a-f]{40})"$/\1/p' "$root/tests/vm/default.nix")
+    if ! git -C "$linux" merge-base --is-ancestor "$rev" prime; then
+        echo "warning: the VM's kernel isn't from branch prime of $linux, which doesn't have commit $rev; see linuxRev in tests/vm/default.nix" >&2
+    fi
     bundle=$(nix-build "$root/tests/vm" --argstr linux "$(realpath "$linux")" --out-link "$dir/build")
     if ! running || [[ $(cat "$dir/bundle") != "$bundle" ]]; then
         refuse_during_test_run

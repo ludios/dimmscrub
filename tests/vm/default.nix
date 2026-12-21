@@ -9,9 +9,9 @@
 # The VM runs a kernel that has the ramclaim driver, which dimmscrub needs: commit
 # `linuxRev` of branch `prime` of github.com/ludios/linux, taken from the clone of
 # that repository at `linux` (tests/vm/vm passes it).  Building that kernel takes
-# about half an hour, once for each `linuxRev`.  Move `linuxRev` when the driver
-# changes, or when `prime` is rebased and no longer has the commit: to the commit that
-# `linux_6_18` of our nixpkgs fork names.
+# about half an hour, once for each `linuxRev`.  Move `linuxRev` to the tip of
+# `prime` when the driver changes, and when `prime` has been rebased and no
+# longer has the commit.  The clone must have the commit: fetch `prime` first.
 { nixpkgs ? <nixpkgs>
 , linux
 , linuxRev ? "8c14f5ad2edd9fa856902adcb821babf24c421c9"
