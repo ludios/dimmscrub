@@ -85,13 +85,13 @@ clean_up() {
 }
 
 # A pass tests most of RAM, in windows of 1% of RAM (in whole pageblocks of 2 MiB), and logs what it
-# tested of each window.
+# tested of each window, and how long the pass took, which here is seconds or minutes.
 test_pass() {
     local log percent mib windows online
     log=$(guest "$dimmscrub --passes 1 --hold 0 2>&1; echo exit=\$?")
     [[ $log == *exit=0 ]] || fail "dimmscrub failed: $log"
-    percent=$(sed -nE 's/^<6>dimmscrub: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\).*/\1/p' <<< "$log")
-    [[ -n $percent ]] || fail "dimmscrub didn't log its coverage: $log"
+    percent=$(sed -nE 's/^<6>dimmscrub: pass 1: tested [0-9]+ of [0-9]+ MiB \(([0-9]+)%\) in [1-9][0-9]* (s|min), 0 flips$/\1/p' <<< "$log")
+    [[ -n $percent ]] || fail "dimmscrub didn't log its coverage and how long the pass took: $log"
     ((percent >= 60)) || fail "tested $percent% of RAM: $log"
     mib=$(guest 'echo $(($(sed -nE "s/^MemTotal: +([0-9]+) kB/\1/p" /proc/meminfo) * 1024 / 100 / (2 << 20) * 2))')
     grep -qE "^<6>dimmscrub: windows of $mib MiB; " <<< "$log" || fail "the windows aren't $mib MiB, 1% of RAM: $log"

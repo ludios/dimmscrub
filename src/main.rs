@@ -1892,8 +1892,8 @@ impl Scanner<'_> {
                 self.status.begin(Step::AwaitingMemory, None);
             } else {
                 if !told_idle {
-                    let minutes = due.duration_since(now).unwrap_or_default().as_secs() / 60;
-                    log(DEBUG, &format!("window {address:#x}: waiting until the machine is idle, for at most {minutes} min"));
+                    let left = watch::span(due.duration_since(now).unwrap_or_default());
+                    log(DEBUG, &format!("window {address:#x}: waiting until the machine is idle, for at most {left}"));
                     told_idle = true;
                 }
                 self.status.begin(Step::AwaitingIdle, Some(due));
@@ -2035,7 +2035,8 @@ impl Scanner<'_> {
             self.status.flips
         );
         let late = now.duration_since(deadline).unwrap_or_default();
-        // With --within 0, every window is due at once, and a pass is late by design.
+        // With --within 0, every window is due at once, and a pass is late by design. Otherwise, a
+        // few minutes aren't worth telling.
         if !self.config.within.is_zero() && late >= Duration::from_secs(360) {
             message += &format!("; {} past its deadline", watch::span(late));
         }
