@@ -6,11 +6,13 @@ Decided by the user on 2026-12-08: "when dimmscrub is first run on boot, it shou
 - The progress is saved with this boot's ID only once the first window of the boot's first pass is done (`run` leaves out the save at start). So a restart before that begins the pass again at `speedrun`, and a restart after that continues the pass, at `speedrun` because a stop during a pass leaves the speed file.
 - A scanner without a state directory behaves as before; most VM tests run that way. `test_progress` in tests/vm/test, with "another-boot" in the progress file standing for a boot, checks a boot during a rest, a boot during a pass, and a restart after the first window of a boot's first pass; it doesn't check a restart before that window is done. `test_service` starts the unit with an empty state directory, so its scanner makes a boot's first pass.
 
+Measured from 2026-12-16 to 2026-12-21, by the lines of the passes in the journal: the speedrun pass took 124 s on xclank (124 GiB) and tested 97% of RAM (one boot), and took 56 to 58 s on aclank (60.5 GiB) and tested 94 to 96% (four boots). The normal pass that followed at once took 5.5 to 6.7 h and tested 92 to 93%. Passes later in the same boots tested 86 to 91% (aclank); xclank, before its reboot, was at 83 to 85%.
+
 Not done:
 
 - A restart that continues a boot's first pass forgets that it is one, so the pass after it starts `--every` after the first one's start, and not at once (four reviewers raised this on 2026-12-08). The same goes for a stop between the pass's last record and its last progress save. Remembering it needs something that a restart keeps, such as another field in the progress file or a line in the record. A rule that needs neither is the last one under "Rejected".
 - If `[` lowers the speed of a boot's first pass, the pass goes on at that speed (hours, at `normal`), and the next pass still follows at once.
-- The speedrun pass uses the window size that was picked for normal passes. It hasn't been timed on a machine that has just booted, and how much of RAM it tests hasn't been measured: on xclank, a normal pass that started at boot and took 6.1 h tested 47% (see `What limits reach on a machine with uptime, and what could raise it.md`), which says little about a pass that is over minutes after the boot.
+- The speedrun pass uses the window size that was picked for normal passes.
 - The units are wanted by `multi-user.target`, so dimmscrub starts while the other services start, and after those that have already put their data into RAM. Whether an earlier start would reach more of RAM hasn't been measured.
 - A restart before the first window of a boot's first pass logs "deleted the speed speedrun, which this scanner hadn't taken up" before it sets `speedrun` again, and a speed that `[` had lowered is `speedrun` again.
 
