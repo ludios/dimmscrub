@@ -10,10 +10,11 @@
 # `linuxRev` of branch `prime` of github.com/ludios/linux, taken from the clone of
 # that repository at `linux` (tests/vm/vm passes it).  Building that kernel takes
 # about half an hour, once for each `linuxRev`.  Move `linuxRev` when the driver
-# changes, or when `prime` is rebased and no longer has the commit.
+# changes, or when `prime` is rebased and no longer has the commit: to the commit that
+# `linux_6_18` of our nixpkgs fork names.
 { nixpkgs ? <nixpkgs>
 , linux
-, linuxRev ? "022524ac6cf33f25bdf96905e60636dbc4799b6c"
+, linuxRev ? "8c14f5ad2edd9fa856902adcb821babf24c421c9"
 }:
 
 let
