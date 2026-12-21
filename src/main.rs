@@ -2185,7 +2185,8 @@ impl Scanner<'_> {
             }
             passes += 1;
             let now = SystemTime::now();
-            progress.started = now.max(progress.started + self.config.every);
+            // Within `config.every` from now, even if the clock was set back during the pass.
+            progress.started = (progress.started + self.config.every).clamp(now, now + self.config.every);
             // A boot's first pass that skipped the holds is followed at once by the next pass,
             // even if the clock was set back during it.
             if first_of_boot && self.status.fastest >= Speed::VeryFast {
