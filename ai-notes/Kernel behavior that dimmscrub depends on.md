@@ -26,6 +26,6 @@ About RAM itself:
 
 Ideas that aren't done:
 
-- splitting a run whose claim failed though the check let it through (a pinned page, or anything in ZONE_MOVABLE), and claiming the halves;
+- splitting a run whose claim failed though the check let it through (a pinned page, or anything in ZONE_MOVABLE), and claiming the halves. A half must not start partway into a large folio (a transparent huge page, say): the claim then fails with EBUSY even if the folio can be moved, because `isolate_migratepages_block()` finds a large folio only by its first page. RAMCLAIM_IOC_UNMOVABLE doesn't show where a folio starts; `/proc/kpageflags` does (COMPOUND_HEAD, COMPOUND_TAIL). Seen in VMs with 6.18.67 and 7.3.10 on 2026-12-22. The runs that dimmscrub claims now start at a pageblock's first page or right after an unmovable page, so not partway into a folio;
 - a quick first pass (hold of about 1 s) to find stuck bits soon after boot, at the cost of more migration in a short time;
 - DIMM temperature (spd5118 hwmon) in FLIP and pass lines.
