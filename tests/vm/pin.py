@@ -30,6 +30,9 @@ FIRST = 101
 PIPE_PAGES = 16
 MADV_HUGEPAGE = 14
 SHMEM_ENABLED = "/sys/kernel/mm/transparent_hugepage/shmem_enabled"
+# KPF_COMPOUND_HEAD and KPF_COMPOUND_TAIL, from <linux/kernel-page-flags.h>: the
+# frame holds part of a large folio.
+COMPOUND = 1 << 15 | 1 << 16
 
 
 class Iovec(ctypes.Structure):
@@ -44,10 +47,20 @@ def frames_at(address, pages):
     return [entry & ((1 << 55) - 1) if entry >> 63 else 0 for entry in entries]
 
 
+def flags_of(frame, frames):
+    """The kernel's flags (KPF_*) of each of the `frames` frames from number `frame` on."""
+    with open("/proc/kpageflags", "rb") as flags:
+        flags.seek(frame * 8)
+        return struct.unpack(f"<{frames}Q", flags.read(8 * frames))
+
+
 def main():
     sharing = {"private": mmap.MAP_PRIVATE, "shared": mmap.MAP_SHARED}[sys.argv[1]]
     pages = int(sys.argv[2])
     libc = ctypes.CDLL(None, use_errno=True)
+    with open(SHMEM_ENABLED) as setting:
+        # Such as: always within_size advise [never] deny force
+        shmem_enabled = setting.read().split("[")[1].split("]")[0]
     with open(SHMEM_ENABLED, "w") as setting:
         setting.write("advise")
 
@@ -58,20 +71,24 @@ def main():
     if libc.madvise(ctypes.c_void_p(address), ctypes.c_size_t(HUGE), MADV_HUGEPAGE):
         raise OSError(ctypes.get_errno(), "madvise")
     ctypes.memset(address, 0xA5, HUGE)
+    with open(SHMEM_ENABLED, "w") as setting:
+        setting.write(shmem_enabled)
     with open("/sys/kernel/debug/split_huge_pages", "w") as split:
         split.write(f"{os.getpid()},{address:#x},{address + HUGE:#x}")
     # The split unmaps shared memory: map it again.
     ctypes.memset(address, 0xA5, HUGE)
-    frames = frames_at(address, HUGE // PAGE)
-    if not frames[0] or frames[0] % len(frames) or frames != list(range(frames[0], frames[0] + len(frames))):
-        raise SystemExit("the kernel didn't give a huge page")
-
     for done in range(0, pages, PIPE_PAGES):
         # The pipe holds a reference to the pages for as long as nobody reads it.
         _, write_end = os.pipe()
         some = Iovec(address + (FIRST + done) * PAGE, min(PIPE_PAGES, pages - done) * PAGE)
         if libc.vmsplice(write_end, ctypes.byref(some), 1, 0) != some.len:
             raise OSError(ctypes.get_errno(), "vmsplice")
+    # Looked up only now, because the pins keep the pages in their frames.
+    frames = frames_at(address, HUGE // PAGE)
+    if not frames[0] or frames[0] % len(frames) or frames != list(range(frames[0], frames[0] + len(frames))):
+        raise SystemExit("the kernel didn't give a huge page")
+    if any(flags & COMPOUND for flags in flags_of(frames[0], len(frames))):
+        raise SystemExit("the kernel didn't split the huge page")
     print(hex(frames[FIRST] * PAGE), flush=True)
     signal.pause()
 

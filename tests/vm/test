@@ -263,15 +263,16 @@ test_memory_short() {
 test_pinned() {
     local pin sharing pages address log
     local -A addresses
-    # Pages of shared memory in a number that takes the kernel more than one batch to try.
-    for pin in 'private 1' 'shared 1' 'shared 40'; do
+    # The kernel tries to move 32 pages of shared memory at a time: of 100 neighbours, two such
+    # batches at least are pinned whole.
+    for pin in 'private 1' 'shared 1' 'shared 100'; do
         address=$(guest "rm -f /tmp/pin.out; setsid -f sh -c 'exec python3 /dimmscrub/tests/vm/pin.py $pin < /dev/null > /tmp/pin.out 2>&1'
             for i in \$(seq 100); do [ -s /tmp/pin.out ] && break; sleep 0.1; done; cat /tmp/pin.out")
         [[ $address == 0x* ]] || fail "pin.py $pin didn't give an address: $address"
         addresses[$pin]=$address
     done
     log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 0 2>&1; true")
-    grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the pass didn't finish: $log"
+    grep -q '^<6>dimmscrub: pass 1: tested .*, 0 flips' <<< "$log" || fail "the pass didn't finish without flips: $log"
     for pin in "${!addresses[@]}"; do
         read -r sharing pages <<< "$pin"
         # Bit b of byte n of the bitmap is frame 8 * n + b. Other programs in the VM can take some
@@ -282,7 +283,7 @@ first = ${addresses[$pin]} // 4096
 pinned = range(first, first + $pages)
 block = range(first // 512 * 512, first // 512 * 512 + 512)
 bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read()
-tested = [frame for frame in block if bitmap[frame // 8] >> frame % 8 & 1]
+tested = [frame for frame in block if frame // 8 < len(bitmap) and bitmap[frame // 8] >> frame % 8 & 1]
 print(len(tested), \"frames of the pageblock tested,\", len(set(tested) & set(pinned)), \"of them pinned\")
 sys.exit(not set(tested).isdisjoint(pinned) or len(tested) < 0.9 * (512 - $pages))'" ||
             fail "dimmscrub didn't test just the frames around the $pages pinned pages of $sharing memory at ${addresses[$pin]}: $log"
