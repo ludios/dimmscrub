@@ -1229,12 +1229,11 @@ impl Window {
         None
     }
 
-    /// The parts of `run` whose frames don't hold anything that the kernel takes for unmovable
-    /// now: ranges of page positions in the window, in order. A claim of such a part can still
-    /// fail.
-    /// `pageblock`: the page positions of the pageblock that `run` lies in.
+    /// The parts of the pageblock at page positions `pageblock` of the window whose frames don't
+    /// hold anything that the kernel takes for unmovable now: ranges of page positions in the
+    /// window, in order. A claim of such a part can still fail.
     /// Fails if the kernel doesn't answer, as a driver from before RAMCLAIM_IOC_UNMOVABLE doesn't.
-    fn movable_parts(&self, pageblock: &Range<usize>, run: &Range<usize>) -> io::Result<Vec<Range<usize>>> {
+    fn movable_parts(&self, pageblock: &Range<usize>) -> io::Result<Vec<Range<usize>>> {
         let descriptor = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM").as_raw_fd();
         let mut unmovable = vec![0u64; pageblock.len().div_ceil(64)];
         let question = RamclaimUnmovable {
@@ -1245,7 +1244,7 @@ impl Window {
         if unsafe { libc::ioctl(descriptor, RAMCLAIM_IOC_UNMOVABLE as _, &question) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(runs(run.clone(), |page| {
+        Ok(runs(pageblock.clone(), |page| {
             let bit = page - pageblock.start;
             unmovable[bit / 64] >> (bit % 64) & 1 == 0
         }))
@@ -1268,11 +1267,17 @@ impl Window {
         if self.mapped.len() >= MOST_STRETCHES || OLD_DRIVER.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let mut parts = self.movable_parts(pageblock, run).unwrap_or_else(|error| {
-            note_unanswered(&error);
-            Vec::new()
-        });
-        // Nothing in the run looks unmovable, so the kernel went on to empty the run, and found
+        let mut parts = vec![run.clone()];
+        // The kernel is asked only once for each pageblock. Pages that it has just failed to move
+        // can show as unmovable too, but often just one of many does, and splitting runs there
+        // would take hundreds of claims to get past a pageblock's worth of pinned pages.
+        if run == pageblock {
+            parts = self.movable_parts(pageblock).unwrap_or_else(|error| {
+                note_unanswered(&error);
+                Vec::new()
+            });
+        }
+        // Nothing in the run looked unmovable, so the kernel went on to empty the run, and found
         // out only then that it can't move something, such as a pinned page.
         if parts == [run.clone()] {
             match self.frame_flags(run) {
@@ -1310,9 +1315,8 @@ impl Window {
                 if !busy {
                     break;
                 }
-                // Asked before any wait: some pages that the kernel has just failed to move show
-                // as unmovable only until the CPU that tried puts them back on their lists, and
-                // the frames that it emptied don't stay free for long.
+                // Asked before any wait, because the frames that the kernel has just emptied don't
+                // stay free for long.
                 left.extend(self.parts_to_claim(&pageblock, &run).into_iter().rev());
             } else {
                 claimed += run.len();
