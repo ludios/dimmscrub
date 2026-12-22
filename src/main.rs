@@ -1099,7 +1099,8 @@ struct RamclaimUnmovable {
     bitmap_bytes: u64,
 }
 
-/// The longest runs of neighbouring positions in `range` for which `wanted` holds, in order.
+/// The runs of neighbouring positions in `range` for which `wanted` holds, each as long as it can
+/// be, in order.
 fn runs(range: Range<usize>, wanted: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
     for position in range {
@@ -1114,13 +1115,16 @@ fn runs(range: Range<usize>, wanted: impl Fn(usize) -> bool) -> Vec<Range<usize>
     runs
 }
 
-/// The parts of a run of frames that are worth a claim after the kernel tried to empty the run
+/// The parts of a run of frames that may be worth a claim after the kernel tried to empty the run
 /// and failed: ranges of positions in the run, in order. They are the stretches of free frames,
-/// which include all that the kernel emptied, and the stretches of frames in use that it probably
-/// didn't get to.
+/// which include what the kernel emptied, up to the first frame in use that it probably didn't
+/// get to; and one part from that frame to the end of the run, whatever its frames hold, because
+/// one claim can take free frames and movable pages together.
 /// `flags`: the FRAME_FLAGS of the run's frames, read just after the kernel failed.
 fn parts_after_failure(flags: &[u64]) -> Vec<Range<usize>> {
-    // The kernel failed at this frame, or passed over it and failed later.
+    // Probably a page that the kernel failed to move, or passed over. The page's batch began at
+    // this frame or before it, so the frames from `stuck + BATCH` on are probably in later
+    // batches. (Free frames and pages that it passed over don't count towards a batch.)
     let stuck = flags.iter().position(|flags| flags & FREE == 0).unwrap_or(flags.len());
     let mut parts = Vec::new();
     let mut start = 0;
@@ -1129,7 +1133,8 @@ fn parts_after_failure(flags: &[u64]) -> Vec<Range<usize>> {
         if stretch[0] & FREE != 0 {
             parts.push(start..end);
         } else if let Some(untried) = (start.max(stuck + BATCH)..end).find(|&frame| flags[frame] & TAIL == 0) {
-            parts.push(untried..end);
+            parts.push(untried..flags.len());
+            break;
         }
         start = end;
     }
@@ -1260,7 +1265,7 @@ impl Window {
 
     /// The parts of `run` that are worth a claim of their own, just after the kernel refused to
     /// give all of `run` (EBUSY): ranges of page positions in the window, in order, each of
-    /// SHORTEST_RUN frames or more, and shorter than `run`. None if the window has MOST_STRETCHES
+    /// SHORTEST_RUN frames or more, and shorter than `run`. Empty if the window has MOST_STRETCHES
     /// stretches of claimed frames already.
     /// `pageblock`: the page positions of the pageblock that `run` lies in.
     fn parts_to_claim(&self, pageblock: &Range<usize>, run: &Range<usize>) -> Vec<Range<usize>> {
@@ -2456,16 +2461,21 @@ mod tests {
     fn what_the_kernel_emptied_or_did_not_get_to_is_worth_a_claim() {
         let mut flags = [FREE; 512];
         assert_eq!(parts_after_failure(&flags), [0..512]);
-        // The kernel passed over two pinned pages, and emptied the rest. The second page could be
-        // one that it didn't get to.
+        // The kernel passed over two pinned pages, and emptied the rest. For all that the flags
+        // tell, it didn't get to the second page.
         flags[100] = 0;
         flags[300] = 0;
-        assert_eq!(parts_after_failure(&flags), [0..100, 101..300, 300..301, 301..512]);
+        assert_eq!(parts_after_failure(&flags), [0..100, 101..300, 300..512]);
         // It failed to move the page in frame 100, and gave up after that page's batch.
         flags[132..].fill(0);
         assert_eq!(parts_after_failure(&flags), [0..100, 101..132, 132..512]);
         // It failed to move all of the batch.
         flags[100..].fill(0);
+        assert_eq!(parts_after_failure(&flags), [0..100, 132..512]);
+        // What it didn't get to is one part, even if some of its frames are free.
+        for frame in (140..512).step_by(8) {
+            flags[frame..frame + 4].fill(FREE);
+        }
         assert_eq!(parts_after_failure(&flags), [0..100, 132..512]);
         // A claim can't start partway into a large folio.
         flags[129..144].fill(TAIL);
