@@ -19,7 +19,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -51,6 +51,18 @@ const RAMCLAIM_IOC_PAGEBLOCK_PAGES: u32 = 0x8008_C100;
 const RAMCLAIM_IOC_CLAIM:           u32 = 0x4010_C101;
 const RAMCLAIM_IOC_RETIRE:          u32 = 0x4008_C102;
 const RAMCLAIM_IOC_UNMOVABLE:       u32 = 0x4018_C103;
+/// The kernel's flags of each frame: a u64, which for frame n is at byte 8 * n.
+const FRAME_FLAGS: &str = "/proc/kpageflags";
+/// Two of them, from <linux/kernel-page-flags.h>. KPF_BUDDY: the frame is free, and in the lists
+/// that the kernel hands out memory from.
+const FREE: u64 = 1 << 10;
+/// KPF_COMPOUND_TAIL: the frame holds a page of a large folio (such as a transparent huge page),
+/// but not its first page. The kernel refuses every claim that starts at such a frame.
+const TAIL: u64 = 1 << 16;
+/// The kernel empties a run from its first frame on, this many pages at a time
+/// (COMPACT_CLUSTER_MAX), and gives up at the first batch with a page that it fails to move.
+/// Pages that it sees to be pinned before it tries don't count: it passes over them.
+const BATCH: usize = 32;
 /// The fewest frames of a run that gets a claim of its own, in a pageblock that the kernel
 /// doesn't give whole. A claim costs the kernel the same work on every CPU whatever the run's
 /// length (see `Window::claim_pageblock`), and each claimed run is a mapping of its own. On a
@@ -99,6 +111,8 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static OLD_DRIVER: AtomicBool = AtomicBool::new(false);
 /// Whether the log has an error of RAMCLAIM_IOC_UNMOVABLE that `note_unanswered` doesn't know.
 static UNANSWERED_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Whether the log has an error of reading FRAME_FLAGS.
+static FLAGS_ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
 /// The status that we published last, kept open so that it stays locked (see `Status::publish`).
 static PUBLISHED_STATUS: Mutex<Option<fs::File>> = Mutex::new(None);
 /// The speed that the scanner goes at (see `Speed::look`), as its place in `Speed::ALL`.
@@ -1085,40 +1099,41 @@ struct RamclaimUnmovable {
     bitmap_bytes: u64,
 }
 
-/// The runs of clear bits among the first `bits` bits of `bitmap` (bit `i` is bit `i % 64` of
-/// element `i / 64`), as ranges of bit positions, in order: each run ends on either side at a
-/// set bit or at an end of the `bits` bits.
-fn clear_runs(bitmap: &[u64], bits: usize) -> Vec<Range<usize>> {
-    assert!(bits <= bitmap.len() * 64, "{bits} bits in {} words", bitmap.len());
-    let mut runs = Vec::new();
-    let mut start = None;
-    for bit in 0..bits {
-        let clear = bitmap[bit / 64] >> (bit % 64) & 1 == 0;
-        if clear && start.is_none() {
-            start = Some(bit);
-        } else if !clear && let Some(first) = start.take() {
-            runs.push(first..bit);
+/// The longest runs of neighbouring positions in `range` for which `wanted` holds, in order.
+fn runs(range: Range<usize>, wanted: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for position in range {
+        if !wanted(position) {
+            continue;
         }
-    }
-    if let Some(first) = start {
-        runs.push(first..bits);
+        match runs.last_mut() {
+            Some(last) if last.end == position => last.end += 1,
+            _ => runs.push(position..position + 1),
+        }
     }
     runs
 }
 
-/// The runs of frames that the kernel may let us claim in a pageblock that it didn't give whole:
-/// ranges of frame positions in the pageblock, in order, whose frames don't hold anything that
-/// the kernel takes for unmovable now. A claim of such a run can still fail.
-/// `claims`: an open RAMCLAIM. `first_frame`: the number of the pageblock's first frame.
-/// `frames`: how many frames a pageblock has.
-/// Fails if the kernel doesn't answer, as a driver from before RAMCLAIM_IOC_UNMOVABLE doesn't.
-fn movable_runs(claims: &fs::File, first_frame: u64, frames: usize) -> io::Result<Vec<Range<usize>>> {
-    let mut unmovable = vec![0u64; frames.div_ceil(64)];
-    let question = RamclaimUnmovable { pfn: first_frame, bitmap: unmovable.as_mut_ptr() as u64, bitmap_bytes: (unmovable.len() * 8) as u64 };
-    if unsafe { libc::ioctl(claims.as_raw_fd(), RAMCLAIM_IOC_UNMOVABLE as _, &question) } != 0 {
-        return Err(io::Error::last_os_error());
+/// The parts of a run of frames that are worth a claim after the kernel tried to empty the run
+/// and failed: ranges of positions in the run, in order. They are the stretches of free frames,
+/// which include all that the kernel emptied, and the stretches of frames in use that it probably
+/// didn't get to.
+/// `flags`: the FRAME_FLAGS of the run's frames, read just after the kernel failed.
+fn parts_after_failure(flags: &[u64]) -> Vec<Range<usize>> {
+    // The kernel failed at this frame, or passed over it and failed later.
+    let stuck = flags.iter().position(|flags| flags & FREE == 0).unwrap_or(flags.len());
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for stretch in flags.chunk_by(|one, next| one & FREE == next & FREE) {
+        let end = start + stretch.len();
+        if stretch[0] & FREE != 0 {
+            parts.push(start..end);
+        } else if let Some(untried) = (start.max(stuck + BATCH)..end).find(|&frame| flags[frame] & TAIL == 0) {
+            parts.push(untried..end);
+        }
+        start = end;
     }
-    Ok(clear_runs(&unmovable, frames))
+    parts
 }
 
 /// Take note that the kernel didn't tell which frames of a pageblock can't be moved, with
@@ -1214,48 +1229,91 @@ impl Window {
         None
     }
 
-    /// Claim the pageblock at page positions `pages` of the window: all of it, or else the runs
-    /// of SHORTEST_RUN frames or more around what the kernel can't move (unless the window has
-    /// MOST_STRETCHES stretches of claimed frames already). `pacer` keeps the claims to PACE.
+    /// The parts of `run` whose frames don't hold anything that the kernel takes for unmovable
+    /// now: ranges of page positions in the window, in order. A claim of such a part can still
+    /// fail.
+    /// `pageblock`: the page positions of the pageblock that `run` lies in.
+    /// Fails if the kernel doesn't answer, as a driver from before RAMCLAIM_IOC_UNMOVABLE doesn't.
+    fn movable_parts(&self, pageblock: &Range<usize>, run: &Range<usize>) -> io::Result<Vec<Range<usize>>> {
+        let descriptor = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM").as_raw_fd();
+        let mut unmovable = vec![0u64; pageblock.len().div_ceil(64)];
+        let question = RamclaimUnmovable {
+            pfn: self.first_frame + pageblock.start as u64,
+            bitmap: unmovable.as_mut_ptr() as u64,
+            bitmap_bytes: (unmovable.len() * 8) as u64,
+        };
+        if unsafe { libc::ioctl(descriptor, RAMCLAIM_IOC_UNMOVABLE as _, &question) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(runs(run.clone(), |page| {
+            let bit = page - pageblock.start;
+            unmovable[bit / 64] >> (bit % 64) & 1 == 0
+        }))
+    }
+
+    /// The FRAME_FLAGS of the frames at page positions `run` of the window.
+    /// Fails if they can't be read, as on a kernel without CONFIG_PROC_PAGE_MONITOR.
+    fn frame_flags(&self, run: &Range<usize>) -> io::Result<Vec<u64>> {
+        let mut bytes = vec![0u8; run.len() * 8];
+        fs::File::open(FRAME_FLAGS)?.read_exact_at(&mut bytes, (self.first_frame + run.start as u64) * 8)?;
+        Ok(bytes.as_chunks().0.iter().map(|&flags| u64::from_ne_bytes(flags)).collect())
+    }
+
+    /// The parts of `run` that are worth a claim of their own, just after the kernel refused to
+    /// give all of `run` (EBUSY): ranges of page positions in the window, in order, each of
+    /// SHORTEST_RUN frames or more, and shorter than `run`. None if the window has MOST_STRETCHES
+    /// stretches of claimed frames already.
+    /// `pageblock`: the page positions of the pageblock that `run` lies in.
+    fn parts_to_claim(&self, pageblock: &Range<usize>, run: &Range<usize>) -> Vec<Range<usize>> {
+        if self.mapped.len() >= MOST_STRETCHES || OLD_DRIVER.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut parts = self.movable_parts(pageblock, run).unwrap_or_else(|error| {
+            note_unanswered(&error);
+            Vec::new()
+        });
+        // Nothing in the run looks unmovable, so the kernel went on to empty the run, and found
+        // out only then that it can't move something, such as a pinned page.
+        if parts == [run.clone()] {
+            match self.frame_flags(run) {
+                Ok(flags) => {
+                    let found = parts_after_failure(&flags).into_iter();
+                    parts = found.map(|part| run.start + part.start..run.start + part.end).collect();
+                }
+                Err(error) => {
+                    parts.clear();
+                    if !FLAGS_ERROR_LOGGED.swap(true, Ordering::Relaxed) {
+                        log(WARNING, &format!("{FRAME_FLAGS}: {error}; without it, a page that the kernel fails to move can cost all the frames of its pageblock"));
+                    }
+                }
+            }
+        }
+        parts.retain(|part| part.len() >= SHORTEST_RUN && part.len() < run.len());
+        parts
+    }
+
+    /// Claim the pageblock at page positions `pageblock` of the window: all of it, or else, as
+    /// often as the kernel refuses a run of its frames, the parts of the run that
+    /// `parts_to_claim` gives. `pacer` keeps the claims to PACE.
     /// Returns how many frames were claimed, and, unless that is all of them, an error: that of
     /// the last claim that the kernel refused, which is EBUSY where it couldn't empty the
     /// pageblock or a run; after another error, the pageblock's other runs weren't tried.
-    fn claim_pageblock(&mut self, pages: Range<usize>, pacer: &mut Pacer) -> (usize, Option<io::Error>) {
-        let Some(whole) = self.claim_run(pages.clone()) else {
-            pacer.wait(pages.len() * PAGE);
-            return (pages.len(), None);
-        };
-        // The kernel only looked at such a pageblock, or is short of memory.
-        if matches!(whole.raw_os_error(), Some(libc::ENXIO | libc::ENOMEM)) {
-            return (0, Some(whole));
-        }
-        // Asked before any wait: the pages that the kernel has just failed to move show as
-        // unmovable only until the CPU that tried puts them back on their lists.
-        let mut runs = Vec::new();
-        if whole.raw_os_error() == Some(libc::EBUSY) && self.mapped.len() < MOST_STRETCHES && !OLD_DRIVER.load(Ordering::Relaxed) {
-            let claims = self.claims.as_ref().expect("a claimed window has an open RAMCLAIM");
-            match movable_runs(claims, self.first_frame + pages.start as u64, pages.len()) {
-                Ok(found) => runs = found,
-                Err(error) => note_unanswered(&error),
-            }
-        }
-        pacer.wait(pages.len() * PAGE);
+    fn claim_pageblock(&mut self, pageblock: Range<usize>, pacer: &mut Pacer) -> (usize, Option<io::Error>) {
         let mut claimed = 0;
-        let mut refusal = whole;
-        for run in runs {
-            if STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            // The kernel has just refused the whole pageblock.
-            if run.len() < SHORTEST_RUN || run.len() == pages.len() {
-                continue;
-            }
-            if let Some(error) = self.claim_run(pages.start + run.start..pages.start + run.end) {
+        let mut refusal = None;
+        // What to claim next, from the last to the first: `claim_run` takes runs in order.
+        let mut left = vec![pageblock.clone()];
+        while let Some(run) = left.pop() {
+            if let Some(error) = self.claim_run(run.clone()) {
                 let busy = error.raw_os_error() == Some(libc::EBUSY);
-                refusal = error;
+                refusal = Some(error);
                 if !busy {
                     break;
                 }
+                // Asked before any wait: some pages that the kernel has just failed to move show
+                // as unmovable only until the CPU that tried puts them back on their lists, and
+                // the frames that it emptied don't stay free for long.
+                left.extend(self.parts_to_claim(&pageblock, &run).into_iter().rev());
             } else {
                 claimed += run.len();
             }
@@ -1263,8 +1321,11 @@ impl Window {
             // once more if it gets as far as moving pages, however short its run is: it counts
             // as a CHUNK at least, which keeps the claims of runs under 2100 a second.
             pacer.wait((run.len() * PAGE).max(CHUNK));
+            if STOP.load(Ordering::Relaxed) {
+                break;
+            }
         }
-        (claimed, Some(refusal))
+        (claimed, refusal)
     }
 
     /// Map the claimed frames, which `mapped` lists, at their place in the window's stretch of
@@ -2378,14 +2439,37 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn clear_runs_end_at_set_bits_and_at_the_ends() {
-        assert_eq!(clear_runs(&[0], 64), vec![0..64]);
-        assert_eq!(clear_runs(&[u64::MAX, u64::MAX], 128), vec![]);
-        // Frames 3 and 70 can't be moved; the 100 bits end in the middle of the second word.
-        assert_eq!(clear_runs(&[1 << 3, 1 << 6], 100), vec![0..3, 4..70, 71..100]);
-        // A run goes on from one word to the next, and set bits at both ends bound the runs.
-        assert_eq!(clear_runs(&[1 | 0b11 << 10, 1 << 63], 128), vec![1..10, 12..127]);
-        assert_eq!(clear_runs(&[], 0), vec![]);
+    fn runs_end_at_unwanted_positions_and_at_the_ends() {
+        assert_eq!(runs(0..64, |_| true), [0..64]);
+        assert_eq!(runs(0..64, |_| false), []);
+        assert_eq!(runs(5..5, |_| true), []);
+        assert_eq!(runs(0..100, |position| ![3, 70].contains(&position)), [0..3, 4..70, 71..100]);
+        // The range doesn't begin at 0, and unwanted positions at both ends bound the runs.
+        assert_eq!(runs(512..640, |position| ![512, 522, 523, 639].contains(&position)), [513..522, 524..639]);
+    }
+
+    #[test]
+    fn what_the_kernel_emptied_or_did_not_get_to_is_worth_a_claim() {
+        let mut flags = [FREE; 512];
+        assert_eq!(parts_after_failure(&flags), [0..512]);
+        // The kernel passed over two pinned pages, and emptied the rest. The second page could be
+        // one that it didn't get to.
+        flags[100] = 0;
+        flags[300] = 0;
+        assert_eq!(parts_after_failure(&flags), [0..100, 101..300, 300..301, 301..512]);
+        // It failed to move the page in frame 100, and gave up after that page's batch.
+        flags[132..].fill(0);
+        assert_eq!(parts_after_failure(&flags), [0..100, 101..132, 132..512]);
+        // It failed to move all of the batch.
+        flags[100..].fill(0);
+        assert_eq!(parts_after_failure(&flags), [0..100, 132..512]);
+        // A claim can't start partway into a large folio.
+        flags[129..144].fill(TAIL);
+        assert_eq!(parts_after_failure(&flags), [0..100, 144..512]);
+        // One huge page fills the pageblock.
+        flags.fill(TAIL);
+        flags[0] = 0;
+        assert_eq!(parts_after_failure(&flags), []);
     }
 
     #[test]

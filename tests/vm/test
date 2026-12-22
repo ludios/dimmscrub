@@ -257,23 +257,37 @@ test_memory_short() {
         fail "another window came before window 0x0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
 }
 
-# A page that the kernel can't move, and finds that out only when it tries (here, one that a pipe
-# holds a reference to), keeps its frame out of the claim, and at most its pageblock: dimmscrub
-# tests the rest of the window, and doesn't write to the page.
+# Pages that the kernel can't move, and finds that out only when it tries (here, ones that a pipe
+# holds references to), cost dimmscrub their frames, and few of the others in their pageblock:
+# dimmscrub tests the rest, and doesn't write to the pages.
 test_pinned() {
-    local address window log
-    address=$(guest 'rm -f /tmp/pin.out; setsid -f sh -c "exec python3 /dimmscrub/tests/vm/pin.py < /dev/null > /tmp/pin.out 2>&1"
-        for i in $(seq 100); do [ -s /tmp/pin.out ] && break; sleep 0.1; done; cat /tmp/pin.out')
-    [[ $address == 0x* ]] || fail "pin.py didn't give an address: $address"
+    local pin sharing pages address log
+    local -A addresses
+    # Pages of shared memory in a number that takes the kernel more than one batch to try.
+    for pin in 'private 1' 'shared 1' 'shared 40'; do
+        address=$(guest "rm -f /tmp/pin.out; setsid -f sh -c 'exec python3 /dimmscrub/tests/vm/pin.py $pin < /dev/null > /tmp/pin.out 2>&1'
+            for i in \$(seq 100); do [ -s /tmp/pin.out ] && break; sleep 0.1; done; cat /tmp/pin.out")
+        [[ $address == 0x* ]] || fail "pin.py $pin didn't give an address: $address"
+        addresses[$pin]=$address
+    done
     log=$(guest "timeout 300 $dimmscrub --passes 1 --hold 0 2>&1; true")
     grep -q '^<6>dimmscrub: pass 1: tested' <<< "$log" || fail "the pass didn't finish: $log"
-    window=$(window_of "$address" "$log")
-    grep -qE "^<7>dimmscrub: window $window: tested [1-9][0-9]* of [0-9]+ MiB, 0 flips; pageblocks left out: ([1-9]|.*; [1-9][0-9]* more claimed only in part\$)" <<< "$log" ||
-        fail "window $window, which has the pinned page at $address, wasn't tested without a pageblock or a part of one: $log"
-    # Bit b of byte n of the bitmap is frame 8 * n + b.
-    guest "python3 -c 'import sys; frame = $address // 4096; bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read(); sys.exit(frame // 8 < len(bitmap) and bitmap[frame // 8] >> frame % 8 & 1)'" ||
-        fail "dimmscrub counts the pinned page's frame at $address as tested"
-    guest 'pgrep -f "/dimmscrub/tests/vm/[p]in.py" > /dev/null' || fail "pin.py is gone: $(guest 'cat /tmp/pin.out')"
+    for pin in "${!addresses[@]}"; do
+        read -r sharing pages <<< "$pin"
+        # Bit b of byte n of the bitmap is frame 8 * n + b. Other programs in the VM can take some
+        # of the frames that the kernel empties, hence not all of the others.
+        guest "python3 -c '
+import sys
+first = ${addresses[$pin]} // 4096
+pinned = range(first, first + $pages)
+block = range(first // 512 * 512, first // 512 * 512 + 512)
+bitmap = open(\"/run/dimmscrub.tested\", \"rb\").read()
+tested = [frame for frame in block if bitmap[frame // 8] >> frame % 8 & 1]
+print(len(tested), \"frames of the pageblock tested,\", len(set(tested) & set(pinned)), \"of them pinned\")
+sys.exit(not set(tested).isdisjoint(pinned) or len(tested) < 0.9 * (512 - $pages))'" ||
+            fail "dimmscrub didn't test just the frames around the $pages pinned pages of $sharing memory at ${addresses[$pin]}: $log"
+    done
+    [[ $(guest 'pgrep -fc "/dimmscrub/tests/vm/[p]in.py"') == 3 ]] || fail "a pin.py is gone: $(guest 'cat /tmp/pin.out')"
 }
 
 # A frame that the kernel can't move and knows it can't (here, one that another program has
