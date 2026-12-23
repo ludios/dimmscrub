@@ -36,6 +36,8 @@ const PACE: f64 = 512.0 * 1024.0 * 1024.0;
 const CHUNK: usize = 256 * 1024;
 /// How long the machine is watched at a time while a window waits for it to be idle.
 const IDLE_SAMPLE: Duration = Duration::from_secs(60);
+/// How long a window that found the machine without memory to spare waits before the next look.
+const MEMORY_SAMPLE: Duration = Duration::from_secs(10);
 /// However few CPUs the machine has, it counts as idle by CPU use while under this many are busy.
 const MIN_IDLE_CPUS: f64 = 0.5;
 /// Clock ticks per second in /proc/stat, which on x86-64 is always 100.
@@ -1990,7 +1992,7 @@ impl Scanner<'_> {
             }
             let wait = match due.duration_since(now) {
                 Ok(left) if !left.is_zero() => left.min(IDLE_SAMPLE),
-                _ => Duration::from_secs(10),
+                _ => MEMORY_SAMPLE,
             };
             let activity = Activity::now();
             let end = Instant::now() + wait;
@@ -2087,8 +2089,15 @@ impl Scanner<'_> {
                 }
                 match result {
                     Ok(true) => break,
-                    // Memory was wanted elsewhere: try again once there is some to spare.
-                    Ok(false) => {}
+                    // Memory was wanted elsewhere: try again once there is some to spare. Giving
+                    // the window back may be what makes it look so at once, and claiming the
+                    // window over and over would then keep the machine short.
+                    Ok(false) => {
+                        self.status.begin(Step::AwaitingMemory, None);
+                        if !pause(MEMORY_SAMPLE) {
+                            return Ok(false);
+                        }
+                    }
                     // Not saved as done, so that a restart tries the window again.
                     Err(error) => return Err(io::Error::new(error.kind(), format!("window {address:#x}: {error}"))),
                 }

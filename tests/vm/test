@@ -252,7 +252,7 @@ test_memory_short() {
     guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$fill_mib status=none"
     await_log 'window 0x0: scan abandoned' 5
     guest 'rm /mnt/fill/x'
-    await_log 'window 0x0: tested ' 30
+    await_log 'window 0x0: tested ' 60
     guest "awk '/window 0x0: tested /{exit} /window 0x[1-9a-f][0-9a-f]*:/{exit 1}' /tmp/dimmscrub.log" ||
         fail "another window came before window 0x0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
 }
