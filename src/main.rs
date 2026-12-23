@@ -2287,10 +2287,7 @@ impl Scanner<'_> {
             }
             if !continuing {
                 number += 1;
-                // Not the start that was planned: if the machine was suspended meanwhile, or its
-                // clock was set forward, that can be days ago, and little or nothing would be left
-                // of `config.within`, so that the windows would be due although the machine is
-                // busy.
+                // Set it again in case the machine was e.g. suspended for some days
                 progress.started = SystemTime::now();
                 self.begin_pass(number, progress.started);
                 if first_of_boot {
