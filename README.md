@@ -54,6 +54,8 @@ Building dimmscrub requires Rust 1.89 or newer.
     install -m 644 docs/dimmscrub.service /etc/systemd/system/
     systemctl enable --now dimmscrub
 
+This starts a first pass that takes all the memory bandwidth it can get (see [After a boot](#after-a-boot)). Such a pass took about one minute on a machine with 60 GiB of RAM, and two minutes on one with 124 GiB.
+
 On NixOS, import `docs/dimmscrub.nix` instead. It builds dimmscrub and loads the driver, but it doesn't provide a kernel that has the driver: boot into one first, because without the driver dimmscrub exits with status 1, and the unit doesn't start it again.
 
 The log is in the journal:
@@ -62,11 +64,13 @@ The log is in the journal:
     journalctl -u dimmscrub -p info          # plus a coverage line per pass, and waits for memory
     journalctl -u dimmscrub                  # plus a few lines per window
 
+These are the flags; [When it scans](#when-it-scans) explains what counts as idle, and what memory pressure is.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--hold SECONDS` | 30 | time each pattern sits in RAM before comparison |
 | `--passes N` | 0 | exit after N passes; 0 runs forever |
-| `--every HOURS` | 11 | start passes at least this far apart (but see [When it scans](#when-it-scans)) |
+| `--every HOURS` | 11 | start passes at least this far apart, with two exceptions (see [When it scans](#when-it-scans)) |
 | `--within HOURS` | 72 | aim to finish each pass this long after it started, scanning while the machine is busy if need be; with 0, dimmscrub doesn't wait for the machine to be idle |
 | `--idle-traffic MB/S` | 2000 | the machine is idle while its DRAM traffic averages under this |
 | `--idle-cpu PERCENT` | 10 | without DRAM traffic counters, the machine is idle while less than this share of its CPU time is busy, or less than half of one CPU's time |
@@ -82,7 +86,7 @@ dimmscrub exits with status 1 when a check at start fails (for example, on a ker
 
 Passes start at least 11 hours apart (`--every`). There are two exceptions: a boot starts two passes (see [After a boot](#after-a-boot)), and `r` in `dimmscrub watch` ends the wait for the next pass. Because 11 doesn't divide 24, the passes of a mostly idle machine start at a different time each day, and RAM gets tested in the warmth of the day as well as in the cool of the night.
 
-Within a pass, dimmscrub scans whenever the machine is idle. On a busy machine, it spreads the remaining windows out, so that the pass still ends within about 72 hours of its start (`--within`).
+Within a pass, dimmscrub scans whenever the machine is idle. On a busy machine, it spreads the remaining windows out, so that the pass still ends near its *deadline*, 72 hours after its start (`--within`).
 
 The machine counts as idle while its DRAM traffic stays under `--idle-traffic`. dimmscrub reads the traffic from the CPU's memory bandwidth counters, through [resctrl](https://docs.kernel.org/filesystems/resctrl.html). Where it can't, it goes by CPU time instead: the machine is idle while less than `--idle-cpu` percent of its CPU time is busy, or less than half of one CPU's time. dimmscrub measures only while it sleeps itself, so that its own work doesn't count.
 
