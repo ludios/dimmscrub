@@ -8,6 +8,10 @@ It matters most on machines without ECC, but it's meant for every Linux machine.
 
 ![A map of physical RAM in rows of cells: green where dimmscrub has tested the RAM, and x where it couldn't. Above the map: dimmscrub, told to hurry, tested 44.4 GiB of 124.4 GiB in 70 seconds without finding a flip, and will test RAM again in 11 hours.](docs/watch.png)
 
+Over time on a running machine:
+
+![An animation of the same machine's map at the end of six scans in a row, the first of them right after a reboot and the last two days later. The first map is nearly all green, with 97% of RAM tested. In the later ones, dark green and x spread over the map, and the share falls to 93%, 91%, 88%, 87% and 87%.](docs/watch-over-time.gif)
+
 ## Requirements
 
 Mainline Linux doesn't let a program take small pieces of RAM at addresses of its choosing, so dimmscrub needs a kernel with a driver that does (see [How it works](#how-it-works)).
