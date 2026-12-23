@@ -1393,16 +1393,13 @@ impl Window {
         let mut pacer = Pacer::new();
         let mut warned = false;
         for offset in (0..bytes).step_by(pageblock) {
-            if STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            // Other programs may have taken what the machine had to spare when the window's turn
-            // came.
-            if !memory_to_spare(0) {
-                return Ok(None);
-            }
             let pages = offset / PAGE..(offset + pageblock) / PAGE;
             let (claimed, refusal) = window.claim_pageblock(pages.clone(), &mut pacer);
+            // A stop request ends the claiming of the pageblock early. Other programs may have
+            // taken what the machine had to spare when the window's turn came.
+            if STOP.load(Ordering::Relaxed) || !memory_to_spare(0) {
+                return Ok(None);
+            }
             let Some(refusal) = refusal else {
                 continue;
             };
@@ -1431,10 +1428,6 @@ impl Window {
                     window.unclaimed.other += 1 - part;
                 }
             }
-        }
-        // A stop request ends the claiming of a pageblock early too.
-        if STOP.load(Ordering::Relaxed) {
-            return Ok(None);
         }
         window.map_claimed()?;
         Ok(Some(window))
