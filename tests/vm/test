@@ -79,7 +79,7 @@ clean_up() {
         echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
         python3 /dimmscrub/tests/vm/poison.py --clear || exit 1
         modprobe ramclaim || exit 1
-        rm -f /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /run/dimmscrub.rescan /run/dimmscrub.speed* /var/lib/dimmscrub/progress
+        rm -f /tmp/dimmscrub.log /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /run/dimmscrub.rescan /run/dimmscrub.speed* /var/lib/dimmscrub/progress
         rm -rf /var/lib/dimmscrub/passes
     ' || fail "couldn't put the VM back the way it booted"
 }
@@ -146,7 +146,9 @@ test_killed_after_flip() {
         STATE_DIRECTORY=$state setsid -f sh -c 'exec $dimmscrub --hold 4 < /dev/null > /tmp/dimmscrub.log 2>&1'"
     address=$(guest 'python3 /dimmscrub/tests/vm/window.py')
     "$vm" flip "$address" 0
-    guest 'python3 /dimmscrub/tests/vm/window.py 2 > /dev/null; pkill -KILL -x dimmscrub'
+    # Both patterns of a window have the same middle frame.
+    [[ $(guest 'python3 /dimmscrub/tests/vm/window.py 2 && pkill -KILL -x dimmscrub') == "$address" ]] ||
+        fail "dimmscrub wasn't killed while the window with the flip held the second pattern: $(guest 'cat /tmp/dimmscrub.log')"
     guest "grep -q 'FLIP at physical $address' /tmp/dimmscrub.log" || fail "dimmscrub was killed before it found the flip at $address: $(guest 'cat /tmp/dimmscrub.log')"
     guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
     guest "grep -qx 'flips 1' $state/passes/1" || fail "the pass's record doesn't have the flip: $(guest "cat $state/passes/1")"
@@ -364,14 +366,16 @@ test_late_start() {
     guest "rm -rf $state; mkdir $state; echo \"\$((\$(date +%s) + 3600)) 0 \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress
         STATE_DIRECTORY=$state setsid -f sh -c 'exec $dimmscrub --hold 30 --every 24 --within 72 < /dev/null > /tmp/dimmscrub.log 2>&1'"
     await_log 'next pass in ' 10
-    # The clock is put back whatever dimmscrub does. A window that isn't due waits a minute to see
-    # that the machine is idle.
+    # The clock is put back whatever dimmscrub does, and before the echo, which would end the shell
+    # if this test had been cut short. A window that isn't due waits a minute to see that the
+    # machine is idle.
     result=$(guest "date -s '+5 days' > /dev/null
         for i in \$(seq 100); do grep -qx 'pass 1' /run/dimmscrub.status && ! grep -qx 'step Resting' /run/dimmscrub.status && break; sleep 0.1; done
         sleep 1
-        echo \"\$(sed -n 's/^step //p' /run/dimmscrub.status) \$((\$(sed -nE 's/^deadline ([0-9]+).*/\1/p' /run/dimmscrub.status) - \$(date +%s)))\"
-        date -s '-5 days' > /dev/null")
-    [[ $result =~ ^AwaitingIdle\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] > 71 * 3600)) || fail "a pass that began days late is at step, and has seconds left: $result; $(stop_dimmscrub)"
+        result=\"\$(sed -n 's/^step //p' /run/dimmscrub.status) \$((\$(sed -nE 's/^deadline ([0-9]+).*/\1/p' /run/dimmscrub.status) - \$(date +%s)))\"
+        date -s '-5 days' > /dev/null
+        echo \"\$result\"")
+    [[ $result =~ ^AwaitingIdle\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] > 71 * 3600 && BASH_REMATCH[1] <= 72 * 3600)) || fail "a pass that began days late is at step, and has seconds left: $result; $(stop_dimmscrub)"
     stop_dimmscrub > /dev/null
 }
 
