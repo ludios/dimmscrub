@@ -2635,6 +2635,14 @@ mod tests {
     }
 
     #[test]
+    fn no_two_words_of_a_pattern_are_alike() {
+        // Else two addresses that reach the same cells could hold the same value unnoticed.
+        for pattern in Pattern::pair(12345) {
+            assert_eq!((0..1 << 16).map(|index| pattern.word(index)).collect::<BTreeSet<_>>().len(), 1 << 16);
+        }
+    }
+
+    #[test]
     fn seeds_change_every_word() {
         let [one, two] = [1, 2].map(|seed| Pattern::pair(seed)[0]);
         assert!((0..1000).all(|index| one.word(index) != two.word(index)));

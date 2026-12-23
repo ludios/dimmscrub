@@ -122,16 +122,19 @@ test_inject() {
 }
 
 # A bit flipped from outside the VM in a window is reported at its physical address, and its
-# frame is retired.
+# frame is retired, whichever of the two patterns the window holds.
 test_flip() {
-    local address log
-    start_dimmscrub '--hold 4 --passes 1'
-    address=$(guest 'python3 /dimmscrub/tests/vm/window.py')
-    "$vm" flip "$address" 0
-    await_log "physical $(frame_of "$address") retired until reboot" 60
-    log=$(stop_dimmscrub)
-    grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\)" <<< "$log" || fail "dimmscrub didn't log a FLIP at $address: $log"
-    guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
+    local pattern inverted address log
+    for pattern in 1 2; do
+        [[ $pattern == 1 ]] && inverted=false || inverted=true
+        start_dimmscrub '--hold 4 --passes 1'
+        address=$(guest "python3 /dimmscrub/tests/vm/window.py $pattern")
+        "$vm" flip "$address" 0
+        await_log "physical $(frame_of "$address") retired until reboot" 60
+        log=$(stop_dimmscrub)
+        grep -qE "FLIP at physical $address: .*\(bits 0x0000000000000001\).* inverted: $inverted" <<< "$log" || fail "dimmscrub didn't log a FLIP at $address in pattern $pattern: $log"
+        guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
+    done
 }
 
 # SIGTERM during a scan ends the scan, and dimmscrub exits with status 0.
