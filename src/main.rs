@@ -36,7 +36,8 @@ const PACE: f64 = 512.0 * 1024.0 * 1024.0;
 const CHUNK: usize = 256 * 1024;
 /// How long the machine is watched at a time while a window waits for it to be idle.
 const IDLE_SAMPLE: Duration = Duration::from_secs(60);
-/// How long a window that found the machine without memory to spare waits before the next look.
+/// How long the wait before the next look for memory to spare is, for a window that is due or was
+/// given up.
 const MEMORY_SAMPLE: Duration = Duration::from_secs(10);
 /// However few CPUs the machine has, it counts as idle by CPU use while under this many are busy.
 const MIN_IDLE_CPUS: f64 = 0.5;
@@ -1780,10 +1781,10 @@ impl FromIterator<u64> for Coverage {
     }
 }
 
-/// What a pass did: the scanner's status at the pass when it was saved (after a window, or when
-/// the pass ended), and the frames that the pass tested. The state directory keeps one for each of
-/// the latest PASSES_KEPT passes, as `Status::records` / the pass's number, for viewers, and so
-/// that a restart can continue the pass.
+/// What a pass did: the scanner's status at the pass when it was saved (after a comparison that
+/// found flips, after a window, or when the pass ended), and the frames that the pass tested. The
+/// state directory keeps one for each of the latest PASSES_KEPT passes, as `Status::records` / the
+/// pass's number, for viewers, and so that a restart can continue the pass.
 struct Record {
     status: Status,
     tested: Coverage,
@@ -2245,8 +2246,7 @@ impl Scanner<'_> {
         // the clock has been set back.
         let max_rest = if progress.next > 0 { Duration::ZERO } else { self.config.every };
         progress.started = progress.started.min(now + max_rest);
-        // A boot's first pass starts now, and not at a start that was planned before the boot and
-        // went by while the machine was off.
+        // A boot's first pass starts now, not when it was planned to.
         if first_of_boot {
             progress.started = now;
         }
@@ -2257,7 +2257,7 @@ impl Scanner<'_> {
         if progress.started + self.config.within < now {
             progress.started = now;
         }
-        // Saved at once, so that a restart before the first window is done keeps the pass's start.
+        // Saved at once, so that another restart doesn't move the start again.
         // A boot's first pass is saved only with its first window: until then, the progress names
         // an earlier boot, so that such a restart begins the pass again, at Speedrun.
         if !first_of_boot {
@@ -2661,7 +2661,7 @@ mod tests {
     }
 
     #[test]
-    fn no_two_words_of_a_pattern_are_alike() {
+    fn the_words_of_a_pattern_all_differ() {
         // Else two addresses that reach the same cells could hold the same value unnoticed.
         for pattern in Pattern::pair(12345) {
             assert_eq!((0..1 << 16).map(|index| pattern.word(index)).collect::<BTreeSet<_>>().len(), 1 << 16);
