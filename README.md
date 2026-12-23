@@ -10,7 +10,7 @@ It matters most on machines without ECC, but it's meant for every Linux machine.
 
 Over time on a running machine:
 
-![An animation of the same machine's map at the end of six scans in a row, the first of them right after a reboot and the last two days later. The first map is nearly all green, with 97% of RAM tested. In the later ones, dark green and x spread over the map, and the share falls to 93%, 91%, 88%, 87% and 87%.](docs/watch-over-time.gif)
+![An animation of the same machine's map at the end of six scans in a row. The first scan began right after a reboot, and the sixth ended two days later. The first map is nearly all green, with 97% of RAM tested. The later maps have more patches of dark green, where only part of the RAM was tested, and more of x; the share of RAM tested falls to 93%, 91%, 88%, 87% and 87%.](docs/watch-over-time.gif)
 
 ## Requirements
 
