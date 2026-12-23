@@ -1490,35 +1490,53 @@ impl Window {
         unsafe { *self.start.add(word) ^= 1 << bit };
     }
 
+    /// What RAM holds in the mapped word at position `word`, whatever the CPU caches hold. This
+    /// replaces all of the word's cache line in the caches with what RAM holds.
+    fn reread(&self, word: usize) -> u64 {
+        let pointer = unsafe { self.start.add(word) };
+        unsafe { evict_from_cache(pointer.cast(), WORD) };
+        unsafe { pointer.read_volatile() }
+    }
+
     /// The mapped words that no longer hold what `fill(pattern)` stored: the first `limit` of
     /// them, and how many there are in all. Notes in `bad_pages` each page with a word that still
     /// reads wrong from RAM, until `bad_pages` has too many.
-    fn compare(&self, pattern: Pattern, limit: usize, bad_pages: &mut BadPages) -> (Vec<Flip>, usize) {
+    /// `reread` gives the second read of the mapped word at a position: `Window::reread`, except
+    /// in tests.
+    fn compare(&self, pattern: Pattern, limit: usize, bad_pages: &mut BadPages, reread: impl Fn(&Window, usize) -> u64) -> (Vec<Flip>, usize) {
+        const LINE_WORDS: usize = CACHE_LINE / WORD;
         let mut flips = Vec::new();
         let mut count = 0;
         // Flushing what has been compared would cost as much DRAM bandwidth again, while at PACE
         // the window pushes almost nothing that other programs use out of the caches.
         self.paced(|words| {
-            for word in words {
-                let pointer = unsafe { self.start.add(word) };
-                let found = unsafe { pointer.read_volatile() };
-                if found == pattern.word(word) {
+            // `words` is made of whole lines, because `mapped` is made of whole pages.
+            for line in words.step_by(LINE_WORDS) {
+                // All of the line's words before any second read, which would replace the ones
+                // that aren't read yet: where only the first read went wrong, their flips would be
+                // lost.
+                let found: [u64; LINE_WORDS] = std::array::from_fn(|index| unsafe { self.start.add(line + index).read_volatile() });
+                // Nearly every line is right, and this tells so faster than a branch for each word.
+                if (line..).zip(found).fold(0, |wrong, (word, found)| wrong | (found ^ pattern.word(word))) == 0 {
                     continue;
                 }
-                count += 1;
-                // The second read is only for the list of flips and for `bad_pages`, and neither
-                // takes more.
-                if flips.len() == limit && bad_pages.too_many() {
-                    continue;
-                }
-                // The first read left the line in the cache.
-                unsafe { evict_from_cache(pointer.cast(), WORD) };
-                let reread = unsafe { pointer.read_volatile() };
-                if reread != pattern.word(word) {
-                    bad_pages.note(word * WORD / PAGE);
-                }
-                if flips.len() < limit {
-                    flips.push(Flip { word, pattern, found, reread });
+                for (word, found) in (line..).zip(found) {
+                    if found == pattern.word(word) {
+                        continue;
+                    }
+                    count += 1;
+                    // The second read is only for the list of flips and for `bad_pages`, and
+                    // neither takes more.
+                    if flips.len() == limit && bad_pages.too_many() {
+                        continue;
+                    }
+                    let reread = reread(self, word);
+                    if reread != pattern.word(word) {
+                        bad_pages.note(word * WORD / PAGE);
+                    }
+                    if flips.len() < limit {
+                        flips.push(Flip { word, pattern, found, reread });
+                    }
                 }
             }
         });
@@ -1661,7 +1679,7 @@ fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &
         }
         status.begin(Step::Comparing, ends(paced, Speed::Speedrun));
         // A wait that was cut short may still have been long enough for a word to flip.
-        let (listed, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages);
+        let (listed, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages, Window::reread);
         report(window, &listed);
         status.flip_addresses.extend(listed.iter().map(|flip| window.address(flip.word)));
         let excess = status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
@@ -2500,9 +2518,9 @@ mod tests {
             let mut window = Window::anonymous(0, 4 * PAGE);
             let mut bad_pages = BadPages::default();
             window.fill(pattern);
-            assert_eq!(window.compare(pattern, 1, &mut bad_pages).1, 0);
+            assert_eq!(window.compare(pattern, 1, &mut bad_pages, Window::reread).1, 0);
             window.flip(700, 63);
-            let (flips, count) = window.compare(pattern, 1, &mut bad_pages);
+            let (flips, count) = window.compare(pattern, 1, &mut bad_pages, Window::reread);
             assert_eq!(count, 1);
             assert_eq!((flips[0].word, flips[0].found ^ pattern.word(700)), (700, 1 << 63));
             assert_eq!(flips[0].reread, flips[0].found);
@@ -2519,10 +2537,33 @@ mod tests {
         for word in [3, 400, 2000] {
             window.flip(word, 0);
         }
-        let (flips, count) = window.compare(pattern, 2, &mut bad_pages);
+        let (flips, count) = window.compare(pattern, 2, &mut bad_pages, Window::reread);
         assert_eq!(flips.iter().map(|flip| flip.word).collect::<Vec<_>>(), [3, 400]);
         assert_eq!(count, 3);
         assert_eq!(bad_pages.pages, BTreeSet::from([0, 3]));
+    }
+
+    #[test]
+    fn flips_of_one_cache_line_are_all_found_when_only_the_first_read_went_wrong() {
+        let mut window = Window::anonymous(0, PAGE);
+        let pattern = Pattern::pair(12345)[0];
+        window.fill(pattern);
+        for word in [8, 9, 15, 16] {
+            window.flip(word, 5);
+        }
+        // Like a read of the whole line from RAM that holds the right values.
+        let reread = |window: &Window, word: usize| {
+            for word in word / 8 * 8..word / 8 * 8 + 8 {
+                unsafe { window.start.add(word).write_volatile(pattern.word(word)) };
+            }
+            pattern.word(word)
+        };
+        let mut bad_pages = BadPages::default();
+        let (flips, count) = window.compare(pattern, 8, &mut bad_pages, reread);
+        assert_eq!(count, 4);
+        assert_eq!(flips.iter().map(|flip| flip.word).collect::<Vec<_>>(), [8, 9, 15, 16]);
+        assert!(flips.iter().all(|flip| flip.found == pattern.word(flip.word) ^ 1 << 5 && flip.reread == pattern.word(flip.word)));
+        assert!(bad_pages.pages.is_empty(), "RAM holds the right values");
     }
 
     #[test]
@@ -2542,9 +2583,9 @@ mod tests {
         assert_eq!([word(0), word(3 * page), word(8 * page - 1)], [0, 0, 0], "words that aren't mapped are left alone");
         assert_eq!([word(page), word(6 * page - 1)], [pattern.word(page), pattern.word(6 * page - 1)]);
         let mut bad_pages = BadPages::default();
-        assert_eq!(window.compare(pattern, 1, &mut bad_pages).1, 0);
+        assert_eq!(window.compare(pattern, 1, &mut bad_pages, Window::reread).1, 0);
         window.flip(5 * page + 1, 7);
-        let (flips, count) = window.compare(pattern, 4, &mut bad_pages);
+        let (flips, count) = window.compare(pattern, 4, &mut bad_pages, Window::reread);
         assert_eq!((count, flips[0].word), (1, 5 * page + 1));
         assert_eq!(bad_pages.pages, BTreeSet::from([5]));
         window.mapped.clear();
@@ -2716,7 +2757,7 @@ mod tests {
         let pattern = Pattern::pair(12345)[0];
         let started = Instant::now();
         window.fill(pattern);
-        assert_eq!(window.compare(pattern, 1, &mut BadPages::default()).1, 0);
+        assert_eq!(window.compare(pattern, 1, &mut BadPages::default(), Window::reread).1, 0);
         assert!(started.elapsed().as_secs_f64() >= 2.0 * window.bytes() as f64 / PACE);
         // The other tests don't change the speed: a change would let the lines above go too fast.
         SPEED.store(Speed::Speedrun as u8, Ordering::Relaxed);
