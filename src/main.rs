@@ -98,7 +98,7 @@ const MAX_FLIPS_LOGGED: usize = 32;
 /// The most flips whose addresses `Status` keeps.
 const MAX_FLIPS_PUBLISHED: usize = 256;
 /// More frames than this with a wrong value in one window point at unstable memory settings
-/// (timings, voltage, temperature) rather than at bad cells, so no more of them are retired.
+/// (timings, voltage, temperature) rather than at bad cells, so dimmscrub doesn't retire any more of them.
 const MAX_RETIRED: usize = 16;
 
 const DEBUG: u8 = 7;
@@ -984,8 +984,8 @@ struct Flip {
 struct BadPages {
     /// Each page's position in the window; MAX_RETIRED + 1 of them at most.
     pages: BTreeSet<usize>,
-    /// Those of them that `take_new` has given.
-    retired: BTreeSet<usize>,
+    /// Those of them that `take_new` hasn't given yet.
+    new: Vec<usize>,
 }
 
 impl BadPages {
@@ -996,20 +996,17 @@ impl BadPages {
 
     /// Note the page at position `page` in the window, unless there are `too_many` already.
     fn note(&mut self, page: usize) {
-        if !self.too_many() {
-            self.pages.insert(page);
+        if !self.too_many() && self.pages.insert(page) {
+            self.new.push(page);
         }
     }
 
-    /// The noted pages that this hasn't given before, whose frames are to be retired now; none
-    /// once there are `too_many`.
-    fn take_new(&mut self) -> Vec<usize> {
-        if self.too_many() {
-            return Vec::new();
-        }
-        let new: Vec<usize> = self.pages.difference(&self.retired).copied().collect();
-        self.retired.extend(&new);
-        new
+    /// The pages noted since the last call, whose frames are to be retired now. None, instead, on
+    /// the first call after there are `too_many`; as further pages aren't noted, later calls give
+    /// an empty list.
+    fn take_new(&mut self) -> Option<Vec<usize>> {
+        let new = std::mem::take(&mut self.new);
+        (new.is_empty() || !self.too_many()).then_some(new)
     }
 }
 
@@ -1616,17 +1613,14 @@ fn report(window: &Window, flips: &[Flip]) {
     }
 }
 
-/// Retire the frames of `window`'s `bad_pages` that aren't retired yet, unless there are too many
-/// bad pages.
+/// Retire the frames of the pages of `window` that `bad_pages` has noted since the last call, or
+/// log that there are too many bad pages for that.
 fn retire_bad_pages(window: &Window, bad_pages: &mut BadPages) {
-    if bad_pages.too_many() {
-        let mut outcome = "none are retired".to_string();
-        if !bad_pages.retired.is_empty() {
-            outcome = format!("none are retired but the {} that the first pattern found", bad_pages.retired.len());
-        }
-        log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so {outcome}"));
-    }
-    for page in bad_pages.take_new() {
+    let Some(new) = bad_pages.take_new() else {
+        log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so dimmscrub doesn't retire any more of them"));
+        return;
+    };
+    for page in new {
         window.retire(page);
     }
 }
@@ -2641,24 +2635,24 @@ mod tests {
     }
 
     #[test]
-    fn each_bad_page_is_retired_once_until_there_are_too_many() {
+    fn each_bad_page_is_given_once_until_there_are_too_many() {
         let mut bad_pages = BadPages::default();
-        for page in [7, 3] {
+        for page in [3, 7] {
             bad_pages.note(page);
         }
-        assert_eq!(bad_pages.take_new(), [3, 7]);
-        // The second pattern finds one of them again, and others up to the limit.
+        assert_eq!(bad_pages.take_new(), Some(vec![3, 7]));
+        // The second pattern finds one of them again, and another.
         for page in [7, 100] {
             bad_pages.note(page);
         }
-        assert_eq!(bad_pages.take_new(), [100]);
-        for page in 200..200 + MAX_RETIRED - 3 {
+        assert_eq!(bad_pages.take_new(), Some(vec![100]));
+        // With the earlier ones, these are one more than the limit.
+        for page in 200..200 + MAX_RETIRED - 2 {
             bad_pages.note(page);
         }
-        assert_eq!(bad_pages.take_new().len(), MAX_RETIRED - 3);
+        assert_eq!(bad_pages.take_new(), None);
         bad_pages.note(300);
-        assert_eq!(bad_pages.take_new(), []);
-        assert_eq!(bad_pages.retired.len(), MAX_RETIRED);
+        assert_eq!(bad_pages.take_new(), Some(vec![]));
     }
 
     #[test]
