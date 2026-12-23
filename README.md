@@ -13,7 +13,7 @@ It matters most on machines without ECC, but it's meant for every Linux machine.
 Mainline Linux doesn't let a program take small pieces of RAM at addresses of its choosing, so dimmscrub needs a kernel with a driver that does (see [How it works](#how-it-works)).
 
 - x86-64 with 4 KiB pages. The driver is for x86-64 only, and so is the way dimmscrub evicts what it wrote from the CPU's caches.
-- A kernel with the [ramclaim driver](https://github.com/ludios/linux/blob/prime/Documentation/misc-devices/ramclaim.rst), which is on the `prime` branch of [ludios/linux](https://github.com/ludios/linux): `CONFIG_RAMCLAIM`, which needs `CONFIG_CONTIG_ALLOC` and `CONFIG_MEMORY_FAILURE`. If the driver is a module, it must be loaded before dimmscrub starts. `docs/dimmscrub.service` does that; without that unit, run `modprobe ramclaim` first.
+- A kernel with the [ramclaim driver](https://github.com/ludios/linux/blob/prime/Documentation/misc-devices/ramclaim.rst), which is on the `prime` branch of [ludios/linux](https://github.com/ludios/linux): `CONFIG_RAMCLAIM`, which needs `CONFIG_CONTIG_ALLOC` and `CONFIG_MEMORY_FAILURE`. If the driver is a module, it must be loaded before dimmscrub starts. `docs/dimmscrub.service` does that with systemd 245 or later; with an older systemd, or without the unit, run `modprobe ramclaim` first.
 - `CONFIG_MEMORY_HOTPLUG`, without which `/sys/devices/system/memory` doesn't tell dimmscrub where RAM is.
 - Root in the initial user namespace, because opening `/dev/ramclaim` takes `CAP_SYS_ADMIN` there; root in a rootless container doesn't have it.
 - Optionally, `CONFIG_PROC_PAGE_MONITOR`, which most kernels have. With it, dimmscrub can test more of the RAM around data that the kernel fails to move.
@@ -33,7 +33,7 @@ In mainline Linux, a program can get frames of its choosing only a whole memory 
 
 dimmscrub tests RAM one *window* at a time: a stretch of physical addresses, by default at most 512 MiB long. A *pass* goes through every window that has online RAM in it, from the lowest address to the highest. For each window, dimmscrub:
 
-1. claims the window's frames, a pageblock at a time; where a pageblock has pages that the kernel can't move, dimmscrub claims the runs of 8 frames or more between them;
+1. claims the window's frames, a pageblock at a time; where a pageblock has pages that the kernel can't move, dimmscrub claims what it can of the other frames, in runs of 8 or more;
 2. writes a *pattern*, which gives each 64-bit word a value made from the word's position and from a seed that changes in every pass;
 3. flushes the pattern out of the CPU's caches with [`clflush`](https://www.felixcloutier.com/x86/clflush), so that it sits in the DRAM chips;
 4. waits `--hold` seconds (30 by default), which is the *hold*;
@@ -41,9 +41,9 @@ dimmscrub tests RAM one *window* at a time: a stretch of physical addresses, by 
 6. repeats steps 2 to 5 with the complement of the pattern, which has every bit reversed;
 7. gives back the frames that it hasn't retired.
 
-dimmscrub can't test all of RAM, because the kernel can't move every page. Such a page costs dimmscrub the page's frame, and the frames next to it that are in runs of fewer than 8. Most of these pages are the kernel's own data, such as cached directory entries, and there are more of them the longer a machine is up. On a desktop with 124 GiB of RAM and large file system caches, they took a sixth of RAM after a day and a half, in two thirds of the pageblocks.
+dimmscrub can't test all of RAM, because the kernel can't move every page. Such a page costs dimmscrub the page's frame, and the frames next to it that are in runs of fewer than 8. Most of these pages are the kernel's own data, such as cached directory entries, and there are usually more of them the longer a machine is up. On a desktop with 124 GiB of RAM and large file system caches, they took a sixth of RAM after a day and a half, in two thirds of the pageblocks.
 
-Programs' pages can be in the way too. A page that something has [pinned](https://docs.kernel.org/core-api/pin_user_pages.html), for direct I/O or a device, can't be moved; if it is part of a [transparent huge page](https://docs.kernel.org/admin-guide/mm/transhuge.html), dimmscrub leaves out the whole huge page. The kernel also refuses every frame of a pageblock that has a page of a [hugetlb pool](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html), free or in use, or a frame that the kernel reserved at boot. The log says how much of RAM each pass tested.
+Programs' pages can be in the way too. A page that something has [pinned](https://docs.kernel.org/core-api/pin_user_pages.html), for direct I/O or a device, can't be moved either, and can also cost dimmscrub up to a few dozen frames after it. If it is part of a [transparent huge page](https://docs.kernel.org/admin-guide/mm/transhuge.html), dimmscrub leaves out the whole huge page. The kernel also refuses every frame of a pageblock that has a page of a [hugetlb pool](https://docs.kernel.org/admin-guide/mm/hugetlbpage.html), free or in use, or a frame that the kernel reserved at boot. The log says how much of RAM each pass tested.
 
 ## Running
 
@@ -103,11 +103,11 @@ Root can make a pass go faster by naming a *speed* in a file, as with `echo very
 | `veryfast` | the holds: dimmscrub reads each pattern back as soon as it has written it to the whole window |
 | `speedrun` | the pace: dimmscrub claims, writes and compares as fast as it can, which takes memory bandwidth from other programs |
 
-At every speed, a window waits while memory is short. When the pass ends, the speed goes back to `normal`. A speed that is set between passes is that of the next pass. Without the holds, a pass is less likely to catch a cell that loses its value only now and then.
+At every speed, a window waits while memory is short. When the pass ends, the speed goes back to `normal`. A speed that is set between passes is that of the next pass, unless dimmscrub is restarted before then. If the file holds anything but one of these names, the speed is `normal`. Without the holds, a pass is less likely to catch a cell that loses its value only now and then.
 
 ### After a boot
 
-Soon after a boot, the kernel has put little of its own data into RAM, so a pass can usually test more of RAM than later. So the first pass after a boot goes at `speedrun`, unless you lower its speed, and when it ends, a pass at the normal speed follows without the wait of `--every`. dimmscrub gives up a pass that the boot interrupted.
+Soon after a boot, the kernel has put little of its own data into RAM, so a pass can usually test more of RAM than later. So the first pass after a boot goes at `speedrun`, unless you lower its speed, and when it ends, a pass at the normal speed follows without the wait of `--every` (unless dimmscrub was restarted during the first pass). dimmscrub gives up a pass that the boot interrupted.
 
 This needs a state directory, by which dimmscrub tells a boot from a restart. A new state directory counts as a boot, so the first pass after installing dimmscrub goes at `speedrun` too.
 
@@ -152,7 +152,7 @@ Where ECC works, the controller corrects one wrong bit in a word while dimmscrub
 
 A word with more wrong bits than ECC can correct doesn't produce a `FLIP` line either. The kernel should then kill dimmscrub with SIGBUS and retire the frame (this hasn't been tested), or it panics where the CPU can't recover from the error. The kernel log says which.
 
-A flip that dimmscrub itself reports, and that its second read confirms, is a reason to check whether ECC is on at all: some modules that claim ECC don't have it, and some motherboards don't turn it on.
+A flip that dimmscrub itself reports, and that its second read confirms, is a reason to check whether ECC is on at all, unless `--inject` made the flip: some modules that claim ECC don't have it, and some motherboards don't turn it on.
 
 ## What it can't find
 
@@ -165,11 +165,11 @@ dimmscrub can find a cell that is stuck, or that loses its value between refresh
 
 ## Patterns, and how MemTest86 and Memtest86+ differ
 
-dimmscrub's pattern gives each 64-bit word a hash (splitmix64) of the word's position in the window and of the pass's seed; its second pattern is the complement of the first. Because the values differ from word to word, two addresses in a window that the hardware wrongly sends to the same cells get different values, and one of them reads back wrong. If the two share only some cells, it can take a later pass, with another seed, to tell.
+dimmscrub's pattern gives each 64-bit word a hash (splitmix64) of the word's position in the window and of the pass's seed; its second pattern is the complement of the first. Because the values differ from word to word, two addresses in a window that the hardware wrongly sends to the same cells get different values, and one of them reads back wrong. Where the two share only some cells, their values can agree in those cells until a pass with another seed.
 
 dimmscrub can't choose which cells a pattern charges. Memory controllers usually XOR the data with a keystream that depends on the address (data scrambling), and many DRAM chips store a 1 as a charged cell in some places and as an empty cell in others. Both preserve complements, so a pattern and its complement together put both values in every cell, and a stuck bit reads wrong in one of the two, unless ECC corrects it. Memory encryption (Intel TME, AMD SME or TSME) doesn't preserve complements. There, one scan finds a given stuck bit only three times in four, and later passes, with new seeds, are likely to find it.
 
-How much the choice of patterns matters depends on the fault. A stuck bit, or a row, column or chip that returns fixed values, reads wrong under any pattern and its complement. Faults that recur at one place cause most of the errors seen in the field, as many as 95% in some of the systems that [Hwang et al. (ASPLOS 2012)](https://www.cs.toronto.edu/~bianca/papers/ASPLOS2012.pdf) studied, but many of them show up only now and then, so repeating a test matters more than the choice of patterns.
+How much the choice of patterns matters depends on the fault. A stuck bit, or a row, column or chip that returns fixed values, reads wrong under any pattern and its complement. Faults that recur at one place cause most of the errors seen in the field, as many as 95% in some of the systems that [Hwang et al. (ASPLOS 2012)](https://www.cs.toronto.edu/~bianca/papers/ASPLOS2012.pdf) studied, but many of them show up only now and then, so testing again and again finds them more surely than any choice of patterns.
 
 A weak cell whose retention depends on the values around it fails under some patterns and passes under others. In 248 DDR3 chips, [Liu et al. (ISCA 2013)](https://users.ece.cmu.edu/~omutlu/pub/dram-retention-time-characterization_isca13.pdf) found that each pattern on its own missed some of these failures, that patterns that changed in every round kept finding new ones, and that a cell's retention can change over time. dimmscrub changes its pattern in every pass too, and passes spread over months are more likely than a longer hold to catch a cell that weakens only now and then. Their experiments let cells go seconds without a refresh, though. A running machine refreshes every cell, nominally every 64 ms on DDR4 and every 32 ms on DDR5, so a cell has to be much weaker before any test sees it fail.
 
@@ -186,7 +186,7 @@ A weak cell whose retention depends on the values around it fails under some pat
 MemTest86 and Memtest86+ find faults that dimmscrub misses:
 
 - A march test, such as moving inversions, reads and checks each word just before writing it, going up through memory and then down, so it finds a cell that a write to another cell changes. dimmscrub writes the whole window before it reads any of it, so when the other cell comes earlier in the window, the changed cell's own write covers the change.
-- Their own-address tests give every word of RAM a different value at the same time, so they find two addresses far apart that the hardware sends to the same cells. dimmscrub fills one window at a time, so it misses two such addresses in different windows.
+- Their own-address tests give every word of RAM a different value at the same time, so they find two addresses far apart that the hardware sends to the same cells. dimmscrub fills one window at a time, so it misses two such addresses in different windows. Such a fault corrupts data whichever program writes to either address, dimmscrub included.
 - Their row hammer tests read a row many times to make a cell in a nearby row flip. dimmscrub doesn't, because on a running machine the nearby rows hold the kernel's or other programs' data, which a flip would corrupt.
 
 For new RAM, MemTest86 or Memtest86+ is the better test. After a change to memory settings, run one of them, and a stress test under load and heat. dimmscrub keeps testing afterwards, while the machine is in use.
@@ -207,4 +207,4 @@ With `CONFIG_MEMTEST`, the [kernel parameter](https://docs.kernel.org/admin-guid
     cargo test         # unit tests
     tests/vm/test      # runs dimmscrub as root in a NixOS VM; needs x86-64 NixOS with KVM
 
-The VM's kernel is built from a clone of [ludios/linux](https://github.com/ludios/linux) in `../linux`, beside this repository (or where `DIMMSCRUB_LINUX` says), which takes about half an hour the first time. The top of `tests/vm/vm` says how to use the VM by hand.
+The VM runs the commit of [ludios/linux](https://github.com/ludios/linux) that `tests/vm/default.nix` names, built from a clone in `../linux`, beside this repository (or where `DIMMSCRUB_LINUX` says). The first build of that kernel takes about half an hour. The top of `tests/vm/vm` says how to use the VM by hand.

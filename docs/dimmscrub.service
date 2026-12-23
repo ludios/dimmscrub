@@ -1,7 +1,6 @@
 [Unit]
 Description=Background RAM bit-flip scanner
 # dimmscrub claims RAM through /dev/ramclaim: load the driver, if it is a module, before each start.
-# systemd has modprobe@.service since version 245; with an older one, load the driver another way.
 Wants=modprobe@ramclaim.service
 After=modprobe@ramclaim.service
 
