@@ -1525,7 +1525,7 @@ impl Window {
         // Flushing what has been compared would cost as much DRAM bandwidth again, while at PACE
         // the window pushes almost nothing that other programs use out of the caches.
         self.paced(|words| {
-            // `words` is made of whole lines, because `mapped` is made of whole pages.
+            assert!(words.start.is_multiple_of(LINE_WORDS) && words.len().is_multiple_of(LINE_WORDS), "words {words:?} aren't whole cache lines");
             for line in words.step_by(LINE_WORDS) {
                 // All of the line's words before any second read, which would replace the ones
                 // that aren't read yet: where only the first read went wrong, their flips would be
