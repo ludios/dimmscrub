@@ -2277,7 +2277,7 @@ impl Scanner<'_> {
             }
             if !continuing {
                 number += 1;
-                // Set it again in case the machine was e.g. suspended for some days
+                // Set it again in case the machine was e.g. suspended for some days.
                 progress.started = SystemTime::now();
                 self.begin_pass(number, progress.started);
                 if first_of_boot {
