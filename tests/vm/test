@@ -277,6 +277,24 @@ test_memory_short() {
         fail "another window came before window 0x0 was tried again: $(guest 'cat /tmp/dimmscrub.log')"
 }
 
+# dimmscrub gives up a window, before any test of it, if memory runs short while it is claiming the
+# window, and tries the window again later.
+test_memory_short_claim() {
+    local filler
+    guest 'mkdir -p /mnt/fill; mount -t tmpfs -o size=3G tmpfs /mnt/fill'
+    # Leave 200 MiB more than a window (1 GiB, which takes 2 s to claim) plus a tenth of RAM, until
+    # the claim begins.
+    guest "dd if=/dev/zero of=/mnt/fill/x bs=1M count=$(($(available_mib) - 1024 - 500)) status=none"
+    guest 'until grep -qx "step Preparing" /run/dimmscrub.status 2> /dev/null; do sleep 0.01; done
+        dd if=/dev/zero of=/mnt/fill/y bs=1M count=400 status=none' &
+    filler=$!
+    start_dimmscrub '--hold 0 --max-window 1024'
+    await_log 'window 0x0: claim abandoned' 10
+    wait $filler
+    guest 'rm /mnt/fill/y'
+    await_log 'window 0x0: tested ' 30
+}
+
 # Pages that the kernel can't move, and finds that out only when it tries (here, ones that a pipe
 # holds references to), cost dimmscrub their frames, and few of the others in their pageblock:
 # dimmscrub tests the rest, and doesn't write to the pages.
@@ -538,7 +556,7 @@ test_speed() {
     stop_dimmscrub > /dev/null
 }
 
-all_tests=(pass inject flip killed_after_flip sigterm sigkill second_instance no_driver huge_window failed_window service hugetlb memory_short pinned held idle busy late_start progress status rescan speed)
+all_tests=(pass inject flip killed_after_flip sigterm sigkill second_instance no_driver huge_window failed_window service hugetlb memory_short memory_short_claim pinned held idle busy late_start progress status rescan speed)
 
 main() {
     if [[ ${1:-} == test_* ]]; then
