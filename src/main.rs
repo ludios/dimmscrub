@@ -1875,7 +1875,7 @@ struct Scanner<'a> {
 impl Scanner<'_> {
     /// Run both patterns for the pass's seed through `window`, with a hold (see `hold`) between write
     /// and compare. As soon as a comparison finds flips, report the first MAX_FLIPS_LOGGED of the
-    /// scan, retire the bad frames (see `retire_bad_pages`), and save the pass's record.
+    /// scan, save the pass's record, and retire the bad frames (see `retire_bad_pages`).
     /// If `inject`, one bit of the window's middle word is flipped after the first pattern is
     /// written, as a failing cell would. The status is told each step, the flips with the addresses
     /// of the reported ones, and how busy the machine was during each wait that wasn't cut short;
@@ -1920,8 +1920,9 @@ impl Scanner<'_> {
             // Not only after the second pattern: if we are killed before that, the kernel gets back
             // every frame that isn't retired, and the pass keeps only the flips that were saved.
             if all > 0 {
-                retire_bad_pages(window, &mut bad_pages);
+                // First, because no later scan could find the flips of a retired frame again.
                 self.save_record();
+                retire_bad_pages(window, &mut bad_pages);
             }
             let Some(load) = held else {
                 scanned.waits = Waits::CutShort;
