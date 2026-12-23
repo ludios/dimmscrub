@@ -137,6 +137,21 @@ test_flip() {
     done
 }
 
+# A flip that the first pattern shows is in the pass's record, and its frame is retired, even if
+# dimmscrub is killed while the window holds the second pattern.
+test_killed_after_flip() {
+    local state=/tmp/dimmscrub-test-state address
+    # The progress names this boot, whose first pass would go at speedrun, without holds.
+    guest "rm -rf $state; mkdir $state; echo \"\$(date +%s) 0 \$(cat /proc/sys/kernel/random/boot_id)\" > $state/progress
+        STATE_DIRECTORY=$state setsid -f sh -c 'exec $dimmscrub --hold 4 < /dev/null > /tmp/dimmscrub.log 2>&1'"
+    address=$(guest 'python3 /dimmscrub/tests/vm/window.py')
+    "$vm" flip "$address" 0
+    guest 'python3 /dimmscrub/tests/vm/window.py 2 > /dev/null; pkill -KILL -x dimmscrub'
+    guest "grep -q 'FLIP at physical $address' /tmp/dimmscrub.log" || fail "dimmscrub was killed before it found the flip at $address: $(guest 'cat /tmp/dimmscrub.log')"
+    guest "python3 /dimmscrub/tests/vm/poison.py $address" || fail "the frame at $address isn't retired"
+    guest "grep -qx 'flips 1' $state/passes/1" || fail "the pass's record doesn't have the flip: $(guest "cat $state/passes/1")"
+}
+
 # SIGTERM during a scan ends the scan, and dimmscrub exits with status 0.
 test_sigterm() {
     local log
@@ -519,7 +534,7 @@ test_speed() {
     stop_dimmscrub > /dev/null
 }
 
-all_tests=(pass inject flip sigterm sigkill second_instance no_driver huge_window failed_window service hugetlb memory_short pinned held idle busy late_start progress status rescan speed)
+all_tests=(pass inject flip killed_after_flip sigterm sigkill second_instance no_driver huge_window failed_window service hugetlb memory_short pinned held idle busy late_start progress status rescan speed)
 
 main() {
     if [[ ${1:-} == test_* ]]; then

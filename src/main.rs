@@ -98,7 +98,7 @@ const MAX_FLIPS_LOGGED: usize = 32;
 /// The most flips whose addresses `Status` keeps.
 const MAX_FLIPS_PUBLISHED: usize = 256;
 /// More frames than this with a wrong value in one window point at unstable memory settings
-/// (timings, voltage, temperature) rather than at bad cells, so none of them are retired.
+/// (timings, voltage, temperature) rather than at bad cells, so no more of them are retired.
 const MAX_RETIRED: usize = 16;
 
 const DEBUG: u8 = 7;
@@ -984,6 +984,8 @@ struct Flip {
 struct BadPages {
     /// Each page's position in the window; MAX_RETIRED + 1 of them at most.
     pages: BTreeSet<usize>,
+    /// Those of them that `take_new` has given.
+    retired: BTreeSet<usize>,
 }
 
 impl BadPages {
@@ -997,6 +999,17 @@ impl BadPages {
         if !self.too_many() {
             self.pages.insert(page);
         }
+    }
+
+    /// The noted pages that this hasn't given before, whose frames are to be retired now; none
+    /// once there are `too_many`.
+    fn take_new(&mut self) -> Vec<usize> {
+        if self.too_many() {
+            return Vec::new();
+        }
+        let new: Vec<usize> = self.pages.difference(&self.retired).copied().collect();
+        self.retired.extend(&new);
+        new
     }
 }
 
@@ -1603,13 +1616,17 @@ fn report(window: &Window, flips: &[Flip]) {
     }
 }
 
-/// Retire the frames of `window`'s `bad_pages`, unless there are too many of them.
-fn retire_bad_pages(window: &Window, bad_pages: &BadPages) {
+/// Retire the frames of `window`'s `bad_pages` that aren't retired yet, unless there are too many
+/// bad pages.
+fn retire_bad_pages(window: &Window, bad_pages: &mut BadPages) {
     if bad_pages.too_many() {
-        log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so none are retired"));
-        return;
+        let mut outcome = "none are retired".to_string();
+        if !bad_pages.retired.is_empty() {
+            outcome = format!("none are retired but the {} that the first pattern found", bad_pages.retired.len());
+        }
+        log(CRITICAL, &format!("more than {MAX_RETIRED} frames of the window hold wrong values; that points at unstable memory settings rather than at bad cells, so {outcome}"));
     }
-    for &page in &bad_pages.pages {
+    for page in bad_pages.take_new() {
         window.retire(page);
     }
 }
@@ -1652,61 +1669,7 @@ enum Waits {
 struct Scanned {
     /// How many words read back wrong.
     flips: usize,
-    bad_pages: BadPages,
     waits: Waits,
-}
-
-/// Run both patterns for `seed` through `window`, with a hold (see `hold`) between write and
-/// compare, and report the first MAX_FLIPS_LOGGED flips as soon as a comparison finds them.
-/// If `inject`, one bit of the window's middle word is flipped after the first pattern is
-/// written, as a failing cell would. `status` is told each step, the flips with the addresses of
-/// the reported ones, and how busy the machine was during each wait that wasn't cut short; after
-/// a wait that ends at a speed which skips the holds, it is left without a load.
-/// Returns what the scan found. A wait that is cut short ends the scan after that pattern's
-/// comparison, so the second pattern may not run.
-fn scan(window: &mut Window, config: &Config, seed: u64, inject: bool, status: &mut Status) -> Scanned {
-    // Idle until a wait says otherwise.
-    let mut scanned = Scanned { flips: 0, bad_pages: BadPages::default(), waits: Waits::Idle };
-    // How long a fill or a comparison takes at PACE.
-    let paced = Duration::from_secs_f64(window.bytes() as f64 / PACE);
-    // When a step that begins now ends, if it takes `time`: unknown from the speed that skips
-    // what takes the time.
-    let ends = |time: Duration, skipped_from: Speed| (Speed::current() < skipped_from).then(|| SystemTime::now() + time);
-    for (round, pattern) in Pattern::pair(seed).into_iter().enumerate() {
-        status.pattern = round + 1;
-        status.begin(Step::Writing, ends(paced, Speed::Speedrun));
-        window.fill(pattern);
-        if inject && round == 0 {
-            window.flip(window.middle_word().expect("a scanned window has frames"), 13);
-        }
-        status.begin(Step::Holding, ends(config.hold, Speed::VeryFast));
-        let held = hold(config);
-        // The speed as the hold left it: a higher one, if one was set meanwhile.
-        status.fastest = status.fastest.max(Speed::current());
-        if Speed::current() >= Speed::VeryFast {
-            // A skipped hold had too little time to measure in, and an earlier load is old.
-            status.load = None;
-        } else if held.is_some() {
-            status.load = held.clone();
-        }
-        status.begin(Step::Comparing, ends(paced, Speed::Speedrun));
-        // A wait that was cut short may still have been long enough for a word to flip.
-        let (listed, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut scanned.bad_pages, Window::reread);
-        report(window, &listed);
-        status.flip_addresses.extend(listed.iter().map(|flip| window.address(flip.word)));
-        let excess = status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
-        status.flip_addresses.drain(..excess);
-        status.flips += all;
-        scanned.flips += all;
-        let Some(load) = held else {
-            scanned.waits = Waits::CutShort;
-            return scanned;
-        };
-        if !load.idle {
-            scanned.waits = Waits::Busy;
-        }
-    }
-    scanned
 }
 
 /// Which physical frames have been through a complete scan.
@@ -1910,6 +1873,67 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
+    /// Run both patterns for the pass's seed through `window`, with a hold (see `hold`) between write
+    /// and compare. As soon as a comparison finds flips, report the first MAX_FLIPS_LOGGED of the
+    /// scan, retire the bad frames (see `retire_bad_pages`), and save the pass's record.
+    /// If `inject`, one bit of the window's middle word is flipped after the first pattern is
+    /// written, as a failing cell would. The status is told each step, the flips with the addresses
+    /// of the reported ones, and how busy the machine was during each wait that wasn't cut short;
+    /// after a wait that ends at a speed which skips the holds, it is left without a load.
+    /// Returns what the scan found. A wait that is cut short ends the scan after that pattern's
+    /// comparison, so the second pattern may not run.
+    fn scan(&mut self, window: &mut Window, inject: bool) -> Scanned {
+        // Idle until a wait says otherwise.
+        let mut scanned = Scanned { flips: 0, waits: Waits::Idle };
+        let mut bad_pages = BadPages::default();
+        // How long a fill or a comparison takes at PACE.
+        let paced = Duration::from_secs_f64(window.bytes() as f64 / PACE);
+        // When a step that begins now ends, if it takes `time`: unknown from the speed that skips
+        // what takes the time.
+        let ends = |time: Duration, skipped_from: Speed| (Speed::current() < skipped_from).then(|| SystemTime::now() + time);
+        for (round, pattern) in Pattern::pair(self.seed).into_iter().enumerate() {
+            self.status.pattern = round + 1;
+            self.status.begin(Step::Writing, ends(paced, Speed::Speedrun));
+            window.fill(pattern);
+            if inject && round == 0 {
+                window.flip(window.middle_word().expect("a scanned window has frames"), 13);
+            }
+            self.status.begin(Step::Holding, ends(self.config.hold, Speed::VeryFast));
+            let held = hold(self.config);
+            // The speed as the hold left it: a higher one, if one was set meanwhile.
+            self.status.fastest = self.status.fastest.max(Speed::current());
+            if Speed::current() >= Speed::VeryFast {
+                // A skipped hold had too little time to measure in, and an earlier load is old.
+                self.status.load = None;
+            } else if held.is_some() {
+                self.status.load = held.clone();
+            }
+            self.status.begin(Step::Comparing, ends(paced, Speed::Speedrun));
+            // A wait that was cut short may still have been long enough for a word to flip.
+            let (listed, all) = window.compare(pattern, MAX_FLIPS_LOGGED.saturating_sub(scanned.flips), &mut bad_pages, Window::reread);
+            report(window, &listed);
+            self.status.flip_addresses.extend(listed.iter().map(|flip| window.address(flip.word)));
+            let excess = self.status.flip_addresses.len().saturating_sub(MAX_FLIPS_PUBLISHED);
+            self.status.flip_addresses.drain(..excess);
+            self.status.flips += all;
+            scanned.flips += all;
+            // Not only after the second pattern: if we are killed before that, the kernel gets back
+            // every frame that isn't retired, and the pass keeps only the flips that were saved.
+            if all > 0 {
+                retire_bad_pages(window, &mut bad_pages);
+                self.save_record();
+            }
+            let Some(load) = held else {
+                scanned.waits = Waits::CutShort;
+                return scanned;
+            };
+            if !load.idle {
+                scanned.waits = Waits::Busy;
+            }
+        }
+        scanned
+    }
+
     /// Scan the frames that the kernel lets us claim of the window at physical address `address`.
     /// Returns whether the window has had its turn: true if the scan was completed, or none of
     /// the window's frames could be claimed; false if the claim or the scan was abandoned,
@@ -1928,17 +1952,11 @@ impl Scanner<'_> {
         publish(WINDOW_FILE, &window.frames().collect::<Coverage>().to_bytes());
         let inject = self.inject_pending;
         self.inject_pending = false;
-        let scanned = scan(&mut window, self.config, self.seed, inject, &mut self.status);
+        let scanned = self.scan(&mut window, inject);
         if scanned.flips > MAX_FLIPS_LOGGED {
             log(CRITICAL, &format!("{} further flips in this window not listed", scanned.flips - MAX_FLIPS_LOGGED));
         }
-        // At once, so that the pass keeps them even if we stop, or the scan doesn't count.
-        if scanned.flips > 0 {
-            self.save_record();
-        }
         self.idle = scanned.waits == Waits::Idle;
-        // While the frames are still ours, so that nothing else can get a bad one meanwhile.
-        retire_bad_pages(&window, &scanned.bad_pages);
         let completed = scanned.waits != Waits::CutShort;
         if completed {
             for frame in window.frames() {
@@ -2622,6 +2640,27 @@ mod tests {
         }
         assert!(bad_pages.too_many());
         assert_eq!(bad_pages.pages.len(), MAX_RETIRED + 1);
+    }
+
+    #[test]
+    fn each_bad_page_is_retired_once_until_there_are_too_many() {
+        let mut bad_pages = BadPages::default();
+        for page in [7, 3] {
+            bad_pages.note(page);
+        }
+        assert_eq!(bad_pages.take_new(), [3, 7]);
+        // The second pattern finds one of them again, and others up to the limit.
+        for page in [7, 100] {
+            bad_pages.note(page);
+        }
+        assert_eq!(bad_pages.take_new(), [100]);
+        for page in 200..200 + MAX_RETIRED - 3 {
+            bad_pages.note(page);
+        }
+        assert_eq!(bad_pages.take_new().len(), MAX_RETIRED - 3);
+        bad_pages.note(300);
+        assert_eq!(bad_pages.take_new(), []);
+        assert_eq!(bad_pages.retired.len(), MAX_RETIRED);
     }
 
     #[test]
