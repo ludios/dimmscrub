@@ -144,7 +144,7 @@ A `FLIP` line in the log gives the physical address, the value written, the valu
 
 If the second read is wrong too, dimmscrub retires the frame before it goes on to the next pattern or window, while the frame is still its own, so that nothing else can get it first. The kernel marks the frame as [poisoned](https://docs.kernel.org/mm/hwpoison.html), and counts it in `HardwareCorrupted` of `/proc/meminfo`. The frame stays out of use until reboot. The line that reports the retirement also gives a `memmap=4K$0x...` [kernel parameter](https://docs.kernel.org/admin-guide/kernel-parameters.html); add it to the kernel's command line to keep the frame out of use after reboots too (some bootloaders, such as GRUB, need the `$` escaped). A retired frame can't be moved, so later passes go around it.
 
-Once the second read has been wrong in more than 16 frames of one window, dimmscrub doesn't retire any more of them, because that many point at unstable settings rather than at bad cells. By then it can have retired up to 16 that the first pattern found. Flips that recur at one address point at a bad cell. Single flips scattered over many addresses point at timings, voltage or temperature, which retiring frames doesn't fix.
+Once the second read has been wrong in more than 16 frames of one window, dimmscrub doesn't retire any more of them, because that many point at unstable settings rather than at bad cells. Flips that recur at one address point at a bad cell. Single flips scattered over many addresses point at timings, voltage or temperature, which retiring frames doesn't fix.
 
 `--inject` takes this path too, so it retires one healthy frame until reboot.
 
