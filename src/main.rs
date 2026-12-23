@@ -1410,7 +1410,7 @@ impl Window {
                 Some(libc::EBUSY) => window.unclaimed.busy += 1 - part,
                 Some(libc::ENXIO) => window.unclaimed.absent += 1 - part,
                 Some(libc::ENOMEM) => {
-                    if !memory_to_spare((bytes - window.bytes()) as u64) {
+                    if !memory_to_spare((bytes - offset) as u64) {
                         return Ok(None);
                     }
                     // Memory is back, or it is short only where the kernel looked for it, such as
