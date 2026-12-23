@@ -636,7 +636,7 @@ struct Status {
     /// When that pass started (before the scanner did, if a restart continued the pass).
     started: SystemTime,
     /// When that pass should be over: --within after it started, or after the restart that found
-    /// it overdue; None with --within 0, which gives a pass no deadline.
+    /// it overdue; None with --within 0, with which every window is due at once.
     deadline: Option<SystemTime>,
     /// When this process began that pass or continued it.
     counted_since: SystemTime,
