@@ -1174,7 +1174,7 @@ struct Unclaimed {
     /// The pageblock isn't all online memory of one zone (ENXIO).
     absent: usize,
     /// Memory was too short: this pageblock's claim failed for that (ENOMEM), or the pageblock
-    /// came after one whose claim did, or after the machine ran out of memory to spare.
+    /// came after one whose claim did.
     short: usize,
     /// The claim failed for a reason that this program doesn't know.
     other: usize,
@@ -1361,10 +1361,12 @@ impl Window {
     /// `first_frame`, a pageblock at a time (see `claim_pageblock`), and map it. A `Pacer` keeps
     /// the claims to PACE, because the kernel moves the old contents of the frames elsewhere,
     /// even of some that it then refuses.
-    /// A stop request ends the claiming early, and so does a shortage of memory, which counts
-    /// the pageblocks that weren't tried, or of which nothing was claimed, as `Unclaimed::short`.
+    /// Returns None, and gives back what it has claimed, if we were asked to stop, or if the
+    /// machine doesn't have memory to spare any more. A claim that fails for lack of memory while
+    /// the machine has some to spare only ends the claiming early: the pageblocks that weren't
+    /// tried, or of which nothing was claimed, then count as `Unclaimed::short`.
     /// Fails if RAMCLAIM can't be used, or if the kernel refuses the address space or a mapping.
-    fn claim(first_frame: u64, bytes: usize) -> io::Result<Window> {
+    fn claim(first_frame: u64, bytes: usize) -> io::Result<Option<Window>> {
         let claims = open_ramclaim()?;
         let pageblock = pageblock_bytes(&claims)?;
         assert!(bytes > 0 && bytes.is_multiple_of(pageblock), "window of {bytes} bytes, pageblocks of {pageblock}");
@@ -1382,12 +1384,10 @@ impl Window {
             if STOP.load(Ordering::Relaxed) {
                 break;
             }
-            let left = (bytes - offset) / pageblock;
             // Other programs may have taken what the machine had to spare when the window's turn
             // came.
             if !memory_to_spare(0) {
-                window.unclaimed.short += left;
-                break;
+                return Ok(None);
             }
             let pages = offset / PAGE..(offset + pageblock) / PAGE;
             let (claimed, refusal) = window.claim_pageblock(pages.clone(), &mut pacer);
@@ -1400,9 +1400,15 @@ impl Window {
             match refusal.raw_os_error() {
                 Some(libc::EBUSY) => window.unclaimed.busy += 1 - part,
                 Some(libc::ENXIO) => window.unclaimed.absent += 1 - part,
-                // Each further claim would make the kernel look for memory again.
                 Some(libc::ENOMEM) => {
-                    window.unclaimed.short += left - part;
+                    if !memory_to_spare((bytes - window.bytes()) as u64) {
+                        return Ok(None);
+                    }
+                    // Memory is back, or it is short only where the kernel looked for it, such as
+                    // in a NUMA node or our cgroup, and may stay so: a window that is given up
+                    // for that could keep the pass from ever ending. Each further claim would
+                    // make the kernel look for memory again.
+                    window.unclaimed.short += (bytes - offset) / pageblock - part;
                     break;
                 }
                 _ => {
@@ -1414,8 +1420,12 @@ impl Window {
                 }
             }
         }
+        // A stop request ends the claiming of a pageblock early too.
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         window.map_claimed()?;
-        Ok(window)
+        Ok(Some(window))
     }
 
     /// A window of `bytes` (a multiple of the page size) of anonymous memory, all of it mapped,
@@ -1904,18 +1914,10 @@ impl Scanner<'_> {
     /// because memory is wanted elsewhere or we are stopping.
     fn scan_window(&mut self, address: u64) -> io::Result<bool> {
         self.status.begin(Step::Preparing, None);
-        let mut window = Window::claim(address / PAGE as u64, self.window_bytes as usize)?;
-        // A stop request ends the claiming early, so the window may lack frames that it could have.
-        if STOP.load(Ordering::Relaxed) {
+        let Some(mut window) = Window::claim(address / PAGE as u64, self.window_bytes as usize)? else {
+            log(DEBUG, &format!("window {address:#x}: claim abandoned, memory is wanted elsewhere or we are stopping"));
             return Ok(false);
-        }
-        // A claim that was cut short for lack of memory is given up while memory is still short,
-        // so that the window's turn comes again; if memory is back, the frames that it got are
-        // tested.
-        if window.unclaimed.short > 0 && !memory_to_spare(self.window_bytes - window.bytes() as u64) {
-            log(DEBUG, &format!("window {address:#x}: claim abandoned, memory is wanted elsewhere; {}", window.unclaimed));
-            return Ok(false);
-        }
+        };
         if window.mapped.is_empty() {
             log(DEBUG, &format!("window {address:#x}: nothing to test; {}", window.unclaimed));
             return Ok(true);
