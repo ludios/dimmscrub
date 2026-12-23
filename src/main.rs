@@ -1855,7 +1855,7 @@ struct Scanner<'a> {
     /// `--inject` was given, and a window hasn't got the flip yet.
     inject_pending: bool,
     /// Whether the machine was idle when last watched: while the last window sat in RAM, or
-    /// while a window waited for its turn.
+    /// while a window waited for its turn. False once a window was given up after that.
     idle: bool,
 }
 
@@ -2099,6 +2099,8 @@ impl Scanner<'_> {
                     // the window back may be what makes it look so at once, and claiming the
                     // window over and over would then keep the machine short.
                     Ok(false) => {
+                        // What took the memory may keep the machine busy too.
+                        self.idle = false;
                         self.status.begin(Step::AwaitingMemory, None);
                         if !pause(MEMORY_SAMPLE) {
                             return Ok(false);
