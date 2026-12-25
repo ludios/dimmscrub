@@ -375,6 +375,11 @@ impl Seen {
         }
     }
 
+    /// How many frames the memory blocks have.
+    fn frames(&self) -> u64 {
+        self.blocks.len() as u64 * self.block_frames
+    }
+
     /// Whether the pass drawn is the one that the scanner is at now.
     fn live(&self) -> bool {
         self.running && self.record.is_none()
@@ -519,33 +524,52 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
     }
 }
 
-/// The map of `seen`: `rows` rows at most, each of at most `width` characters and starting with
-/// the address of its first cell; and how many frames each cell stands for: as few (a power of
-/// two) as lets all of RAM fit. Every address has as many hex digits as the address of RAM's last
-/// frame, whatever the size of the map. With a power of two for the columns too, blocks (of the
-/// usual sizes) begin and end in the same columns from row to row. `terminal` says whether the
-/// rows go to a terminal.
-fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, u64) {
-    assert!(rows > 0, "a map has a row");
-    // No row starts above RAM's last frame, so every row's address fits in as many characters.
+/// How many hex digits, with the "0x", the address of RAM's last frame takes. No row of the map
+/// starts above that frame, so every row's address fits in as many characters.
+fn address_length(seen: &Seen) -> usize {
     let last = seen.blocks.iter().max().map_or(0, |block| ((block + 1) * seen.block_frames - 1) * PAGE as u64);
-    let label_width = format!("{last:#x}").len();
-    // The address, right-aligned, and a space.
-    let gutter = GUTTER.max(label_width + 1);
-    let columns = 1 << width.saturating_sub(gutter).max(1).ilog2();
-    let frames = seen.blocks.len() as u64 * seen.block_frames;
+    format!("{last:#x}").len()
+}
+
+/// How many characters the map leaves at the start of each of its rows, for the row's `address`.
+fn gutter(seen: &Seen) -> usize {
+    GUTTER.max(address_length(seen) + 1)
+}
+
+/// The address of the frame at `position`, as counted along the memory blocks laid end to end, as
+/// wide as the map's gutter: right-aligned, and then a space. Every address has as many hex digits
+/// as that of RAM's last frame, whatever the size of the map.
+fn address(seen: &Seen, position: u64) -> String {
+    let block = seen.blocks[(position / seen.block_frames) as usize];
+    let address = (block * seen.block_frames + position % seen.block_frames) * PAGE as u64;
+    let digits = format!("{address:#0length$x}", length = address_length(seen));
+    format!("{digits:>width$} ", width = gutter(seen) - 1)
+}
+
+/// How to lay out RAM as a map in at most `rows` rows of at most `columns` cells: how many columns
+/// it has, and how many frames each cell stands for, as few as lets all of RAM fit. Both are powers
+/// of two, so that blocks (of the usual sizes) begin and end in the same columns from row to row.
+fn layout(seen: &Seen, columns: usize, rows: usize) -> (usize, u64) {
+    assert!(columns > 0 && rows > 0, "a map has a cell");
+    let columns = 1 << columns.ilog2();
     let mut cell_frames = 1;
-    while frames.div_ceil(cell_frames) > (columns * rows) as u64 {
+    while seen.frames().div_ceil(cell_frames) > (columns * rows) as u64 {
         cell_frames *= 2;
     }
+    (columns, cell_frames)
+}
+
+/// The map of `seen`: `rows` rows at most, each of at most `width` characters and starting with
+/// the address of its first cell; and how many frames each cell stands for (see `layout`).
+/// `terminal` says whether the rows go to a terminal.
+fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, u64) {
+    let (columns, cell_frames) = layout(seen, width.saturating_sub(gutter(seen)).max(1), rows);
+    let frames = seen.frames();
     let mut lines = Vec::new();
     let row_frames = columns as u64 * cell_frames;
     for start in (0..frames).step_by(row_frames as usize) {
         let mut line = Row::new(width, terminal);
-        let block = seen.blocks[(start / seen.block_frames) as usize];
-        let address = (block * seen.block_frames + start % seen.block_frames) * PAGE as u64;
-        let label = format!("{address:#0label_width$x}");
-        line.put(DIM, &format!("{label:>0$} ", gutter - 1));
+        line.put(DIM, &address(seen, start));
         for cell in (start..frames.min(start + row_frames)).step_by(cell_frames as usize) {
             let (character, style) = look(seen, cell..frames.min(cell + cell_frames));
             line.put(style, character.encode_utf8(&mut [0; 4]));
