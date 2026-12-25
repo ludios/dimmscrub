@@ -11,6 +11,7 @@
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("dimmscrub is for x86-64 only, as the kernel's ramclaim driver is");
 
+mod sixel;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};

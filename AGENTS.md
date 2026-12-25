@@ -145,6 +145,7 @@ dimmscrub is a background scanner that tests the physical RAM of a running Linux
 
 - `src/main.rs`: the scanner, with its unit tests at the end. It publishes what it is doing in `/run/dimmscrub.status`, `.tested` and `.window`.
 - `src/watch.rs`: `dimmscrub watch` and `dimmscrub status`, which draw a map of RAM from those files; unit tests at the end.
+- `src/sixel.rs`: the encoder of the image that `dimmscrub watch` draws the map as after `p`.
 - `docs/dimmscrub.service`: the systemd unit that README.md tells users to install.
 - `docs/dimmscrub.nix`: a NixOS module that builds the package and runs it as a service.
 - `tests/vm/`: a NixOS VM where dimmscrub runs as root (`tests/vm/vm`), and the tests that run it there (`tests/vm/test`).

@@ -4,14 +4,14 @@
 
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Coverage, MAX_FLIPS_LOGGED, MAX_FLIPS_PUBLISHED, PAGE, RESCAN_FILE, Record, SPEED_FILE, STATUS_FILE, STOP, Speed, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, recorded_passes};
+use super::{Coverage, MAX_FLIPS_LOGGED, MAX_FLIPS_PUBLISHED, PAGE, RESCAN_FILE, Record, SPEED_FILE, STATUS_FILE, STOP, Speed, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, recorded_passes, sixel};
 
 // How text is drawn on a terminal, as the parameters of an SGR escape sequence.
 const PLAIN:   &str = "";
@@ -25,6 +25,25 @@ const RED:     &str = "1;31";
 /// White on red.
 const ALARM:   &str = "1;37;41";
 const REVERSE: &str = "7";
+
+/// The colors of the map's squares of pixels: each character of the map (see `look`) that has one,
+/// and its color as red, green and blue in an SGR escape sequence. Every two colors differ enough
+/// to be told apart by the color-blind too (by 11 or more, as the distance in OKLab times 100).
+const COLORS: [(char, &str); 10] = [
+    ('█', "38;2;78;207;90"),
+    ('▓', "38;2;7;146;85"),
+    ('▒', "38;2;23;86;65"),
+    ('x', "38;2;160;160;160"),
+    ('░', "38;2;30;30;30"),
+    ('B', "38;2;247;51;0"),
+    ('W', "38;2;253;228;23"),
+    ('H', "38;2;29;230;254"),
+    ('R', "38;2;203;45;232"),
+    (':', "38;2;255;255;255"),
+];
+
+/// How many pixels wide and high the map's squares can be.
+const SIDES: RangeInclusive<usize> = 1..=16;
 
 /// How many characters the map leaves at the start of each of its rows for the row's address,
 /// unless an address needs more.
@@ -414,13 +433,38 @@ impl Seen {
     }
 }
 
+/// The index in COLORS of the color of a square of pixels that stands for `character` of the map.
+fn color(character: char) -> usize {
+    // w, h and r tell how much of the cell is claimed, which the squares don't.
+    let character = match character {
+        'w' => 'W',
+        'h' => 'H',
+        'r' => 'R',
+        other => other,
+    };
+    COLORS.iter().position(|(known, _)| *known == character).expect("each character of the map has a color")
+}
+
+/// The red, green and blue of each of COLORS.
+fn palette() -> [[u8; 3]; COLORS.len()] {
+    COLORS.map(|(_, style)| {
+        let mut values = style.split(';').skip(2).map(|value| value.parse().expect("a color has numbers"));
+        std::array::from_fn(|_| values.next().expect("a color has red, green and blue"))
+    })
+}
+
 /// The legend under the map, on a picture `width` characters wide: what each character of the
 /// map means, in two groups, each under its heading: what the pass has done with a cell, and what
 /// the scanner is doing there now. `cell` is how much RAM a cell stands for, such as "128 MiB".
-/// `terminal` says whether the lines go to a terminal.
-fn legend(width: usize, terminal: bool, cell: &str) -> Vec<String> {
-    let scale = format!("{cell}/cell");
-    let tested = vec![
+/// `side` is how many pixels wide and high the map's squares are, if its cells are squares of
+/// pixels: the legend then has each square's color in place of the character. `terminal` says
+/// whether the lines go to a terminal.
+fn legend(width: usize, terminal: bool, cell: &str, side: Option<usize>) -> Vec<String> {
+    let scale = match side {
+        Some(side) => format!("{cell}/{side}x{side} px"),
+        None => format!("{cell}/cell"),
+    };
+    let mut tested = vec![
         ("█", GREEN, "all"),
         ("▓", GREEN, "most"),
         ("▒", GREEN, "some"),
@@ -429,13 +473,23 @@ fn legend(width: usize, terminal: bool, cell: &str) -> Vec<String> {
         ("B", ALARM, "flip"),
         (scale.as_str(), PLAIN, ""),
     ];
-    let window = vec![
+    let mut window = vec![
         ("W", YELLOW, "write"),
         ("H", CYAN, "hold"),
         ("R", MAGENTA, "compare"),
         ("w h r", PLAIN, "under half the cell"),
         (":", BOLD, "the rest"),
     ];
+    if side.is_some() {
+        // These squares have the colors of W, H and R.
+        window.retain(|(characters, _, _)| *characters != "w h r");
+        for (characters, style, meaning) in tested.iter_mut().chain(&mut window) {
+            if !meaning.is_empty() {
+                *style = COLORS[color(characters.chars().next().expect("an entry has a character"))].1;
+                *characters = "█";
+            }
+        }
+    }
     let mut lines = Vec::new();
     for (heading, entries) in [("Tested", tested), ("Window", window)] {
         let mut line = Row::new(width, terminal);
@@ -577,6 +631,66 @@ fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, 
         lines.push(line.finish());
     }
     (lines, cell_frames)
+}
+
+/// How to draw the map in squares of pixels.
+#[derive(Clone, Copy)]
+struct Squares {
+    /// How many pixels wide and high a square is.
+    side: usize,
+    /// How many pixels wide and high a character of the terminal is.
+    character: (usize, usize),
+}
+
+/// Pixels in the place of some of the terminal's characters.
+#[derive(PartialEq)]
+struct Image {
+    /// The lines, counted from 0, that it is in the place of, at least in part.
+    lines: Range<usize>,
+    /// The column, counted from 0, that its left edge is at.
+    column: usize,
+    /// How many pixels wide and high it is.
+    size: (usize, usize),
+    /// The escape sequence that draws it at the cursor.
+    sixels: String,
+}
+
+/// The map of `seen` in `squares` instead of characters, in the place of at most `rows` rows of at
+/// most `width` characters: the lines of characters beside it; the image, as if the first of these
+/// lines were the terminal's first; and how many frames each square stands for (see `layout`). A
+/// line has the address of the first square in the row of squares that the line's top is at, unless
+/// the line above it has that address already. `terminal` says whether the lines go to a terminal.
+fn square_map(seen: &Seen, width: usize, rows: usize, terminal: bool, squares: Squares) -> (Vec<String>, Image, u64) {
+    let gutter = gutter(seen);
+    let (character_width, character_height) = squares.character;
+    let room = (
+        width.saturating_sub(gutter).max(1) * character_width,
+        // Some terminals fill up the image's last band, which mustn't reach the line under the map.
+        (rows * character_height / sixel::BAND * sixel::BAND).max(1),
+    );
+    let side = squares.side.min(room.0).min(room.1);
+    let (columns, cell_frames) = layout(seen, room.0 / side, room.1 / side);
+    let frames = seen.frames();
+    let cells: Vec<u8> = (0..frames).step_by(cell_frames as usize).map(|start| color(look(seen, start..frames.min(start + cell_frames)).0) as u8).collect();
+    let square_rows = cells.len().div_ceil(columns);
+    let size = (columns * side, square_rows * side);
+    let mut lines = Vec::new();
+    // The row of squares whose address comes next.
+    let mut next = 0;
+    for line in 0..size.1.next_multiple_of(sixel::BAND).div_ceil(character_height).min(rows) {
+        let row = line * character_height / side;
+        // No wider than the gutter, because clearing the rest of the line would clear the image.
+        let mut text = Row::new(gutter.min(width), terminal);
+        if (next..square_rows).contains(&row) {
+            text.put(DIM, &address(seen, (row * columns) as u64 * cell_frames));
+            next = row + 1;
+        } else {
+            text.put(PLAIN, &" ".repeat(gutter));
+        }
+        lines.push(text.finish());
+    }
+    let image = Image { lines: 0..lines.len(), column: gutter, size, sixels: sixel::encode(&cells, columns, side, &palette()) };
+    (lines, image, cell_frames)
 }
 
 /// The fact of the flips that pass `status` of `seen` found, as wide as the picture (`width`
@@ -831,25 +945,35 @@ fn fact_lines(seen: &Seen, width: usize, terminal: bool, now: SystemTime) -> Vec
 }
 
 /// The picture of `seen` at time `now`, as lines of at most `width` characters: `height` lines at
-/// most, or one more if `height` is 0. `terminal` says whether the lines go to a terminal.
-fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTime) -> Vec<String> {
+/// most, or one more if `height` is 0; and the image that goes over them, if there are `squares` to
+/// draw the map in. `terminal` says whether the lines go to a terminal.
+fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTime, squares: Option<Squares>) -> (Vec<String>, Option<Image>) {
     let mut lines = fact_lines(seen, width, terminal, now);
     if seen.pass().is_none() {
         lines.truncate(height.max(1));
-        return lines;
+        return (lines, None);
     }
+    let side = squares.map(|squares| squares.side);
     // On a short picture, the map keeps a row: the legend is left out where it would leave the map
     // room for under 4 rows, and then the facts, from the last one.
     lines.truncate(height.saturating_sub(1));
     // As many lines as the legend can take: with a size as long as a cell's can be.
-    let mut below = legend(width, terminal, "1023.0 GiB").len();
+    let mut below = legend(width, terminal, "1023.0 GiB", side).len();
     if height < lines.len() + below + 4 {
         below = 0;
     }
-    let (rows, cell_frames) = map(seen, width, height.saturating_sub(lines.len() + below).max(1), terminal);
+    let room = height.saturating_sub(lines.len() + below).max(1);
+    let mut image = None;
+    let (rows, cell_frames) = if let Some(squares) = squares {
+        let (rows, drawn, cell_frames) = square_map(seen, width, room, terminal, squares);
+        image = Some(drawn);
+        (rows, cell_frames)
+    } else {
+        map(seen, width, room, terminal)
+    };
     let mut under = Vec::new();
     if below > 0 {
-        under = legend(width, terminal, &size(cell_frames * PAGE as u64));
+        under = legend(width, terminal, &size(cell_frames * PAGE as u64), side);
     }
     // A blank line above the map and another between the map and the legend, only in rows that
     // the map and the legend leave unused, so that the blank lines never make the cells larger.
@@ -858,10 +982,13 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
         blank = Some(Row::new(width, terminal).finish());
     }
     lines.extend(blank.clone());
+    if let Some(image) = &mut image {
+        image.lines = lines.len()..lines.len() + rows.len();
+    }
     lines.extend(rows);
     lines.extend(blank);
     lines.extend(under);
-    lines
+    (lines, image)
 }
 
 /// `rows` of `lines` (all of them, if they are fewer) from line `offset`, or from the last line
@@ -906,7 +1033,7 @@ fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: 
 }
 
 /// What `help` tells: each label, its style, and what it means.
-const HELP: [(&str, &str, &str); 26] = [
+const HELP: [(&str, &str, &str); 28] = [
     ("Flips",   BOLD,  "wrong values that the pass read back; at the right, other passes' flips"),
     ("Scanner", BOLD,  "what dimmscrub does now: it claims a window of RAM, writes pattern 1,"),
     ("",        PLAIN, "holds it, compares it, does the same with pattern 2, and releases"),
@@ -931,6 +1058,8 @@ const HELP: [(&str, &str, &str); 26] = [
     ("r",       BOLD,  "start the next pass now, while dimmscrub rests"),
     ("[ ]",     BOLD,  "a lower or a higher speed until the pass ends: fast skips the wait"),
     ("",        PLAIN, "for idle; veryfast, the holds as well; speedrun, the pacing as well"),
+    ("p",       BOLD,  "the map in squares of pixels, if the terminal shows sixels; or back"),
+    ("- +",     BOLD,  "smaller or bigger squares, from 1x1 to 16x16 pixels"),
     ("j k",     BOLD,  "scroll down or up"),
     ("q",       BOLD,  "quit"),
 ];
@@ -978,7 +1107,7 @@ pub fn status() -> io::Result<()> {
     let seen = Seen::read(None)?;
     let journal = !seen.flipped.is_empty();
     // On a terminal, the last line is left to the shell's prompt.
-    let mut lines = draw(&seen, width, height.saturating_sub(1 + usize::from(journal)), size.is_some(), SystemTime::now());
+    let (mut lines, _) = draw(&seen, width, height.saturating_sub(1 + usize::from(journal)), size.is_some(), SystemTime::now(), None);
     if journal {
         let mut line = Row::new(width, size.is_some());
         line.put_all(&fact("Journal", PLAIN, "journalctl -u dimmscrub -p crit".to_string()));
@@ -1030,43 +1159,98 @@ impl Drop for Terminal {
     }
 }
 
-/// Handles SIGWINCH by doing nothing: a signal with a handler interrupts `poll`, so that `watch`
-/// draws the picture in the terminal's new size at once.
-extern "C" fn on_resize(_signal: libc::c_int) {}
+/// Whether the terminal may have changed its size since `watch` last looked.
+static RESIZED: AtomicBool = AtomicBool::new(true);
+
+/// Handles SIGWINCH. A signal with a handler also interrupts `poll`, so that `watch` draws the
+/// picture in the terminal's new size at once.
+extern "C" fn on_resize(_signal: libc::c_int) {
+    RESIZED.store(true, Ordering::Relaxed);
+}
+
+/// What the terminal sent.
+#[derive(Debug, PartialEq)]
+enum Input {
+    /// A key by itself, as its byte.
+    Key(u8),
+    /// An escape sequence that began with ESC [, without these two: an arrow key, for one, or an
+    /// answer to QUESTIONS.
+    Csi(Vec<u8>),
+}
 
 /// Where the bytes that the terminal sends are in an escape sequence. An arrow key, for one,
 /// sends ESC [ A, whose [ and A aren't keys that anyone pressed.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 enum Escape {
     #[default]
     Outside,
     /// After ESC.
     Begun,
-    /// After ESC [, until the sequence's last byte, which is one from @ to ~.
-    Csi,
+    /// After ESC [ and these bytes, until the sequence's last byte, which is one from @ to ~.
+    Csi(Vec<u8>),
     /// After ESC O, which one more byte follows.
     Ss3,
 }
 
 impl Escape {
-    /// Take the next byte that the terminal sent. Returns the byte if it is a key by itself, and
-    /// None if it is a part of an escape sequence.
-    fn take(&mut self, byte: u8) -> Option<u8> {
-        let was = *self;
-        *self = match (was, byte) {
+    /// Take the next byte that the terminal sent. Returns what it completes: a key, which is a
+    /// byte outside any escape sequence, or a sequence that began with ESC [. The other sequences
+    /// are dropped.
+    fn take(&mut self, byte: u8) -> Option<Input> {
+        match (std::mem::take(self), byte) {
             // Wherever it comes: some terminals send Alt with an arrow key as ESC ESC [ A.
-            (_, 0x1b) => Escape::Begun,
-            (Escape::Begun, b'[') => Escape::Csi,
-            (Escape::Begun, b'O') => Escape::Ss3,
-            (Escape::Csi, byte) if !(0x40..=0x7e).contains(&byte) => Escape::Csi,
-            _ => Escape::Outside,
-        };
-        (was == Escape::Outside && *self == Escape::Outside).then_some(byte)
+            (_, 0x1b) => *self = Escape::Begun,
+            (Escape::Begun, b'[') => *self = Escape::Csi(Vec::new()),
+            (Escape::Begun, b'O') => *self = Escape::Ss3,
+            (Escape::Csi(mut text), byte) => {
+                text.push(byte);
+                if (0x40..=0x7e).contains(&byte) {
+                    return Some(Input::Csi(text));
+                }
+                *self = Escape::Csi(text);
+            }
+            (Escape::Outside, byte) => return Some(Input::Key(byte)),
+            (Escape::Begun | Escape::Ss3, _) => {}
+        }
+        None
+    }
+}
+
+/// Asks the terminal for its attributes (DA1), and for how many pixels its characters have. A
+/// terminal answers in what it sends as input, and doesn't answer what it doesn't know.
+const QUESTIONS: &str = "\x1b[c\x1b[16t";
+
+/// What the terminal has answered to QUESTIONS.
+#[derive(Default)]
+struct Answers {
+    /// Whether it shows sixels.
+    sixels: bool,
+    /// How many pixels wide and high its characters are.
+    character: Option<(usize, usize)>,
+}
+
+impl Answers {
+    /// Take in `sequence` (see `Input::Csi`), if it is an answer.
+    fn take(&mut self, sequence: &[u8]) {
+        let text = String::from_utf8_lossy(sequence);
+        if let Some(attributes) = text.strip_prefix('?').and_then(|rest| rest.strip_suffix('c')) {
+            // The first is the kind of terminal, and 4 among the others is for sixels.
+            self.sixels = attributes.split(';').skip(1).any(|attribute| attribute == "4");
+        } else if let Some(size) = text.strip_prefix("6;").and_then(|rest| rest.strip_suffix('t')) {
+            let sides: Vec<usize> = size.split(';').filter_map(|side| side.parse().ok()).collect();
+            if let [height, width] = sides[..] && height > 0 && width > 0 {
+                self.character = Some((width, height));
+            }
+        }
+    }
+
+    /// How many pixels wide and high the terminal's characters are, if it shows sixels.
+    fn drawable(&self) -> Option<(usize, usize)> {
+        self.character.filter(|_| self.sixels)
     }
 }
 
 /// What `watch` shows, as the keys have left it.
-#[derive(Default)]
 struct Shown {
     /// The earlier pass to draw instead of the scanner's current one.
     pass: Option<u32>,
@@ -1076,9 +1260,26 @@ struct Shown {
     help: bool,
     /// The line from which the addresses, or the help, are shown.
     offset: usize,
+    /// Whether the map is drawn in squares of pixels, if the terminal can show them.
+    pixels: bool,
+    /// How many pixels wide and high the squares are: one of SIDES.
+    side: usize,
 }
 
-/// An entry of the bar of keys: a key, or a pair of keys, each with whether it does something
+impl Default for Shown {
+    fn default() -> Shown {
+        Shown { pass: None, flips: false, help: false, offset: 0, pixels: false, side: 4 }
+    }
+}
+
+impl Shown {
+    /// Whether the map is there, and nothing in its place.
+    fn map(&self) -> bool {
+        !self.help && !self.flips
+    }
+}
+
+/// An entry of the bar of keys: a key, or keys that go together, each with whether it does something
 /// now; and the word for what they do.
 type Entry = (Vec<(u8, bool)>, &'static str);
 
@@ -1086,8 +1287,16 @@ type Entry = (Vec<(u8, bool)>, &'static str);
 /// something while the scanner rests until a time that is still to come, and hasn't been asked
 /// already (`Seen::asked`); [ and ], while the scanner runs and there is a lower or a higher
 /// speed; < and >, while there is a pass to go to (see `Seen::earlier` and `Seen::later`); j,
-/// before line `last` of what scrolls.
-fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<Entry> {
+/// before line `last` of what scrolls; - and +, while the map is in squares of pixels that can be
+/// smaller or bigger. `drawable` says whether the terminal can show such squares.
+fn keys(seen: &Seen, shown: &Shown, drawable: bool, last: usize, now: SystemTime) -> Vec<Entry> {
+    // One place for the keys of the map and those of what scrolls in its place, so that all the
+    // keys that can do something fit in 80 characters.
+    let own = if drawable && shown.map() {
+        (vec![(b'p', true), (b'-', shown.pixels && shown.side > *SIDES.start()), (b'+', shown.pixels && shown.side < *SIDES.end())], "Pixels")
+    } else {
+        (vec![(b'j', shown.offset < last), (b'k', shown.offset > 0)], "Scroll")
+    };
     vec![
         (vec![(b'q', true)], "Quit"),
         // Before the others, so that a narrow terminal cuts them off rather than this.
@@ -1098,7 +1307,7 @@ fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<Entry> 
         (vec![(b'f', true)], if shown.flips { "Map  " } else { "Flips" }),
         (vec![(b'<', seen.earlier(shown.pass).is_some()), (b'>', shown.pass.is_some())], "Pass"),
         (vec![(b'l', shown.pass.is_some())], "Live"),
-        (vec![(b'j', shown.offset < last), (b'k', shown.offset > 0)], "Scroll"),
+        own,
     ]
 }
 
@@ -1106,8 +1315,9 @@ fn keys(seen: &Seen, shown: &Shown, last: usize, now: SystemTime) -> Vec<Entry> 
 /// asks us to stop; r asks a resting scanner for its next pass at once; [ and ] set a running
 /// scanner's speed a step lower or higher; < and > go to an earlier or later pass, and l to the
 /// scanner's; f shows the addresses of the pass's flips in place of the map, and ? the help in
-/// place of the picture, both of which j and k scroll. Fails unless we are root and have a
-/// terminal.
+/// place of the picture, both of which j and k scroll; p draws the map in squares of pixels, and -
+/// and + make these smaller or bigger, if the terminal shows sixels. Fails unless we are root and
+/// have a terminal.
 pub fn watch() -> io::Result<()> {
     require_root()?;
     let _terminal = Terminal::take()?;
@@ -1120,7 +1330,11 @@ pub fn watch() -> io::Result<()> {
     let mut input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut shown = Shown::default();
     let mut escape = Escape::default();
+    let mut answers = Answers::default();
+    // The image that the terminal has.
+    let mut image: Option<Image> = None;
     while !STOP.load(Ordering::Relaxed) {
+        let resized = RESIZED.swap(false, Ordering::Relaxed);
         let (width, height) = terminal_size().unwrap_or((80, 24));
         let seen = Seen::read(shown.pass)?;
         // A record that has been deleted, or can't be read, gives way to the current pass.
@@ -1128,18 +1342,22 @@ pub fn watch() -> io::Result<()> {
             shown.pass = None;
         }
         let now = SystemTime::now();
+        let old = image.take();
         // What is shown, and the last line that it can be scrolled to.
         let (mut lines, last) = if shown.help {
             help(shown.offset, width, height - 1, true)
         } else if shown.flips {
             flip_list(&seen, shown.offset, width, height - 1, true, now)
         } else {
-            (draw(&seen, width, height - 1, true, now), 0)
+            let squares = answers.drawable().filter(|_| shown.pixels).map(|character| Squares { side: shown.side, character });
+            let lines;
+            (lines, image) = draw(&seen, width, height - 1, true, now, squares);
+            (lines, 0)
         };
         shown.offset = shown.offset.min(last);
         // The keys are on the terminal's last line.
         lines.resize_with(height - 1, || Row::new(width, true).finish());
-        let bar = keys(&seen, &shown, last, now);
+        let bar = keys(&seen, &shown, answers.drawable().is_some(), last, now);
         let mut line = Row::new(width, true);
         for (keys, word) in &bar {
             // An entry that doesn't fit is left out, with those after it.
@@ -1157,8 +1375,32 @@ pub fn watch() -> io::Result<()> {
         lines.push(line.finish());
         let may_ask = bar.iter().any(|(keys, _)| keys.contains(&(b'r', true)));
         // Between the two ?2026 sequences, a terminal that knows them doesn't show a picture
-        // that is half drawn. The lines fill the terminal, and each clears the rest of its own.
-        let picture = format!("\x1b[?2026h\x1b[H{}\x1b[?2026l", lines.join("\r\n"));
+        // that is half drawn. The lines fill the terminal, and each clears the rest of its own,
+        // except those beside an image, which would clear a part of it.
+        let mut picture = "\x1b[?2026h".to_string();
+        let place = |image: &Option<Image>| image.as_ref().map(|image| (image.lines.clone(), image.column, image.size));
+        let clear = resized || place(&old) != place(&image);
+        if clear {
+            picture += "\x1b[2J";
+        }
+        // An image can take 100 KB, so one that is there isn't sent again. The lines beside it have
+        // changed only if it has, and aren't sent again either, because tmux drops an image when
+        // one of its lines is written.
+        let kept = image.as_ref().filter(|image| !clear && old.as_ref() == Some(image));
+        for (number, line) in lines.iter().enumerate() {
+            if !kept.is_some_and(|image| image.lines.contains(&number)) {
+                picture += &format!("\x1b[{}H{line}", number + 1);
+            }
+        }
+        picture += "\x1b[?2026l";
+        // At the second ?2026, tmux draws the lines written since the first one, over any image.
+        if let Some(image) = image.as_ref().filter(|_| kept.is_none()) {
+            picture += &format!("\x1b[{};{}H{}", image.lines.start + 1, image.column + 1, image.sixels);
+        }
+        if resized {
+            // The size of a character may have changed too.
+            picture += QUESTIONS;
+        }
         let mut stdout = io::stdout().lock();
         stdout.write_all(picture.as_bytes())?;
         stdout.flush()?;
@@ -1177,13 +1419,20 @@ pub fn watch() -> io::Result<()> {
             Ok(0) | Err(_) => break,
             Ok(count) => count,
         };
-        let pressed: Vec<u8> = pressed[..count].iter().filter_map(|&byte| escape.take(byte)).collect();
+        let mut keys = Vec::new();
+        for &byte in &pressed[..count] {
+            match escape.take(byte) {
+                Some(Input::Key(key)) => keys.push(key),
+                Some(Input::Csi(sequence)) => answers.take(&sequence),
+                None => {}
+            }
+        }
         // Stepped from the speed as it is now, and not as the picture has it: since that was
         // drawn, the pass may have ended, or another viewer may have set a speed.
         let before = Speed::read();
         let mut speed = before;
         // Each in turn, so that keys pressed quickly all count.
-        for &key in &pressed {
+        for &key in &keys {
             // Another pass's addresses are shown from the latest.
             if key == b'<' && let Some(earlier) = seen.earlier(shown.pass) {
                 shown = Shown { pass: Some(earlier), offset: 0, ..shown };
@@ -1192,13 +1441,20 @@ pub fn watch() -> io::Result<()> {
             } else if key == b'l' {
                 shown = Shown { pass: None, offset: 0, ..shown };
             } else if key == b'f' {
-                shown = Shown { pass: shown.pass, flips: !shown.flips, ..Shown::default() };
+                shown = Shown { flips: !shown.flips, help: false, offset: 0, ..shown };
             } else if key == b'?' {
                 shown = Shown { help: !shown.help, offset: 0, ..shown };
             } else if key == b'j' {
                 shown.offset = (shown.offset + 1).min(last);
             } else if key == b'k' {
                 shown.offset = shown.offset.saturating_sub(1);
+            } else if key == b'p' && answers.drawable().is_some() && shown.map() {
+                shown.pixels = !shown.pixels;
+            } else if key == b'-' && shown.pixels && shown.map() {
+                shown.side = (shown.side - 1).max(*SIDES.start());
+            // = is + without Shift on many keyboards.
+            } else if (key == b'+' || key == b'=') && shown.pixels && shown.map() {
+                shown.side = (shown.side + 1).min(*SIDES.end());
             } else if (key == b'[' || key == b']') && seen.running {
                 speed = speed.stepped(key == b']');
             }
@@ -1207,14 +1463,14 @@ pub fn watch() -> io::Result<()> {
             return Err(io::Error::new(error.kind(), format!("{SPEED_FILE}: {error}")));
         }
         // Before q, which may come in the same read.
-        if may_ask && pressed.contains(&b'r') {
+        if may_ask && keys.contains(&b'r') {
             // Several viewers may ask at once, and whichever file is there asks.
             let asked = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(RESCAN_FILE);
             if let Err(error) = asked {
                 return Err(io::Error::new(error.kind(), format!("{RESCAN_FILE}: {error}")));
             }
         }
-        if pressed.contains(&b'q') {
+        if keys.contains(&b'q') {
             break;
         }
     }
@@ -1251,6 +1507,12 @@ mod tests {
         lines.iter().map(|line| line.chars().skip(GUTTER).collect()).collect::<Vec<String>>().join("|")
     }
 
+    /// The lines of the picture of `seen` whose map is in characters; the arguments are
+    /// `super::draw`'s.
+    fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTime) -> Vec<String> {
+        super::draw(seen, width, height, terminal, now, None).0
+    }
+
     /// The facts about `seen` at time `now`, on a picture 80 characters wide: the text of each
     /// line's first fact, and after " | ", of its second, if it has one.
     fn told(seen: &Seen, now: SystemTime) -> Vec<String> {
@@ -1265,7 +1527,7 @@ mod tests {
     /// The keys that do something under the picture of `seen` at time `now`.
     fn offered(seen: &Seen, now: SystemTime) -> String {
         let shown = Shown { pass: seen.record.as_ref().map(|record| record.status.pass), ..Shown::default() };
-        keys(seen, &shown, 0, now).iter().flat_map(|(keys, _)| keys).filter(|key| key.1).map(|key| char::from(key.0)).collect()
+        keys(seen, &shown, false, 0, now).iter().flat_map(|(keys, _)| keys).filter(|key| key.1).map(|key| char::from(key.0)).collect()
     }
 
     #[test]
@@ -1542,7 +1804,8 @@ mod tests {
     fn the_bytes_of_an_escape_sequence_are_not_keys() {
         let keys = |input: &[u8]| -> Vec<u8> {
             let mut escape = Escape::default();
-            input.iter().filter_map(|&byte| escape.take(byte)).collect()
+            let inputs = input.iter().filter_map(|&byte| escape.take(byte));
+            inputs.filter_map(|input| if let Input::Key(key) = input { Some(key) } else { None }).collect()
         };
         assert_eq!(keys(b"q[]"), b"q[]");
         // Up, Page Up, F1 (ESC O P), Ctrl-Down and Alt-x leave only the keys between them.
@@ -1551,7 +1814,63 @@ mod tests {
         assert_eq!(keys(b"j\x1b\x1b[Ak\x1b[1\x1b[Bq"), b"jkq");
         // A sequence that two reads share.
         let mut escape = Escape::default();
-        assert_eq!([0x1b, b'[', b'B', b'['].map(|byte| escape.take(byte)), [None, None, None, Some(b'[')]);
+        assert_eq!([0x1b, b'[', b'B', b'['].map(|byte| escape.take(byte)), [None, None, Some(Input::Csi(b"B".to_vec())), Some(Input::Key(b'['))]);
+    }
+
+    #[test]
+    fn the_terminal_tells_whether_it_shows_sixels_and_how_large_its_characters_are() {
+        let drawable = |input: &[u8]| {
+            let mut escape = Escape::default();
+            let mut answers = Answers::default();
+            for &byte in input {
+                if let Some(Input::Csi(sequence)) = escape.take(byte) {
+                    answers.take(&sequence);
+                }
+            }
+            answers.drawable()
+        };
+        // The height comes first. A key and an arrow key may come between the answers.
+        assert_eq!(drawable(b"\x1b[?62;4;22cq\x1b[A\x1b[6;20;10t"), Some((10, 20)));
+        // A VT132, a terminal without sixels, and ones that don't tell the size, or tell none.
+        for input in [&b"\x1b[?4;6c\x1b[6;20;10t"[..], b"\x1b[?62;22;44c\x1b[6;20;10t", b"\x1b[?62;4c", b"\x1b[?62;4c\x1b[6;0;0t"] {
+            assert_eq!(drawable(input), None, "{}", String::from_utf8_lossy(input).escape_debug());
+        }
+    }
+
+    #[test]
+    fn the_map_in_squares_fits_beside_its_addresses_and_over_the_legend() {
+        let mut seen = seen();
+        let now = SystemTime::now();
+        // Characters of 10 by 20 pixels, 16 of them beside the addresses: with squares of 5 pixels, all
+        // of RAM's 32 frames fit in a row; with squares of 16, only 8 do.
+        let (lines, image, cell_frames) = square_map(&seen, GUTTER + 16, 4, false, Squares { side: 5, character: (10, 20) });
+        assert_eq!((lines.as_slice(), image.size, cell_frames), (&["      0x00000 ".to_string()][..], (160, 5), 1));
+        let (lines, image, cell_frames) = square_map(&seen, GUTTER + 16, 4, false, Squares { side: 16, character: (10, 20) });
+        // The rows of squares start at 0, 16, 32 and 48 pixels, and the lines at 0, 20 and 40 (and 60).
+        assert_eq!(lines, ["      0x00000 ", "      0x08000 ", "      0x10000 ", "      0x20000 "]);
+        assert_eq!((image.size, cell_frames), ((128, 64), 1));
+        assert_eq!(palette()[color('B')], [247, 51, 0]);
+        let cells: Vec<u8> = "█████████WxxxxxxWWW:::::█B░░░░░░".chars().map(|character| color(character) as u8).collect();
+        assert!(image.sixels == sixel::encode(&cells, 8, 16, &palette()));
+        // Lines closer together than the rows of squares: an address that the line above has isn't
+        // told again. The image of 64 pixels may be filled up to 66, so it takes a ninth line.
+        let (lines, ..) = square_map(&seen, GUTTER + 16, 9, false, Squares { side: 16, character: (8, 8) });
+        assert_eq!(lines, ["      0x00000 ", "              ", "      0x08000 ", "              ", "      0x10000 ", "              ", "      0x20000 ", "              ", "              "]);
+        // At every size, the image stays in the map's place, and the picture in the terminal.
+        seen.blocks = (0..5000).collect();
+        for side in SIDES {
+            for (width, height) in [(80, 23), (140, 50), (20, 9), (16, 1)] {
+                for character in [(10, 20), (7, 13), (4, 6)] {
+                    let (lines, image) = super::draw(&seen, width, height, false, now, Some(Squares { side, character }));
+                    let image = image.expect("there is an image");
+                    let case = format!("squares of {side} on {width}x{height} characters of {character:?}: {:?} at column {} of lines {:?} in {lines:?}", image.size, image.column, image.lines);
+                    assert!(lines.len() <= height && lines.iter().all(|line| line.chars().count() <= width), "{case}");
+                    assert!(lines[image.lines.start].trim_start().starts_with("0x") && lines[image.lines.clone()].iter().all(|line| line.chars().count() == image.column), "{case}");
+                    assert!(image.size.1.next_multiple_of(sixel::BAND) <= image.lines.len() * character.1, "{case}");
+                    assert!(image.column * character.0 + image.size.0 <= width * character.0, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1567,11 +1886,11 @@ mod tests {
 
     #[test]
     fn the_legend_breaks_between_its_entries() {
-        assert_eq!(legend(80, false, "128 MiB"), [
+        assert_eq!(legend(80, false, "128 MiB", None), [
             "Tested █ all  ▓ most  ▒ some  x none  ░ not reached  B flip  128 MiB/cell",
             "Window W write  H hold  R compare  w h r under half the cell  : the rest",
         ]);
-        assert_eq!(legend(40, false, "128 MiB"), [
+        assert_eq!(legend(40, false, "128 MiB", None), [
             "Tested █ all  ▓ most  ▒ some  x none",
             "       ░ not reached  B flip",
             "       128 MiB/cell",
@@ -1579,6 +1898,11 @@ mod tests {
             "       w h r under half the cell",
             "       : the rest",
         ]);
+        assert_eq!(legend(80, false, "128 KiB", Some(4)), [
+            "Tested █ all  █ most  █ some  █ none  █ not reached  █ flip  128 KiB/4x4 px",
+            "Window █ write  █ hold  █ compare  █ the rest",
+        ]);
+        assert!(legend(80, true, "128 KiB", Some(4))[1].contains(&format!("\x1b[0;{}m█\x1b[0;m write", COLORS[color('W')].1)));
     }
 
     #[test]
@@ -1682,8 +2006,17 @@ mod tests {
         let (lines, _) = flip_list(&seen, 9, 80, 8, false, now);
         assert_eq!(lines[4..6], ["0x7000          0x6000          0x5000          0x4000          0x3000", "0x2000          0x1000"]);
         let shown = Shown { flips: true, offset: 1, ..Shown::default() };
-        assert_eq!(keys(&seen, &shown, 1, now)[4], (vec![(b'f', true)], "Map  "));
-        assert_eq!(keys(&seen, &shown, 1, now)[7], (vec![(b'j', false), (b'k', true)], "Scroll"));
+        assert_eq!(keys(&seen, &shown, true, 1, now)[4], (vec![(b'f', true)], "Map  "));
+        assert_eq!(keys(&seen, &shown, true, 1, now)[7], (vec![(b'j', false), (b'k', true)], "Scroll"));
+        // The map has the keys of its squares in the same place, where the terminal can show these.
+        let mut shown = Shown::default();
+        assert_eq!(keys(&seen, &shown, false, 0, now)[7].1, "Scroll");
+        assert_eq!(keys(&seen, &shown, true, 0, now)[7], (vec![(b'p', true), (b'-', false), (b'+', false)], "Pixels"));
+        shown.pixels = true;
+        for (side, smaller, bigger) in [(1, false, true), (4, true, true), (16, true, false)] {
+            shown.side = side;
+            assert_eq!(keys(&seen, &shown, true, 0, now)[7].0, [(b'p', true), (b'-', smaller), (b'+', bigger)]);
+        }
         // The help fits a picture of 80 characters, and scrolls on a shorter one.
         assert!(HELP.iter().all(|entry| LABEL + entry.2.chars().count() <= 80 && entry.0.chars().count() < LABEL));
         let (lines, last) = help(0, 80, 40, false);

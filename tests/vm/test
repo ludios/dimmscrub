@@ -474,9 +474,10 @@ test_progress() {
 }
 
 # `dimmscrub status` draws a pass in progress: first a held window, then tested frames. `dimmscrub
-# watch` draws on a terminal until q is pressed; ? shows its help, and f the addresses of the
-# pass's flips. `status` says when nothing is published, and when the scanner has gone. Only root
-# may read what the scanner publishes.
+# watch` draws on a terminal until q is pressed; ? shows its help, f the addresses of the pass's
+# flips, and p the map as an image, if the terminal answers that it shows sixels. `status` says
+# when nothing is published, and when the scanner has gone. Only root may read what the scanner
+# publishes.
 test_status() {
     local picture
     picture=$(guest "$binary status")
@@ -502,6 +503,11 @@ test_status() {
     [[ $picture == *'Tested'*' Quit'*exit=0 ]] || fail "watch didn't draw the pass, or didn't end when q was pressed: $picture"
     picture=$(guest "(sleep 2; printf '?'; sleep 2; printf '?f'; sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *' Back'*'listed, the latest first'*' Map'*exit=0 ]] || fail "? and f in watch didn't show the help, and then the addresses of the flips: $picture"
+    # The answers of a terminal that shows sixels and has characters of 10 by 20 pixels, and then p.
+    picture=$(guest "(sleep 2; printf '\033[?62;4c\033[6;20;10tp'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; echo exit=\$?")
+    [[ $picture == *'/4x4 px'*$'\033P0;1q"1;1;'*exit=0 ]] || fail "p in watch didn't draw the map as an image: $picture"
+    picture=$(guest "(sleep 2; printf p; sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
+    [[ $picture == *exit=0 && $picture != *$'\033P'* ]] || fail "p in watch drew an image on a terminal that didn't say it shows sixels: $picture"
     stop_dimmscrub > /dev/null
     picture=$(guest "$binary status")
     grep -qE '^Scanner +stopped ' <<< "$picture" || fail "status didn't say that the scanner has stopped: $picture"

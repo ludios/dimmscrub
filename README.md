@@ -130,6 +130,7 @@ Both need root, because the map is made of physical frame numbers, which the ker
 - `[` and `]` lower and raise the [speed](#speeds) until the pass ends.
 - `<` and `>` show an earlier or a later pass of those that dimmscrub keeps a record of, and `l` goes back to the pass that dimmscrub is at.
 - `f` lists the addresses of the pass's latest flips (up to 256) in place of the map.
+- `p` draws the map in squares of pixels instead of characters, or goes back to characters. `-` and `+` make the squares smaller or bigger, from 1x1 to 16x16 pixels. Each square stands for less RAM when the squares are smaller, so the map shows more detail. These keys are there only in a terminal that shows [sixels](https://en.wikipedia.org/wiki/Sixel), such as foot, Konsole, or VS Code's terminal with its setting `terminal.integrated.enableImages` on.
 
 The map is physical RAM in address order, one memory block after another, without the gaps between blocks. Every cell stands for the same amount of RAM, which the legend under the map tells. A cell shows the first of these that applies to it:
 
@@ -139,6 +140,8 @@ The map is physical RAM in address order, one memory block after another, withou
 - `:`: the cell has frames in the window that dimmscrub is at.
 - `x`: the pass got past the cell and couldn't claim any of its frames.
 - `░`: the pass hasn't reached the cell yet.
+
+A square of pixels has a color for each of these, which the legend shows. The colors don't tell whether dimmscrub has claimed under half of a square's frames.
 
 Between passes, the picture is of the pass that ended (even after a restart). After dimmscrub has stopped, the picture keeps what it had tested.
 
