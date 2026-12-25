@@ -582,7 +582,7 @@ fn look(seen: &Seen, cell: Range<u64>) -> (char, &'static str) {
 /// How many hex digits, with the "0x", the address of RAM's last frame takes. No row of the map
 /// starts above that frame, so every row's address fits in as many characters.
 fn address_length(seen: &Seen) -> usize {
-    let last = seen.blocks.iter().max().map_or(0, |block| ((block + 1) * seen.block_frames - 1) * PAGE as u64);
+    let last = seen.blocks.last().map_or(0, |block| ((block + 1) * seen.block_frames - 1) * PAGE as u64);
     format!("{last:#x}").len()
 }
 
@@ -637,61 +637,84 @@ fn map(seen: &Seen, width: usize, rows: usize, terminal: bool) -> (Vec<String>, 
 /// How to draw the map in squares of pixels.
 #[derive(Clone, Copy)]
 struct Squares {
-    /// How many pixels wide and high a square is.
+    /// How many pixels wide and high a square is, unless there is less room.
     side: usize,
     /// How many pixels wide and high a character of the terminal is.
     character: (usize, usize),
+    /// How many pixels wide and high an image can be, if the terminal has told.
+    limit: Option<(usize, usize)>,
 }
 
-/// Pixels in the place of some of the terminal's characters.
+/// The map as an image, and the characters beside it.
 #[derive(PartialEq)]
 struct Image {
-    /// The lines, counted from 0, that it is in the place of, at least in part.
-    lines: Range<usize>,
+    place: Place,
+    /// The escape sequence that draws the image at the cursor.
+    sixels: String,
+}
+
+/// What is the same for two images only if the second one leaves nothing of the first to be seen,
+/// and the characters beside them are the same too.
+#[derive(PartialEq)]
+struct Place {
+    /// The line, counted from 0, that the image's top is at.
+    line: usize,
+    /// The characters to the left of the image, on each line that it is in the place of, at least
+    /// in part.
+    beside: Vec<String>,
     /// The column, counted from 0, that its left edge is at.
     column: usize,
     /// How many pixels wide and high it is.
     size: (usize, usize),
-    /// The escape sequence that draws it at the cursor.
-    sixels: String,
+    /// How many pixels wide and high its squares are.
+    side: usize,
+    /// How many squares it has. Its last row can have fewer than the others.
+    count: usize,
 }
 
-/// The map of `seen` in `squares` instead of characters, in the place of at most `rows` rows of at
-/// most `width` characters: the lines of characters beside it; the image, as if the first of these
-/// lines were the terminal's first; and how many frames each square stands for (see `layout`). A
-/// line has the address of the first square in the row of squares that the line's top is at, unless
-/// the line above it has that address already. `terminal` says whether the lines go to a terminal.
-fn square_map(seen: &Seen, width: usize, rows: usize, terminal: bool, squares: Squares) -> (Vec<String>, Image, u64) {
-    let gutter = gutter(seen);
+impl Place {
+    /// The lines, counted from 0, that the image is in the place of, at least in part.
+    fn lines(&self) -> Range<usize> {
+        self.line..self.line + self.beside.len()
+    }
+}
+
+/// The map of `seen` in `squares` instead of characters, in the place of at most `rows` rows of
+/// `width` characters, which is more than the gutter takes: the image, as if its first line were
+/// the terminal's first; and how many frames each square stands for (see `layout`). A line beside
+/// it has the address of the first square in the row of squares that the line's top is at, unless
+/// the line above has that address already. `terminal` says whether the lines go to a terminal.
+fn square_map(seen: &Seen, width: usize, rows: usize, terminal: bool, squares: Squares) -> (Image, u64) {
+    let column = gutter(seen);
+    assert!(width > column && rows > 0, "the map has room");
     let (character_width, character_height) = squares.character;
-    let room = (
-        width.saturating_sub(gutter).max(1) * character_width,
-        // Some terminals fill up the image's last band, which mustn't reach the line under the map.
-        (rows * character_height / sixel::BAND * sixel::BAND).max(1),
-    );
-    let side = squares.side.min(room.0).min(room.1);
-    let (columns, cell_frames) = layout(seen, room.0 / side, room.1 / side);
+    let limit = squares.limit.unwrap_or((usize::MAX, usize::MAX));
+    let room_width = ((width - column) * character_width).min(limit.0);
+    // Some terminals fill up the image's last band, which mustn't reach the line under the map.
+    let room_height = (rows * character_height).min(limit.1) / sixel::BAND * sixel::BAND;
+    let side = squares.side.min(room_width).min(room_height);
+    let (columns, cell_frames) = layout(seen, room_width / side, room_height / side);
     let frames = seen.frames();
     let cells: Vec<u8> = (0..frames).step_by(cell_frames as usize).map(|start| color(look(seen, start..frames.min(start + cell_frames)).0) as u8).collect();
     let square_rows = cells.len().div_ceil(columns);
     let size = (columns * side, square_rows * side);
-    let mut lines = Vec::new();
+    let mut beside = Vec::new();
     // The row of squares whose address comes next.
     let mut next = 0;
-    for line in 0..size.1.next_multiple_of(sixel::BAND).div_ceil(character_height).min(rows) {
+    for line in 0..size.1.next_multiple_of(sixel::BAND).div_ceil(character_height) {
         let row = line * character_height / side;
         // No wider than the gutter, because clearing the rest of the line would clear the image.
-        let mut text = Row::new(gutter.min(width), terminal);
+        let mut text = Row::new(column, terminal);
         if (next..square_rows).contains(&row) {
             text.put(DIM, &address(seen, (row * columns) as u64 * cell_frames));
             next = row + 1;
         } else {
-            text.put(PLAIN, &" ".repeat(gutter));
+            text.put(PLAIN, &" ".repeat(column));
         }
-        lines.push(text.finish());
+        beside.push(text.finish());
     }
-    let image = Image { lines: 0..lines.len(), column: gutter, size, sixels: sixel::encode(&cells, columns, side, &palette()) };
-    (lines, image, cell_frames)
+    let sixels = sixel::encode(&cells, columns, side, &palette());
+    (Image { place: Place { line: 0, beside, column, size, side, count: cells.len() }, sixels }, cell_frames)
 }
 
 /// The fact of the flips that pass `status` of `seen` found, as wide as the picture (`width`
@@ -947,26 +970,27 @@ fn fact_lines(seen: &Seen, width: usize, terminal: bool, now: SystemTime) -> Vec
 
 /// The picture of `seen` at time `now`, as lines of at most `width` characters: `height` lines at
 /// most, or one more if `height` is 0; and the image that goes over them, if there are `squares` to
-/// draw the map in. `terminal` says whether the lines go to a terminal.
+/// draw the map in, and room for them. `terminal` says whether the lines go to a terminal.
 fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTime, squares: Option<Squares>) -> (Vec<String>, Option<Image>) {
     let mut lines = fact_lines(seen, width, terminal, now);
     if seen.pass().is_none() {
         lines.truncate(height.max(1));
         return (lines, None);
     }
-    let side = squares.map(|squares| squares.side);
+    let squares = squares.filter(|_| height > 0 && width > gutter(seen));
     // On a short picture, the map keeps a row: the legend is left out where it would leave the map
     // room for under 4 rows, and then the facts, from the last one.
     lines.truncate(height.saturating_sub(1));
     // As many lines as the legend can take: with a size as long as a cell's can be.
-    let mut below = legend(width, terminal, "1023.0 GiB", side).len();
+    let mut below = legend(width, terminal, "1023.0 GiB", squares.map(|squares| squares.side)).len();
     if height < lines.len() + below + 4 {
         below = 0;
     }
     let room = height.saturating_sub(lines.len() + below).max(1);
     let mut image = None;
     let (rows, cell_frames) = if let Some(squares) = squares {
-        let (rows, drawn, cell_frames) = square_map(seen, width, room, terminal, squares);
+        let (drawn, cell_frames) = square_map(seen, width, room, terminal, squares);
+        let rows = drawn.place.beside.clone();
         image = Some(drawn);
         (rows, cell_frames)
     } else {
@@ -974,7 +998,7 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
     };
     let mut under = Vec::new();
     if below > 0 {
-        under = legend(width, terminal, &size(cell_frames * PAGE as u64), side);
+        under = legend(width, terminal, &size(cell_frames * PAGE as u64), image.as_ref().map(|image| image.place.side));
     }
     // A blank line above the map and another between the map and the legend, only in rows that
     // the map and the legend leave unused, so that the blank lines never make the cells larger.
@@ -984,7 +1008,7 @@ fn draw(seen: &Seen, width: usize, height: usize, terminal: bool, now: SystemTim
     }
     lines.extend(blank.clone());
     if let Some(image) = &mut image {
-        image.lines = lines.len()..lines.len() + rows.len();
+        image.place.line = lines.len();
     }
     lines.extend(rows);
     lines.extend(blank);
@@ -1034,7 +1058,7 @@ fn flip_list(seen: &Seen, offset: usize, width: usize, height: usize, terminal: 
 }
 
 /// What `help` tells: each label, its style, and what it means.
-const HELP: [(&str, &str, &str); 28] = [
+const HELP: [(&str, &str, &str); 29] = [
     ("Flips",   BOLD,  "wrong values that the pass read back; at the right, other passes' flips"),
     ("Scanner", BOLD,  "what dimmscrub does now: it claims a window of RAM, writes pattern 1,"),
     ("",        PLAIN, "holds it, compares it, does the same with pattern 2, and releases"),
@@ -1062,6 +1086,7 @@ const HELP: [(&str, &str, &str); 28] = [
     ("p",       BOLD,  "the map in squares of pixels, if the terminal shows sixels; or back"),
     ("- +",     BOLD,  "smaller or bigger squares, from 1x1 to 16x16 pixels"),
     ("j k",     BOLD,  "scroll down or up"),
+    ("Ctrl-L",  BOLD,  "draw the picture again, if something else has written over it"),
     ("q",       BOLD,  "quit"),
 ];
 
@@ -1154,19 +1179,21 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.settings) };
+        // With FLUSH, what the terminal has answered and we haven't read isn't left to the shell.
+        unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &self.settings) };
         let _ = io::stdout().write_all(b"\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
     }
 }
 
-/// Whether the terminal may have changed its size since `watch` last looked.
-static RESIZED: AtomicBool = AtomicBool::new(true);
+/// Whether `watch` has to draw all of its picture, because the terminal may have changed its size,
+/// or lost the picture.
+static REDRAW: AtomicBool = AtomicBool::new(true);
 
-/// Handles SIGWINCH. A signal with a handler also interrupts `poll`, so that `watch` draws the
-/// picture in the terminal's new size at once.
-extern "C" fn on_resize(_signal: libc::c_int) {
-    RESIZED.store(true, Ordering::Relaxed);
+/// Handles SIGWINCH, and SIGCONT, before which the shell may have written on the terminal. A signal
+/// with a handler also interrupts `poll`, so that `watch` draws at once.
+extern "C" fn on_redraw(_signal: libc::c_int) {
+    REDRAW.store(true, Ordering::Relaxed);
 }
 
 /// What the terminal sent.
@@ -1204,7 +1231,10 @@ impl Escape {
             (Escape::Begun, b'[') => *self = Escape::Csi(Vec::new()),
             (Escape::Begun, b'O') => *self = Escape::Ss3,
             (Escape::Csi(mut text), byte) => {
-                text.push(byte);
+                // No sequence that we know is longer.
+                if text.len() < 64 {
+                    text.push(byte);
+                }
                 if (0x40..=0x7e).contains(&byte) {
                     return Some(Input::Csi(text));
                 }
@@ -1217,9 +1247,9 @@ impl Escape {
     }
 }
 
-/// Asks the terminal for its attributes (DA1), and for how many pixels its characters have. A
-/// terminal answers in what it sends as input, and doesn't answer what it doesn't know.
-const QUESTIONS: &str = "\x1b[c\x1b[16t";
+/// Asks the terminal for its attributes (DA1), for how many pixels its characters have, and for how
+/// large an image can be. A terminal answers in what it sends as input, if it knows the question.
+const QUESTIONS: &str = "\x1b[c\x1b[16t\x1b[?2;1;0S";
 
 /// What the terminal has answered to QUESTIONS.
 #[derive(Default)]
@@ -1228,26 +1258,35 @@ struct Answers {
     sixels: bool,
     /// How many pixels wide and high its characters are.
     character: Option<(usize, usize)>,
+    /// How many pixels wide and high an image can be.
+    limit: Option<(usize, usize)>,
 }
 
 impl Answers {
     /// Take in `sequence` (see `Input::Csi`), if it is an answer.
     fn take(&mut self, sequence: &[u8]) {
         let text = String::from_utf8_lossy(sequence);
+        // Two numbers with a semicolon between them.
+        let pair = |text: &str| -> Option<(usize, usize)> {
+            let (first, second) = text.split_once(';')?;
+            Some((first.parse().ok()?, second.parse().ok()?))
+        };
         if let Some(attributes) = text.strip_prefix('?').and_then(|rest| rest.strip_suffix('c')) {
             // The first is the kind of terminal, and 4 among the others is for sixels.
             self.sixels = attributes.split(';').skip(1).any(|attribute| attribute == "4");
         } else if let Some(size) = text.strip_prefix("6;").and_then(|rest| rest.strip_suffix('t')) {
-            let sides: Vec<usize> = size.split(';').filter_map(|side| side.parse().ok()).collect();
-            if let [height, width] = sides[..] && height > 0 && width > 0 {
-                self.character = Some((width, height));
-            }
+            // A line has room for a band of sixels, and no font is larger than this.
+            self.character = pair(size).filter(|(height, width)| (sixel::BAND..=1000).contains(height) && (1..=1000).contains(width)).map(|(height, width)| (width, height));
+        } else if let Some(size) = text.strip_prefix("?2;0;").and_then(|rest| rest.strip_suffix('S')) {
+            // Some terminals may answer 0 for no limit.
+            self.limit = pair(size).filter(|(width, height)| width.min(height) >= SIDES.end());
         }
     }
 
-    /// How many pixels wide and high the terminal's characters are, if it shows sixels.
-    fn drawable(&self) -> Option<(usize, usize)> {
-        self.character.filter(|_| self.sixels)
+    /// How to draw squares `side` pixels wide and high on the terminal, if it can show them.
+    fn squares(&self, side: usize) -> Option<Squares> {
+        let character = self.character.filter(|_| self.sixels)?;
+        Some(Squares { side, character, limit: self.limit })
     }
 }
 
@@ -1274,11 +1313,14 @@ impl Default for Shown {
 }
 
 impl Shown {
-    /// Whether the map is there, and nothing in its place.
+    /// Whether nothing is in the place of the map.
     fn map(&self) -> bool {
         !self.help && !self.flips
     }
 }
+
+/// What the terminal sends for Ctrl-L.
+const CTRL_L: u8 = 0x0c;
 
 /// An entry of the bar of keys: a key, or keys that go together, each with whether it does something
 /// now; and the word for what they do.
@@ -1289,7 +1331,7 @@ type Entry = (Vec<(u8, bool)>, &'static str);
 /// already (`Seen::asked`); [ and ], while the scanner runs and there is a lower or a higher
 /// speed; < and >, while there is a pass to go to (see `Seen::earlier` and `Seen::later`); j,
 /// before line `last` of what scrolls; - and +, while the map is in squares of pixels that can be
-/// smaller or bigger. `drawable` says whether the terminal can show such squares.
+/// smaller or bigger. `drawable` says whether there is a map, and the terminal can show it so.
 fn keys(seen: &Seen, shown: &Shown, drawable: bool, last: usize, now: SystemTime) -> Vec<Entry> {
     // One place for the keys of the map and those of what scrolls in its place, so that all the
     // keys that can do something fit in 80 characters.
@@ -1317,15 +1359,17 @@ fn keys(seen: &Seen, shown: &Shown, drawable: bool, last: usize, now: SystemTime
 /// scanner's speed a step lower or higher; < and > go to an earlier or later pass, and l to the
 /// scanner's; f shows the addresses of the pass's flips in place of the map, and ? the help in
 /// place of the picture, both of which j and k scroll; p draws the map in squares of pixels, and -
-/// and + make these smaller or bigger, if the terminal shows sixels. Fails unless we are root and
-/// have a terminal.
+/// and + make these smaller or bigger, if the terminal shows sixels; Ctrl-L draws all of the
+/// picture again. Fails unless we are root and have a terminal.
 pub fn watch() -> io::Result<()> {
     require_root()?;
     let _terminal = Terminal::take()?;
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = on_resize as extern "C" fn(libc::c_int) as usize;
-    let status = unsafe { libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut()) };
-    assert_eq!(status, 0, "sigaction(SIGWINCH) failed");
+    action.sa_sigaction = on_redraw as extern "C" fn(libc::c_int) as usize;
+    for signal in [libc::SIGWINCH, libc::SIGCONT] {
+        let status = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
+        assert_eq!(status, 0, "sigaction({signal}) failed");
+    }
     // Unlike io::stdin(), which reads ahead into a buffer that `poll` can't see, this reads only
     // what it is asked for.
     let mut input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -1335,7 +1379,7 @@ pub fn watch() -> io::Result<()> {
     // The image that the terminal has.
     let mut image: Option<Image> = None;
     while !STOP.load(Ordering::Relaxed) {
-        let resized = RESIZED.swap(false, Ordering::Relaxed);
+        let redraw = REDRAW.swap(false, Ordering::Relaxed);
         let (width, height) = terminal_size().unwrap_or((80, 24));
         let seen = Seen::read(shown.pass)?;
         // A record that has been deleted, or can't be read, gives way to the current pass.
@@ -1343,6 +1387,7 @@ pub fn watch() -> io::Result<()> {
             shown.pass = None;
         }
         let now = SystemTime::now();
+        let squares = answers.squares(shown.side).filter(|_| seen.pass().is_some());
         let old = image.take();
         // What is shown, and the last line that it can be scrolled to.
         let (mut lines, last) = if shown.help {
@@ -1350,15 +1395,14 @@ pub fn watch() -> io::Result<()> {
         } else if shown.flips {
             flip_list(&seen, shown.offset, width, height - 1, true, now)
         } else {
-            let squares = answers.drawable().filter(|_| shown.pixels).map(|character| Squares { side: shown.side, character });
             let lines;
-            (lines, image) = draw(&seen, width, height - 1, true, now, squares);
+            (lines, image) = draw(&seen, width, height - 1, true, now, squares.filter(|_| shown.pixels));
             (lines, 0)
         };
         shown.offset = shown.offset.min(last);
         // The keys are on the terminal's last line.
         lines.resize_with(height - 1, || Row::new(width, true).finish());
-        let bar = keys(&seen, &shown, answers.drawable().is_some(), last, now);
+        let bar = keys(&seen, &shown, squares.is_some(), last, now);
         let mut line = Row::new(width, true);
         for (keys, word) in &bar {
             // An entry that doesn't fit is left out, with those after it.
@@ -1376,29 +1420,27 @@ pub fn watch() -> io::Result<()> {
         lines.push(line.finish());
         let may_ask = bar.iter().any(|(keys, _)| keys.contains(&(b'r', true)));
         // Between the two ?2026 sequences, a terminal that knows them doesn't show a picture
-        // that is half drawn. The lines fill the terminal, and each clears the rest of its own,
-        // except those beside an image, which would clear a part of it.
+        // whose text is half drawn. The lines fill the terminal, and each clears the rest of its
+        // own, except those beside an image, which would clear a part of it.
         let mut picture = "\x1b[?2026h".to_string();
-        let place = |image: &Option<Image>| image.as_ref().map(|image| (image.lines.clone(), image.column, image.size));
-        let clear = resized || place(&old) != place(&image);
+        let clear = redraw || old.as_ref().map(|image| &image.place) != image.as_ref().map(|image| &image.place);
         if clear {
             picture += "\x1b[2J";
         }
-        // An image can take 100 KB, so one that is there isn't sent again. The lines beside it have
-        // changed only if it has, and aren't sent again either, because tmux drops an image when
-        // one of its lines is written.
+        // An image can take 100 KB, so one that is there isn't sent again; nor are the lines beside
+        // it, because tmux drops an image when one of its lines is written.
         let kept = image.as_ref().filter(|image| !clear && old.as_ref() == Some(image));
         for (number, line) in lines.iter().enumerate() {
-            if !kept.is_some_and(|image| image.lines.contains(&number)) {
+            if !kept.is_some_and(|image| image.place.lines().contains(&number)) {
                 picture += &format!("\x1b[{}H{line}", number + 1);
             }
         }
         picture += "\x1b[?2026l";
         // At the second ?2026, tmux draws the lines written since the first one, over any image.
-        if let Some(image) = image.as_ref().filter(|_| kept.is_none()) {
-            picture += &format!("\x1b[{};{}H{}", image.lines.start + 1, image.column + 1, image.sixels);
+        if let Some(Image { place, sixels }) = image.as_ref().filter(|_| kept.is_none()) {
+            picture += &format!("\x1b[{};{}H{sixels}", place.line + 1, place.column + 1);
         }
-        if resized {
+        if redraw {
             // The size of a character may have changed too.
             picture += QUESTIONS;
         }
@@ -1407,10 +1449,18 @@ pub fn watch() -> io::Result<()> {
         stdout.flush()?;
         let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // A terminal sends an escape sequence all at once, so an ESC that nothing follows within
-        // a moment was the Esc key, and the key after it is a key.
-        let patience = if escape == Escape::Outside { 1000 } else { 100 };
-        if unsafe { libc::poll(&mut ready, 1, patience) } <= 0 {
+        // a moment was the Esc key, and the key after it is a key. (The same goes for ESC [, which
+        // is Alt with [.) Of a longer sequence, the rest comes, if late on a slow connection.
+        let patience = match &escape {
+            Escape::Csi(text) if !text.is_empty() => 1000,
+            Escape::Outside => 1000,
+            _ => 100,
+        };
+        let status = unsafe { libc::poll(&mut ready, 1, patience) };
+        if status == 0 {
             escape = Escape::Outside;
+        }
+        if status <= 0 {
             continue;
         }
         let mut pressed = [0u8; 64];
@@ -1432,6 +1482,8 @@ pub fn watch() -> io::Result<()> {
         // drawn, the pass may have ended, or another viewer may have set a speed.
         let before = Speed::read();
         let mut speed = before;
+        // Known since the picture was drawn, perhaps.
+        let drawable = answers.squares(shown.side).is_some() && seen.pass().is_some();
         // Each in turn, so that keys pressed quickly all count.
         for &key in &keys {
             // Another pass's addresses are shown from the latest.
@@ -1449,13 +1501,15 @@ pub fn watch() -> io::Result<()> {
                 shown.offset = (shown.offset + 1).min(last);
             } else if key == b'k' {
                 shown.offset = shown.offset.saturating_sub(1);
-            } else if key == b'p' && answers.drawable().is_some() && shown.map() {
+            } else if key == b'p' && drawable && shown.map() {
                 shown.pixels = !shown.pixels;
-            } else if key == b'-' && shown.pixels && shown.map() {
+            } else if key == b'-' && drawable && shown.map() && shown.pixels {
                 shown.side = (shown.side - 1).max(*SIDES.start());
             // = is + without Shift on many keyboards.
-            } else if (key == b'+' || key == b'=') && shown.pixels && shown.map() {
+            } else if (key == b'+' || key == b'=') && drawable && shown.map() && shown.pixels {
                 shown.side = (shown.side + 1).min(*SIDES.end());
+            } else if key == CTRL_L {
+                REDRAW.store(true, Ordering::Relaxed);
             } else if (key == b'[' || key == b']') && seen.running {
                 speed = speed.stepped(key == b']');
             }
@@ -1820,7 +1874,7 @@ mod tests {
 
     #[test]
     fn the_terminal_tells_whether_it_shows_sixels_and_how_large_its_characters_are() {
-        let drawable = |input: &[u8]| {
+        let squares = |input: &[u8]| {
             let mut escape = Escape::default();
             let mut answers = Answers::default();
             for &byte in input {
@@ -1828,13 +1882,18 @@ mod tests {
                     answers.take(&sequence);
                 }
             }
-            answers.drawable()
+            answers.squares(4).map(|squares| (squares.character, squares.limit))
         };
-        // The height comes first. A key and an arrow key may come between the answers.
-        assert_eq!(drawable(b"\x1b[?62;4;22cq\x1b[A\x1b[6;20;10t"), Some((10, 20)));
-        // A VT132, a terminal without sixels, and ones that don't tell the size, or tell none.
-        for input in [&b"\x1b[?4;6c\x1b[6;20;10t"[..], b"\x1b[?62;22;44c\x1b[6;20;10t", b"\x1b[?62;4c", b"\x1b[?62;4c\x1b[6;0;0t"] {
-            assert_eq!(drawable(input), None, "{}", String::from_utf8_lossy(input).escape_debug());
+        // The height of a character comes first, and the width of an image. A key and an arrow key
+        // may come between the answers.
+        assert_eq!(squares(b"\x1b[?62;4;22cq\x1b[A\x1b[6;20;10t"), Some(((10, 20), None)));
+        assert_eq!(squares(b"\x1b[?62;4c\x1b[6;20;10t\x1b[?2;0;1000;800S"), Some(((10, 20), Some((1000, 800)))));
+        // An answer that the terminal can't tell its limit, and one of no limit.
+        assert_eq!(squares(b"\x1b[?62;4c\x1b[6;20;10t\x1b[?2;3;0S\x1b[?2;0;0;0S"), Some(((10, 20), None)));
+        // A VT132, a terminal without sixels, one that doesn't tell the size, and ones that don't
+        // know it, or tell nonsense.
+        for input in [&b"\x1b[?4;6c\x1b[6;20;10t"[..], b"\x1b[?62;22;44c\x1b[6;20;10t", b"\x1b[?62;4c", b"\x1b[?62;4c\x1b[6;20;10t\x1b[6;0;0t", b"\x1b[?62;4c\x1b[6;20;4000000000t", b"\x1b[?62;4c\x1b[6;20;;10t"] {
+            assert_eq!(squares(input), None, "{}", String::from_utf8_lossy(input).escape_debug());
         }
     }
 
@@ -1844,31 +1903,41 @@ mod tests {
         let now = SystemTime::now();
         // Characters of 10 by 20 pixels, 16 of them beside the addresses: with squares of 5 pixels, all
         // of RAM's 32 frames fit in a row; with squares of 16, only 8 do.
-        let (lines, image, cell_frames) = square_map(&seen, GUTTER + 16, 4, false, Squares { side: 5, character: (10, 20) });
-        assert_eq!((lines.as_slice(), image.size, cell_frames), (&["      0x00000 ".to_string()][..], (160, 5), 1));
-        let (lines, image, cell_frames) = square_map(&seen, GUTTER + 16, 4, false, Squares { side: 16, character: (10, 20) });
+        let limit = None;
+        let (Image { place, .. }, cell_frames) = square_map(&seen, GUTTER + 16, 4, false, Squares { side: 5, character: (10, 20), limit });
+        assert_eq!((place.beside, place.size, cell_frames), (vec!["      0x00000 ".to_string()], (160, 5), 1));
+        let (Image { place, sixels }, cell_frames) = square_map(&seen, GUTTER + 16, 4, false, Squares { side: 16, character: (10, 20), limit });
         // The rows of squares start at 0, 16, 32 and 48 pixels, and the lines at 0, 20 and 40 (and 60).
-        assert_eq!(lines, ["      0x00000 ", "      0x08000 ", "      0x10000 ", "      0x20000 "]);
-        assert_eq!((image.size, cell_frames), ((128, 64), 1));
+        assert_eq!(place.beside, ["      0x00000 ", "      0x08000 ", "      0x10000 ", "      0x20000 "]);
+        assert_eq!((place.size, cell_frames), ((128, 64), 1));
         assert_eq!(palette()[color('B')], [254, 78, 88]);
         let cells: Vec<u8> = "█████████WxxxxxxWWW:::::█B░░░░░░".chars().map(|character| color(character) as u8).collect();
-        assert!(image.sixels == sixel::encode(&cells, 8, 16, &palette()));
+        assert!(sixels == sixel::encode(&cells, 8, 16, &palette()));
         // Lines closer together than the rows of squares: an address that the line above has isn't
         // told again. The image of 64 pixels may be filled up to 66, so it takes a ninth line.
-        let (lines, ..) = square_map(&seen, GUTTER + 16, 9, false, Squares { side: 16, character: (8, 8) });
-        assert_eq!(lines, ["      0x00000 ", "              ", "      0x08000 ", "              ", "      0x10000 ", "              ", "      0x20000 ", "              ", "              "]);
+        let (image, _) = square_map(&seen, GUTTER + 16, 9, false, Squares { side: 16, character: (8, 8), limit });
+        assert_eq!(image.place.beside, ["      0x00000 ", "              ", "      0x08000 ", "              ", "      0x10000 ", "              ", "      0x20000 ", "              ", "              "]);
+        // Without room beside the addresses, or above the keys, the map is in characters.
+        for (width, height) in [(GUTTER, 20), (80, 0)] {
+            assert!(super::draw(&seen, width, height, false, now, Some(Squares { side: 4, character: (10, 20), limit })).1.is_none());
+        }
         // At every size, the image stays in the map's place, and the picture in the terminal.
         seen.blocks = (0..5000).collect();
         for side in SIDES {
-            for (width, height) in [(80, 23), (140, 50), (20, 9), (16, 1)] {
+            for (width, height) in [(80, 23), (140, 50), (20, 9), (15, 1)] {
                 for character in [(10, 20), (7, 13), (4, 6)] {
-                    let (lines, image) = super::draw(&seen, width, height, false, now, Some(Squares { side, character }));
-                    let image = image.expect("there is an image");
-                    let case = format!("squares of {side} on {width}x{height} characters of {character:?}: {:?} at column {} of lines {:?} in {lines:?}", image.size, image.column, image.lines);
-                    assert!(lines.len() <= height && lines.iter().all(|line| line.chars().count() <= width), "{case}");
-                    assert!(lines[image.lines.start].trim_start().starts_with("0x") && lines[image.lines.clone()].iter().all(|line| line.chars().count() == image.column), "{case}");
-                    assert!(image.size.1.next_multiple_of(sixel::BAND) <= image.lines.len() * character.1, "{case}");
-                    assert!(image.column * character.0 + image.size.0 <= width * character.0, "{case}");
+                    for limit in [None, Some((300, 200)), Some((16, 16))] {
+                        let (lines, image) = super::draw(&seen, width, height, false, now, Some(Squares { side, character, limit }));
+                        let place = image.expect("there is an image").place;
+                        let case = format!("squares of {side} on {width}x{height} characters of {character:?}, limited to {limit:?}: {:?} at column {} of lines {:?} in {lines:?}", place.size, place.column, place.lines());
+                        assert!(lines.len() <= height && lines.iter().all(|line| line.chars().count() <= width), "{case}");
+                        assert!(lines[place.lines()] == place.beside && place.beside[0].trim_start().starts_with("0x"), "{case}");
+                        assert!(place.beside.iter().all(|line| line.chars().count() == place.column), "{case}");
+                        assert!(place.size.1.next_multiple_of(sixel::BAND) <= place.beside.len() * character.1, "{case}");
+                        assert!(place.column * character.0 + place.size.0 <= width * character.0, "{case}");
+                        assert!(limit.is_none_or(|limit| place.size.0 <= limit.0 && place.size.1 <= limit.1), "{case}");
+                        assert!(height < 23 || lines.iter().any(|line| line.ends_with(&format!("/{0}x{0} px", place.side))), "{case}");
+                    }
                 }
             }
         }

@@ -5,9 +5,10 @@ pub const BAND: usize = 6;
 
 /// The escape sequence that draws the squares `cells`, with the top left corner of the first at
 /// the terminal's cursor. The squares are `side` pixels wide and high, and in rows of `columns`;
-/// the last row may have fewer, and the terminal keeps what it had in the rest of it. Each of
+/// the last row may have fewer, and most terminals keep what they had in the rest of it. Each of
 /// `cells` is the index in `palette` of the square's color: its red, green and blue, from 0 to 255.
 pub fn encode(cells: &[u8], columns: usize, side: usize, palette: &[[u8; 3]]) -> String {
+    assert!(columns > 0 && side > 0, "a picture has pixels");
     let rows: Vec<&[u8]> = cells.chunks(columns).collect();
     let height = rows.len() * side;
     // The 1 after "0;" leaves the pixels that aren't drawn as they are; "1;1; says that pixels are
@@ -76,7 +77,10 @@ mod tests {
         };
         let size = numbers(&mut characters);
         let mut pixels = vec![vec!['.'; size[0]]; size[1]];
-        let (mut x, mut top, mut color, mut count) = (0, 0, '.', 1);
+        let mut x = 0;
+        let mut top = 0;
+        let mut color = '.';
+        let mut count = 1;
         while let Some(character) = characters.next() {
             match character {
                 '#' => {
@@ -111,7 +115,7 @@ mod tests {
     fn a_picture_is_encoded_a_band_and_a_color_at_a_time() {
         let palette = [[0, 0, 0], [255, 128, 3]];
         assert_eq!(encode(&[0, 1, 1, 0], 2, 1, &palette), "\x1bP0;1q\"1;1;2;2#0;2;0;0;0#1;2;0;0;0#2;2;100;50;1#1@A$#2A@$\x1b\\");
-        // 4 pixels alike are a run, and squares of 8 pixels take two bands.
+        // 8 pixels alike are a run, and squares of 8 pixels take two bands.
         assert_eq!(encode(&[1], 1, 8, &palette), "\x1bP0;1q\"1;1;8;8#0;2;0;0;0#1;2;0;0;0#2;2;100;50;1#2!8~$-#2!8B$\x1b\\");
     }
 
