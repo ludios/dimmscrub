@@ -80,7 +80,7 @@ clean_up() {
         python3 /dimmscrub/tests/vm/poison.py --clear || exit 1
         modprobe ramclaim || exit 1
         rm -f /tmp/dimmscrub.log /run/dimmscrub.status /run/dimmscrub.tested /run/dimmscrub.window /run/dimmscrub.rescan /run/dimmscrub.speed* /var/lib/dimmscrub/progress
-        rm -rf /var/lib/dimmscrub/passes
+        rm -rf /var/lib/dimmscrub/passes /root/.config/dimmscrub
     ' || fail "couldn't put the VM back the way it booted"
 }
 
@@ -476,8 +476,8 @@ test_progress() {
 # `dimmscrub status` draws a pass in progress: first a held window, then tested frames. `dimmscrub
 # watch` draws on a terminal until q is pressed; ? shows its help, f the addresses of the pass's
 # flips, and p the map as an image, if the terminal answers that it shows sixels, and how large
-# its characters are. `status` says when nothing is published, and when the scanner has gone. Only
-# root may read what the scanner publishes.
+# its characters are, which the next watch does without p. `status` says when nothing is
+# published, and when the scanner has gone. Only root may read what the scanner publishes.
 test_status() {
     local picture
     picture=$(guest "$binary status")
@@ -507,6 +507,11 @@ test_status() {
     # which draws the map as an image; -, which makes its squares smaller; and p, which goes back.
     picture=$(guest "(sleep 2; printf '\033[?62;4c\033[6;20;10tp'; sleep 2; printf %s -; sleep 2; printf p; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *$'\033[c\033[16t'*'/4x4 px'*$'\033P0;1q"1;1;'*'/3x3 px'*$'\033P0;1q"1;1;'*'/cell'*exit=0 ]] || fail "p and - in watch didn't draw the map as an image, and then p as characters: $picture"
+    # What the keys did is remembered: the size after -, and the last p. Then a watch draws the
+    # image without a key, but not on a terminal that doesn't answer.
+    picture=$(guest "(sleep 2; printf '\033[?62;4c\033[6;20;10tp'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null > /dev/null; grep -v '^#' /root/.config/dimmscrub/watch.toml | tr '\n' ' '
+        (sleep 2; printf '\033[?62;4c\033[6;20;10t'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; echo exit=\$?")
+    [[ $picture == 'pixels = true pixel_size = 3 '*'/3x3 px'*$'\033P0;1q"1;1;'*exit=0 ]] || fail "watch didn't remember to draw the map as an image: $picture"
     picture=$(guest "(sleep 2; printf p; sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *exit=0 && $picture != *$'\033P'* ]] || fail "p in watch drew an image on a terminal that didn't say it shows sixels: $picture"
     stop_dimmscrub > /dev/null

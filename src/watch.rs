@@ -1290,7 +1290,68 @@ impl Answers {
     }
 }
 
+/// Where `watch` remembers its `Pixels`, as TOML. It is in root's home directory whatever HOME says,
+/// because sudo can leave HOME the user's, and files of root's would be in the user's way there.
+const PIXELS_FILE: &str = "/root/.config/dimmscrub/watch.toml";
+
+/// How `watch` draws the map if the terminal shows sixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pixels {
+    /// Whether the map is in squares of pixels, and not in characters.
+    on: bool,
+    /// How many pixels wide and high the squares are: one of SIDES.
+    side: usize,
+}
+
+impl Default for Pixels {
+    fn default() -> Pixels {
+        Pixels { on: false, side: 4 }
+    }
+}
+
+impl Pixels {
+    /// What `text` says, which is `to_toml`'s or was edited by hand; the default for what it
+    /// doesn't say, or says wrongly.
+    fn from_toml(text: &str) -> Pixels {
+        let mut pixels = Pixels::default();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or_default();
+            match line.split_once('=').map(|(key, value)| (key.trim(), value.trim())) {
+                Some(("pixels", value)) => pixels.on = value == "true",
+                Some(("pixel_size", value)) => {
+                    if let Some(side) = value.parse().ok().filter(|side| SIDES.contains(side)) {
+                        pixels.side = side;
+                    }
+                }
+                _ => {}
+            }
+        }
+        pixels
+    }
+
+    /// The contents of PIXELS_FILE that say this.
+    fn to_toml(self) -> String {
+        let Pixels { on, side } = self;
+        format!("# `dimmscrub watch` writes this file whenever p, - or + changes how it draws the map.\npixels = {on}\npixel_size = {side}\n")
+    }
+
+    /// What PIXELS_FILE says; the default if it can't be read.
+    fn read() -> Pixels {
+        Pixels::from_toml(&fs::read_to_string(PIXELS_FILE).unwrap_or_default())
+    }
+
+    /// Write this to PIXELS_FILE all at once, so that a reader doesn't find half of it.
+    fn write(self) -> io::Result<()> {
+        // Named after this process, because another viewer may write at the same moment.
+        let temporary = format!("{PIXELS_FILE}.{}", std::process::id());
+        let directory = Path::new(PIXELS_FILE).parent().expect("the file is in a directory");
+        let written = fs::create_dir_all(directory).and_then(|()| fs::write(&temporary, self.to_toml())).and_then(|()| fs::rename(&temporary, PIXELS_FILE));
+        written.map_err(|error| io::Error::new(error.kind(), format!("{PIXELS_FILE}: not written, so the next watch won't draw the map as this one did: {error}")))
+    }
+}
+
 /// What `watch` shows, as the keys have left it.
+#[derive(Default)]
 struct Shown {
     /// The earlier pass to draw instead of the scanner's current one.
     pass: Option<u32>,
@@ -1300,16 +1361,7 @@ struct Shown {
     help: bool,
     /// The line from which the addresses, or the help, are shown.
     offset: usize,
-    /// Whether the map is drawn in squares of pixels, if the terminal can show them.
-    pixels: bool,
-    /// How many pixels wide and high the squares are: one of SIDES.
-    side: usize,
-}
-
-impl Default for Shown {
-    fn default() -> Shown {
-        Shown { pass: None, flips: false, help: false, offset: 0, pixels: false, side: 4 }
-    }
+    pixels: Pixels,
 }
 
 impl Shown {
@@ -1336,7 +1388,7 @@ fn keys(seen: &Seen, shown: &Shown, drawable: bool, last: usize, now: SystemTime
     // One place for the keys of the map and those of what scrolls in its place, so that all the
     // keys that can do something fit in 80 characters.
     let own = if drawable && shown.map() {
-        (vec![(b'p', true), (b'-', shown.pixels && shown.side > *SIDES.start()), (b'+', shown.pixels && shown.side < *SIDES.end())], "Pixels")
+        (vec![(b'p', true), (b'-', shown.pixels.on && shown.pixels.side > *SIDES.start()), (b'+', shown.pixels.on && shown.pixels.side < *SIDES.end())], "Pixels")
     } else {
         (vec![(b'j', shown.offset < last), (b'k', shown.offset > 0)], "Scroll")
     };
@@ -1360,7 +1412,8 @@ fn keys(seen: &Seen, shown: &Shown, drawable: bool, last: usize, now: SystemTime
 /// scanner's; f shows the addresses of the pass's flips in place of the map, and ? the help in
 /// place of the picture, both of which j and k scroll; p draws the map in squares of pixels, and -
 /// and + make these smaller or bigger, if the terminal shows sixels; Ctrl-L draws all of the
-/// picture again. Fails unless we are root and have a terminal.
+/// picture again. How p, - and + left the map is remembered in PIXELS_FILE. Fails unless we are
+/// root and have a terminal, and at the end if that file couldn't be written.
 pub fn watch() -> io::Result<()> {
     require_root()?;
     let _terminal = Terminal::take()?;
@@ -1373,7 +1426,9 @@ pub fn watch() -> io::Result<()> {
     // Unlike io::stdin(), which reads ahead into a buffer that `poll` can't see, this reads only
     // what it is asked for.
     let mut input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let mut shown = Shown::default();
+    let mut shown = Shown { pixels: Pixels::read(), ..Shown::default() };
+    // Whether PIXELS_FILE could be written when `shown.pixels` last changed.
+    let mut remembered = Ok(());
     let mut escape = Escape::default();
     let mut answers = Answers::default();
     // The image that the terminal has.
@@ -1387,7 +1442,7 @@ pub fn watch() -> io::Result<()> {
             shown.pass = None;
         }
         let now = SystemTime::now();
-        let squares = answers.squares(shown.side).filter(|_| seen.pass().is_some());
+        let squares = answers.squares(shown.pixels.side).filter(|_| seen.pass().is_some());
         let old = image.take();
         // What is shown, and the last line that it can be scrolled to.
         let (mut lines, last) = if shown.help {
@@ -1396,7 +1451,7 @@ pub fn watch() -> io::Result<()> {
             flip_list(&seen, shown.offset, width, height - 1, true, now)
         } else {
             let lines;
-            (lines, image) = draw(&seen, width, height - 1, true, now, squares.filter(|_| shown.pixels));
+            (lines, image) = draw(&seen, width, height - 1, true, now, squares.filter(|_| shown.pixels.on));
             (lines, 0)
         };
         shown.offset = shown.offset.min(last);
@@ -1483,7 +1538,8 @@ pub fn watch() -> io::Result<()> {
         let before = Speed::read();
         let mut speed = before;
         // Known since the picture was drawn, perhaps.
-        let drawable = answers.squares(shown.side).is_some() && seen.pass().is_some();
+        let drawable = answers.squares(shown.pixels.side).is_some() && seen.pass().is_some();
+        let pixels = shown.pixels;
         // Each in turn, so that keys pressed quickly all count.
         for &key in &keys {
             // Another pass's addresses are shown from the latest.
@@ -1502,17 +1558,20 @@ pub fn watch() -> io::Result<()> {
             } else if key == b'k' {
                 shown.offset = shown.offset.saturating_sub(1);
             } else if key == b'p' && drawable && shown.map() {
-                shown.pixels = !shown.pixels;
-            } else if key == b'-' && drawable && shown.map() && shown.pixels {
-                shown.side = (shown.side - 1).max(*SIDES.start());
+                shown.pixels.on = !shown.pixels.on;
+            } else if key == b'-' && drawable && shown.map() && shown.pixels.on {
+                shown.pixels.side = (shown.pixels.side - 1).max(*SIDES.start());
             // = is + without Shift on many keyboards.
-            } else if (key == b'+' || key == b'=') && drawable && shown.map() && shown.pixels {
-                shown.side = (shown.side + 1).min(*SIDES.end());
+            } else if (key == b'+' || key == b'=') && drawable && shown.map() && shown.pixels.on {
+                shown.pixels.side = (shown.pixels.side + 1).min(*SIDES.end());
             } else if key == CTRL_L {
                 REDRAW.store(true, Ordering::Relaxed);
             } else if (key == b'[' || key == b']') && seen.running {
                 speed = speed.stepped(key == b']');
             }
+        }
+        if shown.pixels != pixels {
+            remembered = shown.pixels.write();
         }
         if speed != before && let Err(error) = speed.write() {
             return Err(io::Error::new(error.kind(), format!("{SPEED_FILE}: {error}")));
@@ -1529,7 +1588,8 @@ pub fn watch() -> io::Result<()> {
             break;
         }
     }
-    Ok(())
+    // Told only now, when the terminal shows it: nothing else depends on it.
+    remembered
 }
 
 #[cfg(test)]
@@ -1898,6 +1958,21 @@ mod tests {
     }
 
     #[test]
+    fn the_pixels_are_remembered_as_toml() {
+        for pixels in [Pixels::default(), Pixels { on: true, side: 1 }, Pixels { on: true, side: 16 }] {
+            assert_eq!(Pixels::from_toml(&pixels.to_toml()), pixels);
+        }
+        assert!(Pixels { on: true, side: 3 }.to_toml().ends_with("\npixels = true\npixel_size = 3\n"));
+        // Edited by hand: without spaces, with a comment, and with a key that we don't know.
+        assert_eq!(Pixels::from_toml("pixel_size=7 # pixels\nother = 1\n  pixels =true"), Pixels { on: true, side: 7 });
+        // What is missing or wrong leaves the default, and the rest counts.
+        for size in ["0", "17", "-1", "big", ""] {
+            assert_eq!(Pixels::from_toml(&format!("pixel_size = {size}\npixels = true\n")), Pixels { on: true, side: 4 }, "{size}");
+        }
+        assert_eq!(Pixels::from_toml(""), Pixels::default());
+    }
+
+    #[test]
     fn the_map_in_squares_fits_beside_its_addresses_and_over_the_legend() {
         let mut seen = seen();
         let now = SystemTime::now();
@@ -2082,9 +2157,9 @@ mod tests {
         let mut shown = Shown::default();
         assert_eq!(keys(&seen, &shown, false, 0, now)[7].1, "Scroll");
         assert_eq!(keys(&seen, &shown, true, 0, now)[7], (vec![(b'p', true), (b'-', false), (b'+', false)], "Pixels"));
-        shown.pixels = true;
+        shown.pixels.on = true;
         for (side, smaller, bigger) in [(1, false, true), (4, true, true), (16, true, false)] {
-            shown.side = side;
+            shown.pixels.side = side;
             assert_eq!(keys(&seen, &shown, true, 0, now)[7].0, [(b'p', true), (b'-', smaller), (b'+', bigger)]);
         }
         // The help fits a picture of 80 characters, and scrolls on a shorter one.
