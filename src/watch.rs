@@ -27,18 +27,19 @@ const ALARM:   &str = "1;37;41";
 const REVERSE: &str = "7";
 
 /// The colors of the map's squares of pixels: each character of the map (see `look`) that has one,
-/// and its color as red, green and blue in an SGR escape sequence. Every two colors differ enough
-/// to be told apart by the color-blind too (by 11 or more, as the distance in OKLab times 100).
+/// and its color as red, green and blue in an SGR escape sequence. Every two colors are at least 9
+/// apart, as the distance in OKLab times 100, also in simulations of three kinds of color
+/// blindness; and so is ░ from the backgrounds of dark terminals.
 const COLORS: [(char, &str); 10] = [
-    ('█', "38;2;78;207;90"),
-    ('▓', "38;2;7;146;85"),
-    ('▒', "38;2;23;86;65"),
-    ('x', "38;2;160;160;160"),
-    ('░', "38;2;30;30;30"),
-    ('B', "38;2;247;51;0"),
-    ('W', "38;2;253;228;23"),
-    ('H', "38;2;29;230;254"),
-    ('R', "38;2;203;45;232"),
+    ('█', "38;2;84;214;125"),
+    ('▓', "38;2;3;152;43"),
+    ('▒', "38;2;0;100;15"),
+    ('x', "38;2;154;154;154"),
+    ('░', "38;2;62;62;62"),
+    ('B', "38;2;254;78;88"),
+    ('W', "38;2;233;225;57"),
+    ('H', "38;2;55;235;254"),
+    ('R', "38;2;224;30;231"),
     (':', "38;2;255;255;255"),
 ];
 
@@ -1849,7 +1850,7 @@ mod tests {
         // The rows of squares start at 0, 16, 32 and 48 pixels, and the lines at 0, 20 and 40 (and 60).
         assert_eq!(lines, ["      0x00000 ", "      0x08000 ", "      0x10000 ", "      0x20000 "]);
         assert_eq!((image.size, cell_frames), ((128, 64), 1));
-        assert_eq!(palette()[color('B')], [247, 51, 0]);
+        assert_eq!(palette()[color('B')], [254, 78, 88]);
         let cells: Vec<u8> = "█████████WxxxxxxWWW:::::█B░░░░░░".chars().map(|character| color(character) as u8).collect();
         assert!(image.sixels == sixel::encode(&cells, 8, 16, &palette()));
         // Lines closer together than the rows of squares: an address that the line above has isn't
