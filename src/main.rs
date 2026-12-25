@@ -218,6 +218,22 @@ fn replace(file: &Path, bytes: &[u8], lock: bool) -> io::Result<fs::File> {
     Ok(staged)
 }
 
+/// Give `file` the contents `text` all at once, so that a reader doesn't find half of them. Unlike
+/// with `replace`, other processes may do the same at the same moment. Errors name the file.
+fn replace_shared(file: &str, text: &str) -> io::Result<()> {
+    // Named after this process, for the others' sake.
+    let temporary = format!("{file}.{}", std::process::id());
+    let mut result = fs::write(&temporary, text);
+    if result.is_ok() {
+        result = fs::rename(&temporary, file);
+    }
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(io::Error::new(error.kind(), format!("{file}: {error}")));
+    }
+    Ok(())
+}
+
 /// Give `file`, which viewers read, the contents `bytes`. Only root may read it (see `replace`),
 /// because the kernel keeps physical frame numbers, which some of these files tell, from other
 /// users. A failure leaves viewers with old news and nothing worse, so it is only logged.
@@ -269,13 +285,9 @@ impl Speed {
         Speed::named(fs::read_to_string(SPEED_FILE).unwrap_or_default().trim()).unwrap_or(Speed::Normal)
     }
 
-    /// Name this speed in SPEED_FILE, for the scanner to go at (see `look`), all at once, so that
-    /// a reader doesn't find half a name.
+    /// Name this speed in SPEED_FILE, for the scanner to go at (see `look`).
     fn write(self) -> io::Result<()> {
-        // Named after this process, because others may write at the same moment.
-        let temporary = format!("{SPEED_FILE}.{}", std::process::id());
-        fs::write(&temporary, self.name())?;
-        fs::rename(&temporary, SPEED_FILE)
+        replace_shared(SPEED_FILE, &self.name())
     }
 
     /// The next higher speed if `faster`, and else the next lower one; this speed, if it is the

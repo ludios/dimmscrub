@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Coverage, MAX_FLIPS_LOGGED, MAX_FLIPS_PUBLISHED, PAGE, RESCAN_FILE, Record, SPEED_FILE, STATUS_FILE, STOP, Speed, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, recorded_passes, sixel};
+use super::{Coverage, MAX_FLIPS_LOGGED, MAX_FLIPS_PUBLISHED, PAGE, RESCAN_FILE, Record, STATUS_FILE, STOP, Speed, Status, Step, TESTED_FILE, WINDOW_FILE, all_blocks, block_size, meminfo, recorded_passes, replace_shared, sixel};
 
 // How text is drawn on a terminal, as the parameters of an SGR escape sequence.
 const PLAIN:   &str = "";
@@ -1332,7 +1332,7 @@ impl Pixels {
     /// The contents of PIXELS_FILE that say this.
     fn to_toml(self) -> String {
         let Pixels { on, side } = self;
-        format!("# `dimmscrub watch` writes this file whenever p, - or + changes how it draws the map.\npixels = {on}\npixel_size = {side}\n")
+        format!("# `dimmscrub watch` replaces this file whenever p, - or + changes how it draws the map.\npixels = {on}\npixel_size = {side}\n")
     }
 
     /// What PIXELS_FILE says; the default if it can't be read.
@@ -1340,13 +1340,13 @@ impl Pixels {
         Pixels::from_toml(&fs::read_to_string(PIXELS_FILE).unwrap_or_default())
     }
 
-    /// Write this to PIXELS_FILE all at once, so that a reader doesn't find half of it.
+    /// Write this to PIXELS_FILE.
     fn write(self) -> io::Result<()> {
-        // Named after this process, because another viewer may write at the same moment.
-        let temporary = format!("{PIXELS_FILE}.{}", std::process::id());
         let directory = Path::new(PIXELS_FILE).parent().expect("the file is in a directory");
-        let written = fs::create_dir_all(directory).and_then(|()| fs::write(&temporary, self.to_toml())).and_then(|()| fs::rename(&temporary, PIXELS_FILE));
-        written.map_err(|error| io::Error::new(error.kind(), format!("{PIXELS_FILE}: not written, so the next watch won't draw the map as this one did: {error}")))
+        if let Err(error) = fs::create_dir_all(directory) {
+            return Err(io::Error::new(error.kind(), format!("{}: {error}", directory.display())));
+        }
+        replace_shared(PIXELS_FILE, &self.to_toml())
     }
 }
 
@@ -1412,11 +1412,11 @@ fn keys(seen: &Seen, shown: &Shown, drawable: bool, last: usize, now: SystemTime
 /// scanner's; f shows the addresses of the pass's flips in place of the map, and ? the help in
 /// place of the picture, both of which j and k scroll; p draws the map in squares of pixels, and -
 /// and + make these smaller or bigger, if the terminal shows sixels; Ctrl-L draws all of the
-/// picture again. How p, - and + left the map is remembered in PIXELS_FILE. Fails unless we are
-/// root and have a terminal, and at the end if that file couldn't be written.
+/// picture again. How p, - and + left the map is remembered in PIXELS_FILE; if that can't be
+/// written, only a message at the end tells it. Fails unless we are root and have a terminal.
 pub fn watch() -> io::Result<()> {
     require_root()?;
-    let _terminal = Terminal::take()?;
+    let terminal = Terminal::take()?;
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = on_redraw as extern "C" fn(libc::c_int) as usize;
     for signal in [libc::SIGWINCH, libc::SIGCONT] {
@@ -1573,8 +1573,8 @@ pub fn watch() -> io::Result<()> {
         if shown.pixels != pixels {
             remembered = shown.pixels.write();
         }
-        if speed != before && let Err(error) = speed.write() {
-            return Err(io::Error::new(error.kind(), format!("{SPEED_FILE}: {error}")));
+        if speed != before {
+            speed.write()?;
         }
         // Before q, which may come in the same read.
         if may_ask && keys.contains(&b'r') {
@@ -1588,8 +1588,12 @@ pub fn watch() -> io::Result<()> {
             break;
         }
     }
-    // Told only now, when the terminal shows it: nothing else depends on it.
-    remembered
+    drop(terminal);
+    if let Err(error) = remembered {
+        // Not with eprintln!, which panics if the terminal has hung up.
+        let _ = writeln!(io::stderr(), "dimmscrub: couldn't remember how the map was drawn: {error}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
