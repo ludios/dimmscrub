@@ -507,11 +507,15 @@ test_status() {
     # which draws the map as an image; -, which makes its squares smaller; and p, which goes back.
     picture=$(guest "(sleep 2; printf '\033[?62;4c\033[6;20;10tp'; sleep 2; printf %s -; sleep 2; printf p; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *$'\033[c\033[16t'*'/4x4 px'*$'\033P0;1q"1;1;'*'/3x3 px'*$'\033P0;1q"1;1;'*'/cell'*exit=0 ]] || fail "p and - in watch didn't draw the map as an image, and then p as characters: $picture"
-    # What the keys did is remembered: the size after -, and the last p. Then a watch draws the
-    # image without a key, but not on a terminal that doesn't answer.
-    picture=$(guest "(sleep 2; printf '\033[?62;4c\033[6;20;10tp'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null > /dev/null; grep -v '^#' /root/.config/dimmscrub/watch.toml | tr '\n' ' '
+    # The next watch remembers what the keys did: that - made the squares smaller, and that p went
+    # back to characters, so that another p draws the image; and then that one, without a key.
+    picture=$(guest "settings() { grep -v '^#' /root/.config/dimmscrub/watch.toml | tr '\n' ' '; }
+        settings
+        (sleep 2; printf '\033[?62;4c\033[6;20;10tp'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null > /dev/null
+        settings
         (sleep 2; printf '\033[?62;4c\033[6;20;10t'; sleep 2; printf q) | timeout 20 script -qec 'stty cols 100 rows 40; $binary watch' /dev/null; echo exit=\$?")
-    [[ $picture == 'pixels = true pixel_size = 3 '*'/3x3 px'*$'\033P0;1q"1;1;'*exit=0 ]] || fail "watch didn't remember to draw the map as an image: $picture"
+    [[ $picture == 'pixels = false pixel_size = 3 pixels = true pixel_size = 3 '*'/3x3 px'*$'\033P0;1q"1;1;'*exit=0 ]] || fail "watch didn't remember how the keys left the map: $picture"
+    # A terminal that doesn't answer gets characters, whatever is remembered.
     picture=$(guest "(sleep 2; printf p; sleep 2; printf q) | timeout 20 script -qec '$binary watch' /dev/null; echo exit=\$?")
     [[ $picture == *exit=0 && $picture != *$'\033P'* ]] || fail "p in watch drew an image on a terminal that didn't say it shows sixels: $picture"
     stop_dimmscrub > /dev/null
